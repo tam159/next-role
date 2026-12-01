@@ -13,6 +13,7 @@ import { toast } from "sonner";
 import { MarkdownContent } from "@/app/components/MarkdownContent";
 import { InlineChart } from "@/app/components/charts/InlineChart";
 import { isChartPath } from "@/app/lib/charts";
+import { convertDocxToSafeHtml } from "@/app/lib/docxHtml";
 import {
   PRINT_FILE_STORAGE_KEY,
   type PrintKind,
@@ -147,10 +148,8 @@ export const FileViewDialog = React.memo<{
     setDocxError(null);
     (async () => {
       try {
-        const mammoth = await import("mammoth");
-        const arrayBuffer = base64ToArrayBuffer(fileContent);
-        const result = await mammoth.convertToHtml({ arrayBuffer });
-        if (!cancelled) setDocxHtml(result.value);
+        const html = await convertDocxToSafeHtml(base64ToArrayBuffer(fileContent));
+        if (!cancelled) setDocxHtml(html);
       } catch (err) {
         if (!cancelled) setDocxError(err instanceof Error ? err.message : "Failed to render docx");
       } finally {
@@ -377,8 +376,8 @@ export const FileViewDialog = React.memo<{
                     ) : docxHtml ? (
                       <div
                         className="docx-preview prose prose-sm dark:prose-invert max-w-none rounded-md bg-white p-6 text-black"
-                        // mammoth produces well-formed HTML from a user-provided
-                        // .docx the user just uploaded. Risk surface = their own document.
+                        // Untrusted: the .docx may come from a third party. docxHtml is
+                        // only ever set from convertDocxToSafeHtml, which sanitizes it.
                         dangerouslySetInnerHTML={{ __html: docxHtml }}
                       />
                     ) : null

@@ -12,7 +12,9 @@ import { FileViewDialog } from "./FileViewDialog";
 // The component loads mammoth via `await import("mammoth")`; vi.mock also
 // intercepts dynamic imports, so this factory is what that await resolves to.
 const convertToHtml = vi.hoisted(() =>
-  vi.fn(async (_input: { arrayBuffer: ArrayBuffer }) => ({ value: "<p>docx html</p>" }))
+  vi.fn(async (_input: { arrayBuffer: ArrayBuffer }, _options?: object) => ({
+    value: "<p>docx html</p>",
+  }))
 );
 vi.mock("mammoth", () => ({ convertToHtml }));
 
@@ -172,6 +174,32 @@ describe("FileViewDialog", () => {
       kind: "docx",
       content: "<p>docx html</p>",
     });
+  });
+
+  // Only the conversion is mocked: the real sanitizer runs on this HTML.
+  it("sanitizes docx HTML before previewing it and before storing it for print", async () => {
+    const user = userEvent.setup();
+    convertToHtml.mockResolvedValueOnce({
+      value:
+        '<h1>Job description</h1><p><a href="javascript:void(0)">Bad link</a> ' +
+        '<a href="https://example.com/">Good link</a></p>' +
+        '<img src="x" onerror="void(0)"><iframe srcdoc="framed"></iframe>',
+    });
+    renderDialog({ path: "upload/jd.docx", content: btoa("docx") });
+
+    expect(await screen.findByRole("heading", { name: "Job description" })).toBeInTheDocument();
+    expect(screen.getByText("Bad link")).not.toHaveAttribute("href");
+    expect(screen.getByRole("link", { name: "Good link" })).toHaveAttribute(
+      "href",
+      "https://example.com/"
+    );
+    const preview = document.querySelector(".docx-preview");
+    expect(preview?.innerHTML).not.toMatch(/javascript:|onerror|iframe|src=/i);
+
+    await user.click(screen.getByRole("button", { name: "Print" }));
+
+    const payload = parsePayload(sessionStorage.getItem(PRINT_FILE_STORAGE_KEY));
+    expect(payload?.content).toBe(preview?.innerHTML);
   });
 
   it("downloads text files through a temporary object URL", async () => {

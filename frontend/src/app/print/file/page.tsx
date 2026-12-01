@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
 import { MarkdownContent } from "@/app/components/MarkdownContent";
+import { sanitizeDocxHtml } from "@/app/lib/docxHtml";
 import {
   PRINT_FILE_STORAGE_KEY,
   type PrintPayload,
@@ -120,9 +121,10 @@ function PrintBody({ payload }: { payload: PrintPayload }): React.JSX.Element {
     return (
       <div
         className="prose prose-sm max-w-none text-black"
-        // mammoth produces well-formed HTML from a user-provided .docx the user
-        // just uploaded. Risk surface = their own document.
-        dangerouslySetInnerHTML={{ __html: payload.content }}
+        // Untrusted: the .docx may come from a third party. The preview already
+        // sanitized this HTML, but sessionStorage does not guarantee that, so
+        // sanitize it again here.
+        dangerouslySetInnerHTML={{ __html: sanitizeDocxHtml(payload.content) }}
       />
     );
   }
