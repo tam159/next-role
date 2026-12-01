@@ -217,3 +217,29 @@ def test_custom_app_openapi_is_built_before_builtin_routes_are_merged() -> None:
     ]
     assert len(calls) == 1
     assert calls[0] < source.index("app.router.routes = (")
+
+
+# --- generated stubs ----------------------------------------------------------------
+
+
+def test_generated_stubs_carry_no_unused_files() -> None:
+    # The generator emits four files per proto module; two kinds are dead weight
+    # here and are deleted after every regeneration:
+    #   * `*_pb2_grpc.pyi` — nothing type-checked reads them (`*_pb2.pyi` stay:
+    #     message classes are built dynamically, so the type checker needs them);
+    #   * `*_pb2_grpc.py` for a module that defines no service, unless the
+    #     package `__init__` imports it.
+    proto = SERVER / "grpc_common" / "proto"
+    init = (proto / "__init__.py").read_text()
+
+    assert sorted(p.name for p in proto.glob("*_pb2_grpc.pyi")) == []
+
+    dead = [
+        p.name
+        for p in sorted(proto.glob("*_pb2_grpc.py"))
+        if "Servicer" not in p.read_text() and f"import {p.stem}\n" not in init
+    ]
+    assert dead == []
+    # Every message module keeps its runtime file and its type stub.
+    modules = sorted(p.stem for p in proto.glob("*_pb2.py"))
+    assert modules == sorted(p.stem for p in proto.glob("*_pb2.pyi"))

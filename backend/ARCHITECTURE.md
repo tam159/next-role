@@ -507,7 +507,12 @@ restored by the worker, so storage scoping (§8) holds on `api-worker` pods exac
   `grpcio-tools==1.81.1` (dev group) — it must equal the `GRPC_GENERATED_VERSION` baked
   into the stubs, and the runtime `grpcio>=1.85,<1.86` must be at least that. The stubs import `google.protobuf`
   well-known types purely for their descriptor-pool registration side effects; stripping
-  "unused" imports there breaks every server import.
+  "unused" imports there breaks every server import. The generator emits four files per
+  proto module and two kinds are deleted after every regeneration because nothing uses them:
+  every `*_pb2_grpc.pyi`, and the `*_pb2_grpc.py` of the `enum_*` modules (no service, not
+  imported by the package `__init__`). The `*_pb2.pyi` stubs stay — message classes are
+  built dynamically, so the type checker needs them for `tests/server/`.
+  `tests/server/test_server_adaptations.py` fails if the unused files come back.
 - **Dependency ceilings are compat pins, not staleness:** `grpcio<1.86` and
   `grpcio-health-checking<1.82` (stubs), `protobuf<7`, `sse-starlette<3.4`,
   `jsonschema-rs<0.45`, `structlog<26`, `langgraph<2`, `mcp<3` (the `/mcp` endpoint's SDK;
