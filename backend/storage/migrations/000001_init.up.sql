@@ -1,9 +1,9 @@
 -- NextRole Agent Server — consolidated database schema (migration 000001).
 --
--- Single squashed migration: the complete schema in one file, applied by the
--- backend at boot (server/runtime_postgres/database.py, one schema_migrations
--- row per version). Future schema changes go in new files numbered 000002+ —
--- never edit this one after it has been applied anywhere.
+-- Single squashed baseline: the complete schema in one file, applied by
+-- core-server at boot (server/core_server/migrations.py, one schema_migrations
+-- row per version). Later schema changes live in files numbered 000002+ —
+-- never edit the statements below after they have been applied anywhere.
 --
 -- Notes:
 -- * schema_migrations itself is created by the migration runner, not here.
