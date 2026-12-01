@@ -1,79 +1,102 @@
 # core_server — Python reconstruction of `core-api-grpc`
 
-The Python gRPC data plane for NextRole's agent server, built with `grpc.aio`, psycopg, and Redis.
-It owns assistant, thread, run, cron, store, and queue operations and serves seven data-plane
-services plus gRPC health on port `50052`.
+The Python gRPC data plane for NextRole's agent server, built with `grpc.aio`, psycopg 3, and
+redis-py. It is the **sole owner of persistence**: it applies the schema migrations at boot and
+serves assistants, threads, runs, crons, checkpoints, the KV store, the run queue, and the
+replayable event streams on port `50052`. The API server (`server/api`) opens no database or
+Redis connection of its own.
 
 The contract comes from the generated stubs in [`server/grpc_common/proto/`](../grpc_common/proto/).
-The implementation is 100% native; the original Go binary is retired. A compatibility forwarding
-hook remains for development, but compose sets `CORE_SERVER_GO_FALLBACK=""`, so every production
-path runs in Python.
+Design notes — why the queue, streams, and checkpoints work the way they do — live in
+[`backend/ARCHITECTURE.md`](../../ARCHITECTURE.md) §3–§6.
 
 ## Layout
 
+| File | Role |
+|---|---|
+| `__main__.py` | startup order (Postgres → Redis → migrations → services → background jobs), service registration |
+| `config.py` | environment → settings |
+| `db.py` | psycopg pool (autocommit, dict rows) and SQL helpers |
+| `migrations.py` | `schema_migrations` runner for `backend/storage/migrations/` |
+| `rds.py` | Redis client, key names, `SET NX` locks |
+| `queue.py` | per-thread ticket queue: scores, enqueue, claim, long-poll |
+| `streamer.py` | event streams: one Lua publish (replay cache + live channel + structural log), replay, subscribe |
+| `control.py` | cancel signals and worker heartbeats |
+| `checkpoint.py` | checkpoints / blobs / writes, delta-channel history, deletion and copy |
+| `convert.py` | protobuf ↔ row conversion and the auth-filter → SQL translation |
+| `servers/*.py` | gRPC handlers and their SQL |
+| `background.py` | sweepers: abandoned runs, thread TTL, store TTL, deferred checkpoint deletes |
+
+## Services
+
+| Service | RPCs | Notes |
+|---|---|---|
+| Assistants | 8/8 | versions, set-latest; search and count honour the caller's graph allowlist |
+| Threads | 12/12 | derived status, TTL, copy, storage stats, thread stream |
+| Runs | 18/18 | create, queue, publish/stream/enter, cancel, requeue, sweep |
+| Crons | 8/8 | schedule + timezone via croniter |
+| Checkpointer | 10/10 | includes native `GetDeltaChannelHistory` |
+| Store | 1/1 (`Batch`) | get / put / delete / search by prefix / list namespaces |
+| Cache, Admin | 2/2, 1/1 | Redis KV with TTL; `Admin.Truncate` (off when `ENABLE_ADMIN_APIS=false`) |
+| Health | ✓ | standard gRPC health |
+
+Not implemented, and rejected with `UNIMPLEMENTED` rather than silently degraded: store vector
+search and indexing, at-rest encryption (AES keys, custom encryption callbacks), and the
+`Orchestrator.Dispatch` multi-process mode.
+
+## How a run flows
+
 ```
-server/core_server/
-├── __main__.py            # gRPC server entrypoint and service registration
-├── settings.py            # Postgres, Redis, bind, pool, and fallback settings
-├── db.py                  # psycopg pool and SQL helpers
-├── redis_db.py            # run queue doorbell and stream pub/sub
-├── _filters.py            # authorization filters translated to parameterized SQL
-├── _convert.py            # protobuf ↔ Python conversion
-├── _forward.py            # optional compatibility forwarding
-└── servicers/
-    ├── assistants.py
-    ├── threads.py
-    ├── runs.py
-    ├── crons.py
-    ├── cache.py
-    ├── admin.py
-    └── checkpointer.py
-```
-
-## Status
-
-All services are native: Assistants (8/8), Threads (11/11), Crons (8/8), Cache (2/2, Redis),
-Admin (1/1), Checkpointer (9/9), Runs (15/15), and gRPC health. Runs combine SQL queue claiming
-(`SKIP LOCKED`) with Redis doorbells and pub/sub.
-
-Checkpointer management methods use SQL; MongoDB-only data methods raise `UNIMPLEMENTED`.
-Postgres checkpoint persistence runs in-process and bypasses this service.
-
-Both registered graphs (`career_agent` and `analytics_agent`) run through this data plane. Graph
-loading remains in the HTTP backend; core-server receives their ids through `LANGSERVE_GRAPHS` for
-assistant scoping.
-
-## Run
-
-The supported development path is the root compose stack:
-
-```bash
-docker compose up -d
-```
-
-The `core-server` service uses the same `backend/Dockerfile` image as the HTTP backend, with a
-different command:
-
-```bash
-python -m server.core_server
-```
-
-It connects to `postgres:5432` and `redis:6379` over the compose network and is internal-only.
-Source changes under `server/core_server/` or `server/grpc_common/` require:
-
-```bash
-docker compose restart core-server
+POST /threads/{t}/runs/stream
+  Runs.Stream{subscribe}        SUBSCRIBE thread:{t}:run:{r}:stream     (before the run exists)
+  Runs.Create                   INSERT run (pending), thread → busy,
+                                ZADD run:queue:threads <score> {t}, LPUSH run:queue   (wake a worker)
+  Runs.Next (worker, blocked)   pop due thread ids → claim 1 pending run per thread → running
+  Runs.Enter                    heartbeat (run:{r}:running, run_heartbeat) + listen on …:control
+  Checkpointer.Put / PutWrites  checkpoints, checkpoint_blobs, checkpoint_writes
+  Runs.Publish                  one Lua script: XADD thread:{t}:cache, PUBLISH to the live channel,
+                                and XADD thread:{t}:events:v2 for structural events
+  Threads.SetJointStatus        run → success/error/…, thread → idle/interrupted/error, next ticket
+  Runs.MarkDone                 control=done, stream gets control/done → readers stop
 ```
 
-To run it directly, start Postgres and Redis, then invoke the module from `backend/` with
-`CORE_SERVER_POSTGRES_URI` and `CORE_SERVER_REDIS_URI` pointing at their host ports.
+## Authorization
 
-## Configuration
+Every request that carries auth filters is enforced here, in SQL — see
+[`backend/ARCHITECTURE.md`](../../ARCHITECTURE.md) §8. When you touch a handler's query, keep
+its `auth_filter_sql` clause: a row the caller does not own must stay `NOT_FOUND`, and nothing
+may be subscribed, read, or adopted before that check. `tests/server/test_auth_filter_sql.py`
+and `tests/server/test_core_ownership_gates.py` pin the translation and the gates.
 
-- `CORE_SERVER_BIND` — listen address; defaults to `0.0.0.0:50052`.
-- `CORE_SERVER_POSTGRES_URI` — psycopg connection URI.
-- `CORE_SERVER_REDIS_URI` — Redis connection URI.
-- `CORE_SERVER_GO_FALLBACK` — optional compatibility endpoint; set to an empty string for the
-  fully native mode used by compose.
-- `CORE_SERVER_POOL_MIN` / `CORE_SERVER_POOL_MAX` — database pool bounds.
-- `CORE_SERVER_MAX_MSG_BYTES` — maximum gRPC message size.
+## Run it
+
+Compose starts it as the `core-server` service (same image as the backend, command
+`python -m server.core_server`). It has **no hot reload**: after editing this package or
+`server/grpc_common/`, run `docker compose restart core-server`.
+
+| Variable | Default | |
+|---|---|---|
+| `CORE_SERVER_BIND` / `LSD_GRPC_SERVER_ADDRESS` | `0.0.0.0:50052` | listen address |
+| `CORE_SERVER_POSTGRES_URI` / `DATABASE_URI` / `POSTGRES_URI` | — | required |
+| `CORE_SERVER_REDIS_URI` / `REDIS_URI` | `redis://localhost:6379` | |
+| `MIGRATIONS_PATH` | `backend/storage/migrations` | applied at startup |
+| `DB_MIGRATION_BY_CORE_API` | `true` | set `false` to skip migrations |
+| `ENABLE_ADMIN_APIS` | `true` | compose sets `false`: `Admin.Truncate` wipes every table |
+| `POSTGRES_POOL_MAX_SIZE` / `CORE_SERVER_POOL_MIN` | 50 / 2 | Postgres pool bounds |
+| `RESUMABLE_STREAM_TTL_SECONDS` | 120 | lifetime of the full replay cache |
+| `THREAD_EVENTS_MAXLEN` / `THREAD_EVENTS_TTL_SECONDS` | 8192 / 604800 | bounds of the structural event log |
+| `BG_JOB_HEARTBEAT` | 120 | seconds without a heartbeat before a running run is re-queued |
+| `LOG_LEVEL` | `INFO` | |
+
+## Behaviour worth knowing
+
+- `Runs.Next` keeps claiming while tickets are stale (run cancelled, thread busy) and long-polls
+  up to 5 s when idle, so a delayed run (`after_seconds`) can start up to 5 s late on an idle queue.
+- `Runs.Create` locks the thread row (`FOR UPDATE`) so two concurrent creates cannot both pass
+  the in-flight check.
+- Checkpoints are written with plain `INSERT … ON CONFLICT`, one transaction per `Put`.
+- Deleting a thread defers its checkpoint rows to `checkpoint_delete_queue`; a background worker
+  removes them in batches.
+- `thread:{t}:events` (without `:v2`) is the event log's previous format. Nothing writes it any
+  more; `streamer._legacy_log` still reads it so threads from the week before the format change
+  keep their history, and can be deleted once those keys have expired.

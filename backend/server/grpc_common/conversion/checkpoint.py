@@ -1,6 +1,8 @@
+from collections.abc import Mapping
 from collections.abc import Sequence as SequenceType
 from typing import Any, Literal, cast
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     Checkpoint,
     CheckpointMetadata,
@@ -9,6 +11,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.types import Send
 
+from server.grpc_common.conversion._compat import TASKS
 from server.grpc_common.conversion.config import (
     config_from_proto,
     config_from_proto_optional,
@@ -16,20 +19,33 @@ from server.grpc_common.conversion.config import (
 )
 from server.grpc_common.conversion.struct import dict_from_raw_map, raw_map_from_dict
 from server.grpc_common.conversion.value import (
-    any_to_serialized_value,
+    base_value_to_proto,
+    coerce_tasks_value,
     send_to_proto,
     value_from_proto,
     value_to_proto,
 )
 from server.grpc_common.proto import checkpointer_pb2, engine_common_pb2
 
-SOURCE_MAP = {
+SOURCE_MAP: dict[
+    Literal["input", "loop", "update", "fork"] | None,
+    engine_common_pb2.CheckpointMetadata.CheckpointSource.ValueType,
+] = {
     None: engine_common_pb2.CheckpointMetadata.CheckpointSource.unknown,
     "input": engine_common_pb2.CheckpointMetadata.CheckpointSource.input,
     "loop": engine_common_pb2.CheckpointMetadata.CheckpointSource.loop,
     "update": engine_common_pb2.CheckpointMetadata.CheckpointSource.update,
     "fork": engine_common_pb2.CheckpointMetadata.CheckpointSource.fork,
 }
+_SOURCE_FROM_PROTO = {v: k for k, v in SOURCE_MAP.items()}
+
+
+def checkpoint_config_to_proto(
+    config: RunnableConfig | None,
+) -> engine_common_pb2.EngineRunnableConfig | None:
+    if config is None:
+        return None
+    return config_to_proto(config, skip_private_configurable=True)
 
 
 def checkpoint_from_proto(
@@ -78,7 +94,26 @@ def checkpoint_to_proto(checkpoint: Checkpoint) -> engine_common_pb2.Checkpoint:
     # langgraph versions. update_state(values=..., as_node=None) on a thread
     # with no prior checkpoint produces None, which would crash extend().
     checkpoint_proto.updated_channels.extend(checkpoint.get("updated_channels") or ())
+    # Only TASKS is Send-aware. Other channels must stay on base_value_to_proto
+    # so user state that happens to hold a Command (or similar) still serializes.
+    # For TASKS we coerce JS `{lg_name: "Send", …}` dicts to real Send objects,
+    # then keep the historical encoding: single Send → Sends oneof, list/empty →
+    # msgpack. Routing empty TASKS through sends_to_proto would store `missing`
+    # instead of msgpack `[]` and break checkpoint compatibility snapshots.
     for k, v in checkpoint["channel_values"].items():
+        if k == TASKS:
+            v = coerce_tasks_value(v)
+            if isinstance(v, list):
+                for item in v:
+                    if not isinstance(item, Send):
+                        raise ValueError(
+                            "Task must be a list of Send objects."
+                            f" Got types={[type(x) for x in v]} values={v}",
+                        )
+            elif not isinstance(v, Send):
+                raise ValueError(
+                    f"Task must be a Send object objects. Got type={type(v)} value={v}",
+                )
         if isinstance(v, Send):
             checkpoint_proto.channel_values[k].CopyFrom(
                 engine_common_pb2.ChannelValue(
@@ -86,11 +121,7 @@ def checkpoint_to_proto(checkpoint: Checkpoint) -> engine_common_pb2.Checkpoint:
                 ),
             )
         else:
-            checkpoint_proto.channel_values[k].CopyFrom(
-                engine_common_pb2.ChannelValue(
-                    serialized_value=any_to_serialized_value(v),
-                ),
-            )
+            checkpoint_proto.channel_values[k].CopyFrom(base_value_to_proto(v))
 
     return checkpoint_proto
 
@@ -117,13 +148,13 @@ def checkpoint_tuple_to_proto(
     checkpoint_tuple: CheckpointTuple,
 ) -> engine_common_pb2.CheckpointTuple:
     proto = engine_common_pb2.CheckpointTuple()
-    if config_pb := config_to_proto(checkpoint_tuple.config):
+    if config_pb := checkpoint_config_to_proto(checkpoint_tuple.config):
         proto.config.CopyFrom(config_pb)
     proto.checkpoint.CopyFrom(checkpoint_to_proto(checkpoint_tuple.checkpoint))
     if checkpoint_tuple.metadata:
         proto.metadata.CopyFrom(checkpoint_metadata_to_proto(checkpoint_tuple.metadata))
     if checkpoint_tuple.parent_config:
-        if parent_pb := config_to_proto(checkpoint_tuple.parent_config):
+        if parent_pb := checkpoint_config_to_proto(checkpoint_tuple.parent_config):
             proto.parent_config.CopyFrom(parent_pb)
     if checkpoint_tuple.pending_writes:
         for task_id, channel, value in checkpoint_tuple.pending_writes:
@@ -143,12 +174,19 @@ def checkpoint_metadata_from_proto(
     if not metadata_pb:
         return None
 
-    return {
-        "source": metadata_source_from_proto(metadata_pb.source),
+    metadata: CheckpointMetadata = {
         "step": metadata_pb.step,
         "parents": dict(metadata_pb.parents),
         **dict_from_raw_map(metadata_pb.extras),
     }
+    # A missing source crosses the wire as `unknown`, since proto3 enums can't be
+    # absent (Go's `toMap` drops the key the same way). The stub that
+    # durability="exit" saves as a new thread's first checkpoint has none.
+    if (source := metadata_source_from_proto(metadata_pb.source)) is not None:
+        metadata["source"] = source
+    if metadata_pb.HasField("run_id"):
+        metadata["run_id"] = metadata_pb.run_id
+    return metadata
 
 
 def checkpoint_metadata_to_proto(
@@ -172,17 +210,11 @@ def checkpoint_metadata_to_proto(
 
 def metadata_source_from_proto(
     source: engine_common_pb2.CheckpointMetadata.CheckpointSource.ValueType,
-) -> Literal["input", "loop", "update", "fork"]:
-    if source == engine_common_pb2.CheckpointMetadata.CheckpointSource.input:
-        return "input"
-    elif source == engine_common_pb2.CheckpointMetadata.CheckpointSource.loop:
-        return "loop"
-    elif source == engine_common_pb2.CheckpointMetadata.CheckpointSource.update:
-        return "update"
-    elif source == engine_common_pb2.CheckpointMetadata.CheckpointSource.fork:
-        return "fork"
-    else:
-        raise ValueError(f"Unknown checkpoint source: {source}")
+) -> Literal["input", "loop", "update", "fork"] | None:
+    try:
+        return _SOURCE_FROM_PROTO[source]
+    except KeyError:
+        raise ValueError(f"Unknown checkpoint source: {source}") from None
 
 
 def pending_writes_from_proto(
@@ -241,3 +273,88 @@ def prune_strategy_to_proto(
         case "delete_all":
             return checkpointer_pb2.PruneRequest.PruneStrategy.DELETE_ALL
     raise ValueError("Unknown prune strategy: " + strategy)
+
+
+# ---------------------------------------------------------------------------
+# DeltaChannelHistory conversion
+# ---------------------------------------------------------------------------
+#
+# ``DeltaChannelHistory`` is a TypedDict from langgraph >= 1.2:
+#
+#   class DeltaChannelHistory(TypedDict, total=False):
+#       seed: Any                       # optional snapshot value
+#       writes: list[PendingWrite]      # (task_id, channel, value) tuples
+#
+# These helpers serialize/deserialize that shape to/from the wire-format
+# ``DeltaChannelHistoryEntry`` proto.
+#
+# We accept and return plain ``dict[str, dict]`` rather than importing
+# the ``DeltaChannelHistory`` TypedDict — langgraph treats the TypedDict
+# structurally, so any dict with the right keys is accepted by the
+# consumer (langgraph's ``DeltaChannel.replay_writes``).
+
+
+def delta_channel_history_entry_to_proto(
+    entry: Mapping[str, Any],
+    *,
+    channel: str,
+) -> checkpointer_pb2.DeltaChannelHistoryEntry:
+    """Encode one channel's ``DeltaChannelHistory`` dict as proto.
+
+    Args:
+        entry: Mapping with optional ``seed`` and optional ``writes``.
+            ``writes`` is a sequence of ``(task_id, channel, value)`` tuples
+            (langgraph's ``PendingWrite``).
+        channel: The channel name this entry corresponds to. We pass it to
+            ``value_to_proto`` so the TASKS channel special-cases the
+            seed/write conversion if it ever appears here.
+    """
+    pb_entry = checkpointer_pb2.DeltaChannelHistoryEntry()
+    if "seed" in entry:
+        pb_entry.seed.CopyFrom(value_to_proto(channel, entry["seed"]))
+    for write in entry.get("writes", ()) or ():
+        task_id, write_channel, write_value = write
+        pb_entry.writes.append(
+            engine_common_pb2.PendingWrite(
+                task_id=str(task_id),
+                channel=str(write_channel),
+                value=value_to_proto(write_channel, write_value),
+            ),
+        )
+    return pb_entry
+
+
+def delta_channel_history_to_proto(
+    history: Mapping[str, Mapping[str, Any]],
+) -> dict[str, checkpointer_pb2.DeltaChannelHistoryEntry]:
+    """Encode the full per-channel mapping for the response proto."""
+    return {
+        ch: delta_channel_history_entry_to_proto(entry, channel=ch) for ch, entry in history.items()
+    }
+
+
+def delta_channel_history_entry_from_proto(
+    entry: checkpointer_pb2.DeltaChannelHistoryEntry,
+) -> dict[str, Any]:
+    """Decode one channel's proto entry to a ``DeltaChannelHistory`` dict.
+
+    The ``seed`` key is omitted from the result when the proto has no
+    seed set — matches the Python source's "absence means MISSING"
+    contract (see ``_assemble_delta_history`` in
+    ``storage_postgres/langgraph_runtime_postgres/checkpoint.py``).
+    """
+    out: dict[str, Any] = {
+        "writes": [
+            (write.task_id, write.channel, value_from_proto(write.value)) for write in entry.writes
+        ],
+    }
+    if entry.HasField("seed"):
+        out["seed"] = value_from_proto(entry.seed)
+    return out
+
+
+def delta_channel_history_from_proto(
+    entries: Mapping[str, checkpointer_pb2.DeltaChannelHistoryEntry],
+) -> dict[str, dict[str, Any]]:
+    """Decode the full per-channel response proto map."""
+    return {ch: delta_channel_history_entry_from_proto(entry) for ch, entry in entries.items()}

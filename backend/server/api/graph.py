@@ -42,6 +42,7 @@ from server.api.feature_flags import (
 from server.api.js.base import BaseRemotePregel, is_js_path
 from server.api.schema import Config
 from server.api.timing import profiled_import
+from server.api.timing.startup import set_phase
 from server.api.utils.config import run_in_executor, var_child_runnable_config
 from server.api.utils.errors import GraphLoadError
 
@@ -352,6 +353,8 @@ async def get_graph(
     store: BaseStore,
     access_context: AccessContext,
     run_id: str | None = None,
+    context: Any | None = None,
+    use_langgraph_runtime: bool = False,
 ) -> AsyncIterator[Pregel]:
     """Return the runnable."""
     from server.api.utils import config as lg_config  # noqa: PLC0415
@@ -368,7 +371,16 @@ async def get_graph(
                 CONFIG_KEY_RUNTIME,
             )
 
-            config["configurable"][CONFIG_KEY_RUNTIME] = server_runtime
+            if use_langgraph_runtime or access_context in (
+                "threads.read",
+                "threads.update",
+            ):
+                # xray draw calls runtime.override(), which the SDK ServerRuntime lacks (LSD-1713).
+                from langgraph.runtime import Runtime  # noqa: PLC0415
+
+                config["configurable"][CONFIG_KEY_RUNTIME] = Runtime(store=store)
+            else:
+                config["configurable"][CONFIG_KEY_RUNTIME] = server_runtime
         elif store is not None:
             from langgraph.constants import CONFIG_KEY_STORE  # noqa: PLC0415
 
@@ -383,7 +395,13 @@ async def get_graph(
         )
         var_child_runnable_config.set(config)
 
-        value = invoke_factory(value, graph_id, config, server_runtime)
+        # Only the factory runtime carries context; the parent stays context-less.
+        factory_runtime = (
+            build_server_runtime(access_context, store, context)
+            if USE_RUNTIME_CONTEXT_API and context is not None
+            else server_runtime
+        )
+        value = invoke_factory(value, graph_id, config, factory_runtime)
     try:
         async with _generate_graph(
             value,
@@ -405,7 +423,20 @@ async def get_graph(
             if graph_obj.name == "LangGraph":
                 update["name"] = graph_id
             if isinstance(graph_obj, BaseRemotePregel):
-                update["config"] = config
+                # JS factories run in the sidecar and only see this config, so they
+                # get the same read-vs-run signal as Python factories here.
+                config = config or {}
+                update["config"] = {
+                    **config,
+                    "configurable": {
+                        **(config.get("configurable") or {}),
+                        "__is_for_execution__": is_for_execution(access_context),
+                    },
+                }
+                update["access_context"] = access_context
+                # The sidecar builds the factory after the run context is filtered
+                # by its schema, so it also gets the unfiltered context here.
+                update["factory_context"] = context
             yield graph_obj.copy(update=update)
     finally:
         var_child_runnable_config.set(None)
@@ -487,8 +518,17 @@ def _load_graph_config_from_env() -> dict | None:
     return config_per_id
 
 
-async def collect_graphs_from_env(register: bool = False) -> None:
-    """Return graphs from env."""
+async def collect_graphs_from_env(
+    register: bool = False,
+    *,
+    allow_js: bool = True,
+) -> None:
+    """Return graphs from env.
+
+    When ``allow_js`` is False (Python process executor), raise if any JS graph
+    specs are configured instead of starting the JS sidecar.
+    """
+    set_phase("loading_graphs")
 
     # Not in public docs: LANGSERVE_GRAPHS is internal, set by CLI from langgraph.json "graphs" field
     paths_str = os.getenv("LANGSERVE_GRAPHS")
@@ -578,6 +618,12 @@ async def collect_graphs_from_env(register: bool = False) -> None:
     js_specs = list(filter(is_js_spec, specs))
     py_specs = list(filterfalse(is_js_spec, specs))
 
+    if js_specs and not allow_js:
+        raise NotImplementedError(
+            "JS graphs are not supported in the Python process executor. "
+            f"Configured JS graph ids: {[s.id for s in js_specs]}",
+        )
+
     if js_specs:
         if lg_api_config.API_VARIANT == "local_dev":
             raise NotImplementedError(
@@ -593,6 +639,7 @@ async def collect_graphs_from_env(register: bool = False) -> None:
             wait_until_js_ready,
         )
 
+        set_phase("waiting_for_js_graphs")
         js_bg_tasks.add(
             asyncio.create_task(
                 run_remote_checkpointer(),
@@ -627,7 +674,10 @@ async def collect_graphs_from_env(register: bool = False) -> None:
         await wait_until_js_ready(js_bg_tasks)
 
         for spec in js_specs:
+            set_phase("registering_js_graph", graph_id=spec.id)
             graph = RemotePregel(graph_id=spec.id)
+            if register and USE_RUNTIME_CONTEXT_API:
+                await graph.prefetch_context_jsonschema()
             if register:
                 await register_graph(
                     spec.id,
@@ -637,11 +687,13 @@ async def collect_graphs_from_env(register: bool = False) -> None:
                 )
 
     for spec in py_specs:
+        set_phase("loading_graph", graph_id=spec.id)
         try:
             graph = await run_in_executor(None, _graph_from_spec, spec)
         except Exception as exc:
             raise GraphLoadError(spec, exc) from exc
         if register:
+            set_phase("registering_graph", graph_id=spec.id)
             await register_graph(
                 spec.id,
                 graph,
@@ -649,11 +701,18 @@ async def collect_graphs_from_env(register: bool = False) -> None:
                 description=spec.description,
             )
 
+    # Close out the last graph phase so later stalls (queue start, custom app
+    # lifespan, etc.) are not attributed to that graph.
+    set_phase("graphs_ready")
+
 
 def _handle_exception(task: asyncio.Task) -> None:
+    if task.cancelled():
+        # Intentional stop (stop_remote_graphs); let lifespan teardown finish.
+        return
     try:
         task.result()
-    except (asyncio.CancelledError, SystemExit):
+    except asyncio.CancelledError, SystemExit:
         pass
     except Exception as e:
         logger.exception("Task failed", exc_info=e)
@@ -684,13 +743,14 @@ def patch_packages_distributions() -> None:
     (once per google.cloud.* sub-package).  With ddtrace's import hooks each
     call takes ~13 s in production, totalling ~170 s.
 
-    The installed-package set never changes during a process lifetime, so a
-    single cached result is safe and reduces 13 scans to 1.
+    Supported deployments fix their dependencies before startup and do not mutate
+    them at runtime, so one scan per process is enough. Late imports change
+    sys.modules rather than the installed distributions and do not invalidate it.
 
-    Controlled by LSD_CACHE_PACKAGES_DISTRIBUTIONS (default "false").
-    Set to "true" to enable.
+    Each call returns its own dict, matching what the function being replaced does,
+    so a caller mutating the result cannot poison later callers.
     """
-    if os.environ.get("LSD_CACHE_PACKAGES_DISTRIBUTIONS", "false").lower() != "true":
+    if not lg_api_config.LSD_CACHE_PACKAGES_DISTRIBUTIONS:
         return
 
     import importlib.metadata  # noqa: PLC0415
@@ -701,16 +761,44 @@ def patch_packages_distributions() -> None:
     logger.info("Caching importlib.metadata.packages_distributions()")
 
     original = importlib.metadata.packages_distributions
-    cache: dict | None = None
+    cache: dict[str, list[str]] | None = None
 
-    def _cached():
+    def _cached() -> dict[str, list[str]]:
         nonlocal cache
         if cache is None:
             cache = original()
-        return cache
+        return {name: list(distributions) for name, distributions in cache.items()}
 
     _cached._cached = True
     importlib.metadata.packages_distributions = _cached
+
+
+def _module_name_for_path(path: str) -> str:
+    """Return the ``sys.modules`` name a graph file given by path is loaded under."""
+    return path.replace("/", "__").replace(".py", "").replace(" ", "_").lstrip(".")
+
+
+def graph_file_module_names() -> set[str]:
+    """Return the module names of the graph files configured in ``LANGSERVE_GRAPHS``."""
+    paths_str = os.getenv("LANGSERVE_GRAPHS")
+    if not paths_str:
+        return {_module_name_for_path(p) for p in glob.glob("/graphs/*.py")}
+    try:
+        graphs = orjson.loads(paths_str)
+    except orjson.JSONDecodeError:
+        return set()
+    if not isinstance(graphs, dict):
+        return set()
+
+    names = set()
+    for value in graphs.values():
+        source = value.get("path") if isinstance(value, dict) else value
+        if not isinstance(source, str) or ":" not in source:
+            continue
+        path = source.rsplit(":", maxsplit=1)[0]
+        if "/" in path:
+            names.add(_module_name_for_path(path))
+    return names
 
 
 @timing.timer(
@@ -733,9 +821,7 @@ def _graph_from_spec(spec: GraphSpec) -> GraphValue:
             module = importlib.import_module(spec.module)
         elif spec.path:
             try:
-                modname = (
-                    spec.path.replace("/", "__").replace(".py", "").replace(" ", "_").lstrip(".")
-                )
+                modname = _module_name_for_path(spec.path)
                 modspec = importlib.util.spec_from_file_location(modname, spec.path)
                 if modspec is None:
                     raise ValueError(f"Could not find python file for graph: {spec}")

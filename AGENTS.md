@@ -8,7 +8,7 @@ NextRole is a GenAI career assistant. See `README.md` for product overview.
 
 Monorepo with three top-level apps. Each has its own `AGENTS.md` with stack-specific guidance:
 
-- `backend/` — Python 3.13, `uv`, FastAPI-style agents (LangChain / LangGraph / DeepAgents). See `@backend/AGENTS.md`.
+- `backend/` — Python 3.14, `uv`, FastAPI-style agents (LangChain / LangGraph / DeepAgents). See `@backend/AGENTS.md`.
 - `frontend/` — Next.js 16, React 19, TypeScript, Tailwind, `pnpm`. See `@frontend/AGENTS.md`.
 - `analytics/` — Python 3.13, `uv`; dlt + dbt + Dagster pipelines into ClickHouse, Cube models, Superset bootstrap. See `@analytics/AGENTS.md`.
 - `docker-compose.yml` runs the full local stack.
@@ -75,7 +75,7 @@ Restart (`docker compose restart <service>`) when:
 - Adding a frontend dependency (`pnpm --dir frontend add ...` — boot self-heals `node_modules` from the new lockfile).
 - Changing `.env` values — use `docker compose up -d <service>`, **not** `restart`: env vars are baked in when the container is created, and `restart` reuses the old container, so only a recreate picks them up.
 - Editing `docker-compose.yml` (use `docker compose up -d` to apply the diff).
-- Editing `backend/server/core_server/` or `backend/server/grpc_common/` — **core-server has no hot reload**; run `docker compose restart core-server`.
+- Editing `backend/server/core_server/`, `backend/server/grpc_common/`, or adding a file under `backend/storage/migrations/` — **core-server has no hot reload** and applies migrations only at boot; run `docker compose restart core-server`.
 - Editing `analytics/` pipeline or dbt code — **the Dagster services have no hot reload**; run `docker compose restart dagster-webserver dagster-daemon dbt-docs` (the boot commands re-parse the dbt manifest / regenerate the docs site). Superset bundle changes re-import via `docker compose up -d superset-init`.
 
 Rebuild (`docker compose up -d --build <service>`) when:

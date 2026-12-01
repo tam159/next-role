@@ -1,35 +1,25 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal, cast
+from urllib.parse import urlencode
 from uuid import UUID
 
 import orjson
 import structlog
+from starlette.datastructures import QueryParams
 from starlette.exceptions import HTTPException
 from starlette.responses import Response, StreamingResponse
 
 from server.api.asyncio import ValueEvent
-from server.api.encryption.context import get_encryption_context
-from server.api.encryption.middleware import (
-    decrypt_response,
-    decrypt_responses,
-    encrypt_request,
-)
-from server.api.encryption.shared import (
-    BLOB_ENCRYPTION_CONTEXT_KEY,
-    using_aes_encryption,
-    using_custom_encryption,
-)
+from server.api.errors import UserInterrupt
 from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
 from server.api.graph import _validate_assistant_id
 from server.api.models.run import create_valid_run
 from server.api.route import ApiRequest, ApiResponse, ApiRoute
 from server.api.schema import (
-    CRON_ENCRYPTION_FIELDS,
     CRON_FIELDS,
-    CRON_PAYLOAD_ENCRYPTION_SUBFIELDS,
-    RUN_ENCRYPTION_FIELDS,
     RUN_FIELDS,
+    Run,
 )
 from server.api.serde import json_dumpb, json_loads
 from server.api.sse import EventSourceResponse
@@ -38,6 +28,7 @@ from server.api.utils import (
     get_pagination_headers,
     uuid7,
     validate_select_columns,
+    validate_stream_id,
     validate_timezone,
     validate_uuid,
 )
@@ -54,7 +45,7 @@ from server.api.validation import (
     RunsCancel,
     ThreadCronCreate,
 )
-from server.api.webhook import validate_webhook_url_or_raise
+from server.api.webhook import validate_or_drop_webhook
 from server.runtime.database import connect
 from server.runtime.retry import retry_db
 
@@ -83,10 +74,58 @@ def parse_stream_mode_param(stream_mode_param: str | None) -> list[str]:
             parsed = orjson.loads(stream_mode_param)
             if isinstance(parsed, list):
                 return parsed
-        except (orjson.JSONDecodeError, ValueError):
+        except orjson.JSONDecodeError, ValueError:
             pass
     # Single value
     return [stream_mode_param]
+
+
+# 32 `tools:<uuid>` values keep the query near 1.8 KB, under the 8 KB many
+# proxies allow, and the Go core's per-event check, which tries each value,
+# under 100 ns.
+MAX_STREAM_NAMESPACES = 32
+
+
+def parse_stream_namespaces(params: QueryParams) -> list[str]:
+    """The ``namespace`` params: the conversations a run stream keeps.
+
+    Each is a "|"-joined namespace ("" is the root graph), kept without the
+    subagents it starts.
+    """
+    namespaces = list(dict.fromkeys(params.getlist("namespace")))
+    if len(namespaces) > MAX_STREAM_NAMESPACES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"At most {MAX_STREAM_NAMESPACES} namespace values are allowed",
+        )
+    if any(ns and "" in ns.split("|") for ns in namespaces):
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid namespace: it has an empty segment",
+        )
+    return namespaces
+
+
+def stream_namespace_query(params: QueryParams) -> str:
+    """The ``namespace`` params as the query of a run stream's reconnect ``Location``.
+
+    A run-creating request ignores its other query params, so they must not
+    reach the join a reconnect makes.
+    """
+    query = urlencode([("namespace", ns) for ns in params.getlist("namespace")])
+    return f"?{query}" if query else ""
+
+
+def stream_namespace_kwargs(params: QueryParams) -> dict[str, list[str]]:
+    """``Runs.Stream.join`` kwargs for the request's ``namespace`` params.
+
+    Every runtime rejects a bad value, but only the Go core filters by
+    namespace, so the Python in-memory runtime gets none and streams everything.
+    """
+    namespaces = parse_stream_namespaces(params)
+    if not namespaces or not IS_POSTGRES_OR_GRPC_BACKEND:
+        return {}
+    return {"namespaces": namespaces}
 
 
 # Type alias for stream handlers (GrpcStreamHandler or ContextQueue).
@@ -96,6 +135,23 @@ _StreamHandler = Any
 
 _RunResultFallback = Callable[[], Awaitable[bytes]]
 
+_INTERRUPT_KEY = "__interrupt__"
+_INTERRUPT_TOKEN = _INTERRUPT_KEY.encode()
+_STATE_MODES = (b"values", b"updates")
+
+
+def _interrupts_in(chunk: bytes) -> list[Any]:
+    if _INTERRUPT_TOKEN not in chunk:
+        return []
+    try:
+        payload = orjson.loads(chunk)
+    except orjson.JSONDecodeError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    interrupts = payload.get(_INTERRUPT_KEY)
+    return interrupts if isinstance(interrupts, list) else []
+
 
 def _thread_values_fallback(thread_id: UUID) -> _RunResultFallback:
     async def fetch_thread_values() -> bytes:
@@ -103,15 +159,7 @@ def _thread_values_fallback(thread_id: UUID) -> _RunResultFallback:
             thread_iter = await Threads.get(conn, thread_id)
             try:
                 row = await anext(thread_iter)
-                # Decrypt thread fields (values, interrupts, error) if encryption is enabled
-                if IS_POSTGRES_OR_GRPC_BACKEND and not using_aes_encryption():
-                    thread = dict(row)
-                else:
-                    thread = await decrypt_response(
-                        dict(row),
-                        "thread",
-                        ["values", "interrupts", "error"],
-                    )
+                thread = dict(row)
                 if row["status"] == "error":
                     return json_dumpb({"__error__": json_loads(thread["error"])})
                 if row["status"] == "interrupted":
@@ -123,7 +171,7 @@ def _thread_values_fallback(thread_id: UUID) -> _RunResultFallback:
                             if isinstance(interrupt_list, list):
                                 interrupts.extend(interrupt_list)
                         if interrupts:
-                            return json_dumpb({"__interrupt__": interrupts})
+                            return json_dumpb({_INTERRUPT_KEY: interrupts})
                     except Exception:
                         # No interrupt, but status is interrupted from a before/after block. Default back to values.
                         pass
@@ -154,17 +202,162 @@ def _merge_feedback(body: bytes, feedback: bytes | None) -> bytes:
 def _merge_interrupts(chunks: list[bytes]) -> bytes:
     interrupts: list[Any] = []
     for chunk in chunks:
-        try:
-            payload = orjson.loads(chunk)
-        except orjson.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict):
-            continue
-        interrupt_list = payload.get("__interrupt__")
-        if isinstance(interrupt_list, list):
-            interrupts.extend(interrupt_list)
+        interrupts.extend(_interrupts_in(chunk))
 
-    return orjson.dumps({"__interrupt__": interrupts})
+    return orjson.dumps({_INTERRUPT_KEY: interrupts})
+
+
+class _RunResult:
+    __slots__ = ("_errored", "_fallback", "_feedback", "_interrupt_chunks", "_latest")
+
+    def __init__(self, fallback: _RunResultFallback | None) -> None:
+        self._errored = False
+        self._fallback = fallback
+        self._feedback: bytes | None = None
+        self._interrupt_chunks: list[bytes] = []
+        self._latest: bytes | None = None
+
+    def absorb(self, mode: bytes, chunk: bytes) -> None:
+        if mode == b"error":
+            self._latest = orjson.dumps({"__error__": orjson.Fragment(chunk)})
+            self._errored = True
+        elif mode == b"feedback":
+            self._feedback = chunk
+        elif mode in _STATE_MODES:
+            self._absorb_state(mode, chunk)
+
+    def _absorb_state(self, mode: bytes, chunk: bytes) -> None:
+        if _interrupts_in(chunk):
+            self._interrupt_chunks.append(chunk)
+            self._latest = chunk
+        elif mode == b"values":
+            self._latest = chunk
+
+    async def to_body(self) -> bytes:
+        values = await self._final_values()
+        if values is not None:
+            return _merge_feedback(values, self._feedback)
+        if self._feedback is not None:
+            return orjson.dumps({"__feedback__": orjson.loads(self._feedback)})
+        return b"{}"
+
+    async def _final_values(self) -> bytes | None:
+        if (interrupted := self._interrupt_values()) is not None:
+            return interrupted
+        if self._latest is not None:
+            return self._latest
+        return await self._fallback() if self._fallback is not None else None
+
+    def _interrupt_values(self) -> bytes | None:
+        if self._errored or not self._interrupt_chunks:
+            return None
+        if len(self._interrupt_chunks) > 1:
+            return _merge_interrupts(self._interrupt_chunks)
+        return self._interrupt_chunks[-1]
+
+
+async def _read_ended_run(run_id: UUID, thread_id: UUID) -> Run | None:
+    async with connect() as conn:
+        try:
+            return await fetchone(
+                await Runs.get(
+                    conn,
+                    run_id,
+                    thread_id=thread_id,
+                    read_mask_paths=["status", "cancel_reason"],
+                ),
+            )
+        except HTTPException as e:
+            # A rolled-back or deleted run has no ending left to report.
+            if e.status_code == 404:
+                return None
+            raise
+
+
+async def _ended_run_error(run: Run) -> bytes | None:
+    # Only a cancel leaves a run interrupted: a graph interrupt ends the
+    # run as success and interrupts its thread instead.
+    if run["status"] == "interrupted":
+        reason = run.get("cancel_reason")
+        return json_dumpb(UserInterrupt(reason) if reason else UserInterrupt())
+    if run["status"] not in ("error", "timeout"):
+        return None
+    async with connect() as conn:
+        try:
+            # The run row has no error field, and the thread keeps only its latest
+            # failure: it's this run's only while no later run exists.
+            latest = await fetchone(
+                await Runs.search(conn, run["thread_id"], limit=1, select=["run_id"]),
+            )
+            if latest["run_id"] != run["run_id"]:
+                return None
+            thread = await fetchone(
+                await Threads.get(
+                    conn,
+                    run["thread_id"],
+                    read_mask_paths=["status", "error"],
+                ),
+            )
+        except HTTPException as e:
+            # A deleted run has no ending left to report, and a user who may not
+            # list the thread's runs can't be told which failure is this run's.
+            if e.status_code in (403, 404):
+                return None
+            raise
+    if thread["status"] != "error":
+        return None
+    return json_dumpb(json_loads(thread["error"]))
+
+
+async def _join_with_outcome(
+    run_id: UUID,
+    *,
+    thread_id: UUID,
+    end: bool = False,
+    **join_kwargs: Any,
+) -> AsyncIterator[tuple[bytes, bytes, bytes | None]]:
+    """`Runs.Stream.join`, ending with how the run ended when the join didn't say.
+
+    A join gets no events from a run cancelled before it started, or from a run
+    that ended before the join: without Last-Event-ID it replays nothing, and a
+    replay has nothing left once the run's events expire. Such a join ends with
+    the run's error. With `end`, a join also ends with an `end` event carrying
+    the run's final status whenever that status can be read.
+    """
+    joined_any = ended = False
+    async for event in Runs.Stream.join(run_id, thread_id=thread_id, **join_kwargs):
+        if ended:
+            # A resume can replay `end` after the run's row is gone, and the
+            # core then reports the missing run. Keep reading instead of
+            # closing: closing early would cancel an on_disconnect=cancel run
+            # whose row still says running.
+            continue
+        ended = event[0] == b"end"
+        # `metadata` only starts an attempt and a `gap` only says events are missing,
+        # so a join that saw just those still needs the run's ending.
+        joined_any = joined_any or event[0] not in (b"metadata", b"gap")
+        yield event
+    if ended or (joined_any and not end):
+        return
+    try:
+        run = await _read_ended_run(run_id, thread_id)
+        error = None if joined_any or run is None else await _ended_run_error(run)
+    except Exception:
+        if not end:
+            raise
+        # Raising would end the stream with an error event, which reads as a
+        # failed run; without an ending, the client asks the run instead.
+        await logger.awarning(
+            "Could not read how a run ended",
+            run_id=str(run_id),
+            exc_info=True,
+        )
+        return
+    if error:
+        yield b"error", error, None
+    if end and run is not None and run["status"] not in ("pending", "running"):
+        end_data = {"run_id": run["run_id"], "status": run["status"]}
+        yield b"end", json_dumpb(end_data), None
 
 
 def _run_result_body(
@@ -180,44 +373,18 @@ def _run_result_body(
     last_chunk = ValueEvent()
 
     async def consume() -> None:
-        vchunk: bytes | None = None
-        fchunk: bytes | None = None
-        interrupt_chunks: list[bytes] = []
-        saw_error = False
-
+        result = _RunResult(fallback)
         try:
-            async for mode, chunk, _ in Runs.Stream.join(
+            async for mode, chunk, _ in _join_with_outcome(
                 run_id,
                 stream_channel=sub,
                 cancel_on_disconnect=cancel_on_disconnect,
                 thread_id=thread_id,
                 ignore_404=ignore_404,
             ):
-                if mode == b"values" or (mode == b"updates" and b"__interrupt__" in chunk):
-                    vchunk = chunk
-                    if b"__interrupt__" in chunk:
-                        interrupt_chunks.append(chunk)
-                elif mode == b"error":
-                    vchunk = orjson.dumps({"__error__": orjson.Fragment(chunk)})
-                    saw_error = True
-                elif mode == b"feedback":
-                    fchunk = chunk
+                result.absorb(mode, chunk)
 
-            # Preserve terminal error precedence over interrupt chunks.
-            if not saw_error:
-                if len(interrupt_chunks) > 1:
-                    vchunk = _merge_interrupts(interrupt_chunks)
-                elif interrupt_chunks:
-                    vchunk = interrupt_chunks[-1]
-                elif vchunk is None and fallback is not None:
-                    vchunk = await fallback()
-
-            if vchunk is not None:
-                last_chunk.set(_merge_feedback(vchunk, fchunk))
-            elif fchunk is not None:
-                last_chunk.set(orjson.dumps({"__feedback__": orjson.loads(fchunk)}))
-            else:
-                last_chunk.set(b"{}")
+            last_chunk.set(await result.to_body())
         finally:
             await sub.__aexit__(None, None, None)
 
@@ -263,8 +430,6 @@ async def create_run(request: ApiRequest):
             request.headers,
             request_start_time=request.scope.get("request_start_time_ms"),
         )
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        run = await decrypt_response(run, "run", RUN_ENCRYPTION_FIELDS)
     return ApiResponse(
         run,
         headers={"Content-Location": f"/threads/{thread_id}/runs/{run['run_id']}"},
@@ -284,11 +449,11 @@ async def create_stateless_run(request: ApiRequest):
             request.headers,
             request_start_time=request.scope.get("request_start_time_ms"),
         )
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        run = await decrypt_response(run, "run", RUN_ENCRYPTION_FIELDS)
     return ApiResponse(
         run,
-        headers={"Content-Location": f"/runs/{run['run_id']}"},
+        headers={
+            "Content-Location": f"/threads/{run['thread_id']}/runs/{run['run_id']}",
+        },
     )
 
 
@@ -310,9 +475,7 @@ async def create_stateless_run_batch(request: ApiRequest):
             for payload in batch_payload
         ]
         runs = await asyncio.gather(*coros)
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        runs = await decrypt_responses(list(runs), "run", RUN_ENCRYPTION_FIELDS)
-    return ApiResponse(runs)
+    return ApiResponse(list(runs))
 
 
 async def stream_run(
@@ -321,6 +484,7 @@ async def stream_run(
     """Create a run."""
     thread_id = request.path_params["thread_id"]
     payload = await request.json(RunCreateStreamingStateful)
+    namespace_kwargs = stream_namespace_kwargs(request.query_params)
     on_disconnect = payload.get("on_disconnect", "continue")
     run_id = uuid7()
 
@@ -344,11 +508,13 @@ async def stream_run(
 
     async def body():
         try:
-            async for event, message, stream_id in Runs.Stream.join(
+            async for event, message, stream_id in _join_with_outcome(
                 run["run_id"],
                 thread_id=thread_id,
+                end=True,
                 cancel_on_disconnect=on_disconnect == "cancel",
                 stream_channel=cast("_StreamHandler", sub),
+                **namespace_kwargs,
             ):
                 yield event, message, stream_id
         finally:
@@ -358,9 +524,11 @@ async def stream_run(
     return EventSourceResponse(
         body(),
         headers={
-            "Location": f"/threads/{thread_id}/runs/{run['run_id']}/stream",
+            "Location": f"/threads/{thread_id}/runs/{run['run_id']}/stream"
+            + stream_namespace_query(request.query_params),
             "Content-Location": f"/threads/{thread_id}/runs/{run['run_id']}",
         },
+        on_close=lambda: sub.__aexit__(None, None, None),
     )
 
 
@@ -369,6 +537,7 @@ async def stream_run_stateless(
 ):
     """Create a stateless run."""
     payload = await request.json(RunCreateStreamingStateless)
+    namespace_kwargs = stream_namespace_kwargs(request.query_params)
     payload["if_not_exists"] = "create"
     on_disconnect = payload.get("on_disconnect", "continue")
     run_id = uuid7()
@@ -395,12 +564,14 @@ async def stream_run_stateless(
 
     async def body():
         try:
-            async for event, message, stream_id in Runs.Stream.join(
+            async for event, message, stream_id in _join_with_outcome(
                 run["run_id"],
                 thread_id=run["thread_id"],
+                end=True,
                 ignore_404=True,
                 cancel_on_disconnect=on_disconnect == "cancel",
                 stream_channel=cast("_StreamHandler", sub),
+                **namespace_kwargs,
             ):
                 yield event, message, stream_id
         finally:
@@ -410,9 +581,11 @@ async def stream_run_stateless(
     return EventSourceResponse(
         body(),
         headers={
-            "Location": f"/runs/{run['run_id']}/stream",
-            "Content-Location": f"/runs/{run['run_id']}",
+            "Location": f"/threads/{run['thread_id']}/runs/{run['run_id']}/stream"
+            + stream_namespace_query(request.query_params),
+            "Content-Location": f"/threads/{run['thread_id']}/runs/{run['run_id']}",
         },
+        on_close=lambda: sub.__aexit__(None, None, None),
     )
 
 
@@ -544,10 +717,8 @@ async def list_runs(
         )
     await fetchone(thread)
 
-    # Collect and decrypt runs
+    # Collect runs
     runs_list = [run async for run in runs]
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        runs_list = await decrypt_responses(runs_list, "run", RUN_ENCRYPTION_FIELDS)
     return ApiResponse(runs_list)
 
 
@@ -571,10 +742,6 @@ async def get_run(request: ApiRequest):
     await fetchone(thread)
     run_dict = await fetchone(run)
 
-    # Decrypt run metadata and kwargs
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        run_dict = await decrypt_response(run_dict, "run", RUN_ENCRYPTION_FIELDS)
-
     return ApiResponse(run_dict)
 
 
@@ -583,6 +750,8 @@ async def join_run(request: ApiRequest):
     """Wait for a run to finish."""
     thread_id = request.path_params["thread_id"]
     run_id = request.path_params["run_id"]
+    cancel_on_disconnect_str = request.query_params.get("cancel_on_disconnect", "false")
+    cancel_on_disconnect = cancel_on_disconnect_str.lower() in {"true", "yes", "1"}
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     validate_uuid(run_id, "Invalid run ID: must be a UUID")
 
@@ -593,14 +762,19 @@ async def join_run(request: ApiRequest):
         run_id=run_id,
         thread_id=thread_id,
         sub=sub,
+        cancel_on_disconnect=cancel_on_disconnect,
         fallback=_thread_values_fallback(thread_id),
     )
+
+    # Clients reconnect to Location as-is, so it keeps the request's query.
+    query = f"?{request.url.query}" if request.url.query else ""
+    location = f"/threads/{thread_id}/runs/{run_id}/join{query}"
 
     return StreamingResponse(
         body(),
         media_type="application/json",
         headers={
-            "Location": f"/threads/{thread_id}/runs/{run_id}/join",
+            "Location": location,
             "Content-Location": f"/threads/{thread_id}/runs/{run_id}",
         },
     )
@@ -616,34 +790,90 @@ async def join_run_stream(request: ApiRequest):
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     validate_uuid(run_id, "Invalid run ID: must be a UUID")
 
-    stream_mode_param = request.query_params.get("stream_mode")
-    stream_mode = parse_stream_mode_param(stream_mode_param)
+    stream_mode = [
+        mode
+        for value in request.query_params.getlist("stream_mode")
+        for mode in parse_stream_mode_param(value)
+    ]
 
-    last_event_id = request.headers.get("last-event-id") or None
+    join_kwargs: dict[str, Any] = dict(stream_namespace_kwargs(request.query_params))
+    last_event_id = validate_stream_id(
+        request.headers.get("last-event-id") or None,
+        "Invalid last-event-id: must be a valid Redis stream ID",
+    )
+    checkpoint_id = request.query_params.get("checkpoint_id")
+    # A real Last-Event-ID, sent on a reconnect, wins over checkpoint_id, which is then
+    # neither validated nor used.
+    if last_event_id not in (None, "-"):
+        checkpoint_id = None
+    elif checkpoint_id is not None:
+        checkpoint_id = validate_uuid(
+            checkpoint_id,
+            "Invalid checkpoint_id: must be a UUID",
+        )
+    # A resume replays what the client missed from the stream's cache, which
+    # outlives a run deleted as it ends (a stateless run), so it skips this
+    # check; the join still applies the auth filters before it replays.
+    if last_event_id is None:
+        await Runs.Stream.check_run_stream_auth(run_id, thread_id)
+    if checkpoint_id:
+        # Where the checkpoint goes unused, on the in-memory runtime or a core that
+        # predates it, "-" replays the whole run instead of streaming only new events.
+        last_event_id = "-"
+        if IS_POSTGRES_OR_GRPC_BACKEND:
+            join_kwargs["checkpoint_id"] = str(checkpoint_id)
+    sub = await Runs.Stream.subscribe(run_id, thread_id)
 
     async def body():
-        sub = await Runs.Stream.subscribe(run_id, thread_id)
         try:
-            async for event, message, stream_id in Runs.Stream.join(
+            async for event, message, stream_id in _join_with_outcome(
                 run_id,
                 thread_id=thread_id,
+                end=True,
                 cancel_on_disconnect=cancel_on_disconnect,
                 stream_channel=cast("_StreamHandler", sub),
                 stream_mode=stream_mode,
                 last_event_id=last_event_id,
+                **join_kwargs,
             ):
                 yield event, message, stream_id
         finally:
             # Clean up the stream handler
             await sub.__aexit__(None, None, None)
 
+    # Clients reconnect to Location as-is, so it keeps the request's query.
+    query = f"?{request.url.query}" if request.url.query else ""
+    location = f"/threads/{thread_id}/runs/{run_id}/stream{query}"
+
     return EventSourceResponse(
         body(),
         headers={
-            "Location": f"/threads/{thread_id}/runs/{run_id}/stream",
+            "Location": location,
             "Content-Location": f"/threads/{thread_id}/runs/{run_id}",
         },
+        on_close=lambda: sub.__aexit__(None, None, None),
     )
+
+
+def _cancel_reason(
+    request: ApiRequest,
+    action: Literal["interrupt", "rollback"],
+) -> str:
+    path = "/threads/{thread_id}/runs/{run_id}/cancel"
+    reason = request.query_params.get("reason")
+    if reason is None:
+        return f"{action} requested via POST {path}"
+    if reason != "taken":
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid cancellation reason: must be 'taken'",
+        )
+    if action != "interrupt":
+        raise HTTPException(
+            status_code=422,
+            detail="Cancellation reason 'taken' requires action 'interrupt'",
+        )
+    return f"taken: input absorbed for steering via POST {path}"
 
 
 @retry_db
@@ -663,6 +893,7 @@ async def cancel_run(
         action_str if action_str in {"interrupt", "rollback"} else "interrupt",
     )
 
+    reason = _cancel_reason(request, action)
     sub = await Runs.Stream.subscribe(run_id, thread_id) if wait else None
     try:
         async with connect() as conn:
@@ -671,6 +902,7 @@ async def cancel_run(
                 [run_id],
                 action=action,
                 thread_id=thread_id,
+                reason=reason,
             )
     except Exception:
         if sub is not None:
@@ -700,6 +932,12 @@ async def cancel_runs(
     request: ApiRequest,
 ):
     """Cancel a run."""
+    if "reason" in request.query_params:
+        # A batch can partly fail without reporting which runs it cancelled.
+        raise HTTPException(
+            status_code=422,
+            detail="Cancellation reason is only supported when cancelling a single run",
+        )
     body = await request.json(RunsCancel)
     status = body.get("status")
     if status:
@@ -736,6 +974,7 @@ async def cancel_runs(
             action=action,
             thread_id=thread_id,
             status=status,
+            reason=f"{action} requested via POST /runs/cancel",
         )
     return Response(status_code=204)
 
@@ -762,45 +1001,27 @@ async def delete_run(request: ApiRequest):
 async def create_cron(request: ApiRequest):
     """Create a cron with new thread."""
     payload = await request.json(CronCreate)
-    if webhook := payload.get("webhook"):
-        await validate_webhook_url_or_raise(str(webhook))
+    await validate_or_drop_webhook(payload)
     _validate_assistant_id(payload.get("assistant_id"))
     timezone = validate_timezone(payload.get("timezone"))
 
-    # Store encryption context at payload root so cron scheduler can extract it
-    # regardless of which fields (metadata, input, config, context) are present.
-    # Use a separate variable to avoid shadowing the typed payload.
-    enc_ctx = get_encryption_context()
-    payload_for_encryption: dict = (
-        {**payload, BLOB_ENCRYPTION_CONTEXT_KEY: enc_ctx} if enc_ctx else payload
-    )
-
-    if IS_POSTGRES_OR_GRPC_BACKEND and using_custom_encryption():
-        effective_payload = payload_for_encryption
-    else:
-        effective_payload = await encrypt_request(
-            payload_for_encryption,
-            "cron",
-            CRON_PAYLOAD_ENCRYPTION_SUBFIELDS,
-        )
-
     enabled = payload.get("enabled", True)
 
-    async with connect(supports_core_api=False) as conn:
+    # gRPC/postgres Crons route through core-api and ignore ``conn`` (the default
+    # ``connect()`` yields None there); inmem uses the yielded connection.
+    async with connect() as conn:
         cron = await Crons.put(
             conn,
             thread_id=None,
             on_run_completed=payload.get("on_run_completed", "delete"),
             end_time=payload.get("end_time"),
             schedule=payload.get("schedule"),
-            payload=effective_payload,
-            metadata=effective_payload.get("metadata"),
+            payload=payload,
+            metadata=payload.get("metadata"),
             enabled=enabled,
             timezone=timezone,
         )
     cron_dict = await fetchone(cron)
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        cron_dict = await decrypt_response(cron_dict, "cron", CRON_ENCRYPTION_FIELDS)
 
     return ApiResponse(cron_dict)
 
@@ -811,43 +1032,23 @@ async def create_thread_cron(request: ApiRequest):
     thread_id = request.path_params["thread_id"]
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     payload = await request.json(ThreadCronCreate)
-    if webhook := payload.get("webhook"):
-        await validate_webhook_url_or_raise(str(webhook))
+    await validate_or_drop_webhook(payload)
     _validate_assistant_id(payload.get("assistant_id"))
     timezone = validate_timezone(payload.get("timezone"))
 
-    # Store encryption context at payload root so cron scheduler can extract it
-    # regardless of which fields (metadata, input, config, context) are present.
-    # Use a separate variable to avoid shadowing the typed payload.
-    enc_ctx = get_encryption_context()
-    payload_for_encryption: dict = (
-        {**payload, BLOB_ENCRYPTION_CONTEXT_KEY: enc_ctx} if enc_ctx else payload
-    )
-
-    if IS_POSTGRES_OR_GRPC_BACKEND and using_custom_encryption():
-        effective_payload = payload_for_encryption
-    else:
-        effective_payload = await encrypt_request(
-            payload_for_encryption,
-            "cron",
-            CRON_PAYLOAD_ENCRYPTION_SUBFIELDS,
-        )
-
-    async with connect(supports_core_api=False) as conn:
+    async with connect() as conn:
         cron = await Crons.put(
             conn,
             thread_id=thread_id,
             on_run_completed=None,
             end_time=payload.get("end_time"),
             schedule=payload.get("schedule"),
-            payload=effective_payload,
-            metadata=effective_payload.get("metadata"),
+            payload=payload,
+            metadata=payload.get("metadata"),
             enabled=payload.get("enabled", True),
             timezone=timezone,
         )
     cron_dict = await fetchone(cron)
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        cron_dict = await decrypt_response(cron_dict, "cron", CRON_ENCRYPTION_FIELDS)
 
     return ApiResponse(cron_dict)
 
@@ -860,8 +1061,6 @@ async def get_cron(request: ApiRequest) -> ApiResponse:
     async with connect() as conn:
         cron = await Crons.get(conn, cron_id)
     cron_dict = await fetchone(cron)
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        cron_dict = await decrypt_response(cron_dict, "cron", CRON_ENCRYPTION_FIELDS)
     return ApiResponse(cron_dict)
 
 
@@ -876,35 +1075,32 @@ async def patch_cron(request: ApiRequest):
         raise HTTPException(status_code=400, detail="Request body cannot be empty")
     timezone = validate_timezone(payload.get("timezone"))
 
-    if webhook := payload.get("webhook"):
-        await validate_webhook_url_or_raise(str(webhook))
-
-    # Encrypt payload subfields before storage
-    if IS_POSTGRES_OR_GRPC_BACKEND and using_custom_encryption():
-        effective_payload = payload
-    else:
-        effective_payload = await encrypt_request(
-            payload,
-            "cron",
-            CRON_PAYLOAD_ENCRYPTION_SUBFIELDS,
+    await validate_or_drop_webhook(payload)
+    # The body was non-empty above, so it is empty here only when its sole field
+    # was a webhook dropped because webhooks are disabled.
+    if not payload:
+        raise HTTPException(
+            status_code=422,
+            detail="Webhooks are disabled on this server, so `webhook` can't be updated",
         )
 
-    async with connect(supports_core_api=False) as conn:
+    # An explicit `end_time: null` clears the end time; an absent key leaves it unchanged.
+    clear_end_time = "end_time" in payload and payload["end_time"] is None
+
+    async with connect() as conn:
         cron = await Crons.update(
             conn,
             cron_id=cron_id,
             schedule=payload.get("schedule"),
             end_time=payload.get("end_time"),
+            clear_end_time=clear_end_time,
             enabled=payload.get("enabled"),
             on_run_completed=payload.get("on_run_completed"),
-            payload=effective_payload,
-            metadata=effective_payload.get("metadata"),
+            payload=payload,
+            metadata=payload.get("metadata"),
             timezone=timezone,
         )
     cron_dict = await fetchone(cron)
-
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        cron_dict = await decrypt_response(cron_dict, "cron", CRON_ENCRYPTION_FIELDS)
 
     return ApiResponse(cron_dict)
 
@@ -916,7 +1112,7 @@ async def delete_cron(request: ApiRequest):
     validate_uuid(cron_id, "Invalid cron ID: must be a UUID")
 
     try:
-        async with connect(supports_core_api=False) as conn:
+        async with connect() as conn:
             cid = await Crons.delete(
                 conn,
                 cron_id=cron_id,
@@ -939,7 +1135,7 @@ async def search_crons(request: ApiRequest):
         validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
 
     offset = int(payload.get("offset", 0))
-    async with connect(supports_core_api=False) as conn:
+    async with connect() as conn:
         crons_iter, next_offset = await Crons.search(
             conn,
             assistant_id=assistant_id,
@@ -958,9 +1154,6 @@ async def search_crons(request: ApiRequest):
         offset,
     )
 
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        crons = await decrypt_responses(crons, "cron", CRON_ENCRYPTION_FIELDS)
-
     return ApiResponse(crons, headers=response_headers)
 
 
@@ -973,7 +1166,7 @@ async def count_crons(request: ApiRequest):
     if thread_id := payload.get("thread_id"):
         validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
 
-    async with connect(supports_core_api=False) as conn:
+    async with connect() as conn:
         count = await Crons.count(
             conn,
             assistant_id=assistant_id,

@@ -14,6 +14,7 @@ from ipaddress import (
     IPv6Interface,
     IPv6Network,
 )
+from itertools import pairwise
 from pathlib import Path
 from re import Pattern
 from typing import Any, Literal, NamedTuple, cast, overload
@@ -29,9 +30,14 @@ from langgraph.errors import (
     InvalidUpdateError,
     TaskNotFound,
 )
+from langgraph.types import Send
 from starlette.exceptions import HTTPException
 
+from server.api.errors import UserInterrupt, unknown_interrupt_error
+
 logger = structlog.stdlib.get_logger(__name__)
+
+HIDDEN_ERROR_MESSAGE = "An internal error occurred"
 
 
 class Fragment(NamedTuple):
@@ -72,6 +78,8 @@ def default(obj):
     # https://github.com/ijl/orjson#serialize
     if isinstance(obj, Fragment):
         return orjson.Fragment(obj.buf)
+    if isinstance(obj, Send):
+        return {"node": obj.node, "args": obj.arg}
     if hasattr(obj, "model_dump") and callable(obj.model_dump) and not isinstance(obj, type):
         return obj.model_dump()
     elif hasattr(obj, "dict") and callable(obj.dict) and not isinstance(obj, type):
@@ -79,6 +87,8 @@ def default(obj):
     elif hasattr(obj, "_asdict") and callable(obj._asdict) and not isinstance(obj, type):
         return obj._asdict()
     elif isinstance(obj, BaseException):
+        if refusal := unknown_interrupt_error(obj):
+            return refusal
         if isinstance(
             obj,
             (
@@ -98,10 +108,12 @@ def default(obj):
                 TaskNotFound,
                 # HTTP errors (e.g. auth failures during streaming)
                 HTTPException,
+                # Run cancellation; message is a fixed server string plus ids, never user input
+                UserInterrupt,
             ),
         ):
             return {"error": type(obj).__name__, "message": str(obj)}
-        return {"error": type(obj).__name__, "message": "An internal error occurred"}
+        return {"error": type(obj).__name__, "message": HIDDEN_ERROR_MESSAGE}
     elif isinstance(obj, (set, frozenset, deque)):
         return list(obj)
     elif isinstance(obj, (timezone, ZoneInfo)):
@@ -171,7 +183,15 @@ def json_dumpb(obj) -> bytes:
     # Replace with U+FFFD (replacement character) instead of stripping,
     # so that "key\x00" becomes "key\uFFFD" rather than "key" — preventing
     # a poisoned key from projecting onto a legitimate one.
-    return dumped.replace(rb"\\u0000", rb"\\ufffd").replace(rb"\u0000", rb"\ufffd")
+    parts = dumped.split(rb"\u0000")
+    out = [parts[0]]
+    for before, after in pairwise(parts):
+        # After an odd run of backslashes, \u0000 is the text "\u0000" (its
+        # backslash escaped), not a NUL character.
+        backslashes = len(before) - len(before.rstrip(b"\\"))
+        out.append(rb"\u0000" if backslashes % 2 else rb"\ufffd")
+        out.append(after)
+    return b"".join(out)
 
 
 def json_loads(content: bytes | Fragment | dict) -> Any:

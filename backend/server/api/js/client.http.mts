@@ -40,7 +40,8 @@ const logger = createLogger({
   ],
 });
 
-const HTTP_PORT = 5557;
+// Pinned by the Python parent (see remote.py); base port is the fallback.
+const HTTP_PORT = Number(process.env.LANGGRAPH_JS_GRAPH_HTTP_PORT) || 5557;
 
 const wrapHonoApp = (app: Hono) => {
   // We do this to avoid importing Hono from server dependencies
@@ -138,7 +139,7 @@ async function main() {
   if (!http.app) throw new Error("No HTTP app path provided");
 
   // register loopback
-  const urlSmb = Symbol.for("api:url");
+  const urlSmb = Symbol.for("langgraph_api:url");
   const global = globalThis as unknown as { [urlSmb]?: string };
   global[urlSmb] = `http://localhost:${process.env.PORT || 9123}`;
 

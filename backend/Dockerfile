@@ -1,6 +1,6 @@
 # NextRole backend — the NextRole Agent Server (see backend/ARCHITECTURE.md).
 # One image, two compose services: `backend` runs uvicorn (HTTP/SSE + graph
-# workers), `core-server` runs `python -m core_server` (gRPC data plane).
+# workers), `core-server` runs `python -m server.core_server` (gRPC data plane).
 #
 # Stage 1 resolves the locked dependencies into a self-contained venv at
 # /opt/venv — outside the /deps/next-role bind mount, so the dev volume overlay
@@ -8,7 +8,7 @@
 # the backend source.
 
 # ---------- Stage 1: builder ----------
-FROM python:3.13-slim AS builder
+FROM python:3.14-slim AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.7.16 /uv /usr/local/bin/uv
 
@@ -30,7 +30,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-install-project --no-dev
 
 # ---------- Stage 2: runtime ----------
-FROM python:3.13-slim
+FROM python:3.14-slim
 
 # weasyprint + pango/harfbuzz: native stack for the career agent's PDF
 # rendering. curl/wget/vim: healthcheck + in-container debugging conveniences.

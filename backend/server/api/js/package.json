@@ -7,43 +7,42 @@
     "format": "prettier --write ."
   },
   "dependencies": {
-    "@hono/node-server": "^1.19.13",
-    "@hono/zod-validator": "^0.7.6",
-    "@langchain/core": "^1.1.48",
-    "@langchain/langgraph": "^1.2.6",
+    "@hono/node-server": "^2.1.5",
+    "@hono/zod-validator": "^0.9.1",
+    "@langchain/core": "^1.2.18",
+    "@langchain/langgraph": "^1.5.0",
     "@langchain/langgraph-api": "^1.0.3",
-    "@langchain/langgraph-checkpoint": "^1.0.0",
-    "@langchain/langgraph-ui": "^1.1.17",
+    "@langchain/langgraph-checkpoint": "^1.1.5",
+    "@langchain/langgraph-ui": "^1.5.3",
     "@types/json-schema": "^7.0.15",
-    "@typescript/vfs": "^1.6.4",
     "dedent": "^1.7.2",
-    "esbuild": "^0.28.0",
     "exit-hook": "^5.1.0",
-    "hono": "^4.12.18",
-    "p-queue": "^9.0.1",
+    "hono": "^4.13.13",
+    "p-queue": "^9.3.1",
     "p-retry": "^7.1.1",
-    "tsx": "^4.21.0",
-    "typescript": "^5.9.3",
-    "undici": "^7.24.7",
-    "uuid": "^14.0.0",
-    "vite": "^7.3.2",
+    "typescript": "^6.0.3",
+    "undici": "^7.30.1",
+    "uuid": "^14.0.3",
     "winston": "^3.19.0",
-    "zod": "^4.3.6"
+    "zod": "^4.6.7"
   },
   "resolutions": {
-    "esbuild": "^0.28.0",
-    "langsmith": ">=0.4.6",
-    "vite": "^6.4.2"
+    "@hono/node-server": ">=2.0.5",
+    "esbuild": "^0.28.2",
+    "langsmith": ">=0.11.0 <1.0.0",
+    "vite": "^6.4.5"
   },
   "devDependencies": {
     "@langchain/langgraph-sdk": "^1.5.4",
-    "@types/node": "^25.5.0",
-    "@types/react": "^19.2.14",
-    "@types/react-dom": "^19.2.3",
-    "jose": "^6.2.2",
-    "postgres": "^3.4.7",
-    "prettier": "^3.8.1",
-    "vitest": "^4.1.2"
+    "@types/node": "^26.6.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "jose": "^6.2.12",
+    "postgres": "^3.4.9",
+    "prettier": "^3.9.10",
+    "vite": "^8.3.6",
+    "vitest": "^5.0.5"
   },
   "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
 }

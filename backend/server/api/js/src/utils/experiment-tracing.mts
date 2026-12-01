@@ -1,10 +1,10 @@
 // Helpers for routing studio-experiment runs to a separate LangSmith project
 // when a JS graph is invoked via the Node sidecar.
 //
-// The Python worker (api/api/stream.py) reads the run-creation
+// The Python worker (api/langgraph_api/stream.py) reads the run-creation
 // payload's `langsmith_tracer` field and stores it under the reserved
 // configurable keys `__langsmith_project__` / `__langsmith_example_id__`
-// (see api/api/models/run.py). For Python graphs it then wraps
+// (see api/langgraph_api/models/run.py). For Python graphs it then wraps
 // execution in `langsmith.tracing_context(replicas=[...])`. Python contextvars
 // don't cross the HTTP boundary into the JS sidecar, so we read the same
 // reserved keys here and produce an equivalent replica list that the JS

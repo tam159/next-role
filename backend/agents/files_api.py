@@ -273,7 +273,7 @@ async def write_file(request: Request) -> JSONResponse:
         try:
             # validate=True: reject junk instead of silently dropping it.
             data = base64.b64decode(content, validate=True)
-        except (ValueError, binascii.Error):
+        except ValueError, binascii.Error:
             return JSONResponse({"error": "Invalid base64 content"}, status_code=400)
     else:
         data = content.encode("utf-8")

@@ -140,10 +140,12 @@ services:
         echo "object-store bucket init failed" >&2; exit 1
 
   # The gRPC data plane of the agent server (backend/server/core_server/).
-  # Owns all assistant/thread/run/cron SQL and the Redis queue doorbell/pub-sub
-  # fan-out; the backend blocks at boot until this is reachable. Same image as
-  # the backend, different command. Internal-only — no host port. Code edits
-  # under backend/server/core_server/ or backend/server/grpc_common/ need a
+  # Owns all persistence: it applies the schema migrations at boot, and serves
+  # assistants/threads/runs/crons, checkpoints, the long-term store, the Redis
+  # run queue and the replayable event streams. The backend talks to nothing
+  # else and blocks at boot until this is reachable. Same image as the backend,
+  # different command. Internal-only — no host port. Code edits under
+  # backend/server/core_server/ or backend/server/grpc_common/ need a
   # `docker compose restart core-server` (no hot reload here).
   core-server:
     build:
@@ -162,18 +164,14 @@ services:
         condition: service_healthy
     environment:
       CORE_SERVER_BIND: 0.0.0.0:50052
-      # Default is a Go-binary fallback at localhost:50051; empty disables it —
-      # all RPCs are served natively by the Python implementation.
-      CORE_SERVER_GO_FALLBACK: ""
       CORE_SERVER_POSTGRES_URI: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       CORE_SERVER_REDIS_URI: redis://redis:6379
-      # Only used to enumerate registered graph ids (assistant scoping); the
-      # graph itself is loaded by the backend service.
-      LANGSERVE_GRAPHS: >-
-        {
-          "career_agent": "/deps/next-role/backend/agents/career_agent/agents.py:career_agent",
-          "analytics_agent": "/deps/next-role/backend/agents/analytics_agent/agents.py:analytics_agent"
-        }
+      # The core owns the schema: repo-owned migrations, applied at boot under
+      # a Redis lock.
+      DB_MIGRATION_BY_CORE_API: "true"
+      MIGRATIONS_PATH: /deps/next-role/backend/storage/migrations
+      # Admin.Truncate wipes every table; nothing in this stack calls it.
+      ENABLE_ADMIN_APIS: "false"
     healthcheck:
       test:
         [
@@ -215,8 +213,6 @@ services:
       # venv lives at /opt/venv, outside the mount.)
       - /deps/next-role/backend/.venv
     depends_on:
-      redis:
-        condition: service_healthy
       postgres:
         condition: service_healthy
       core-server:
@@ -226,7 +222,6 @@ services:
       object-store-init:
         condition: service_completed_successfully
     environment:
-      REDIS_URI: redis://redis:6379
       # In-network S3 endpoint (overrides the host-side value in .env).
       OBJECT_STORE_ENDPOINT: http://object-store:8333
       # In-network analytics endpoints for the analytics agent. `.env` only
@@ -249,14 +244,19 @@ services:
       AUTH_JWKS_URL: http://frontend:3000/api/auth/jwks
       AUTH_JWT_ISSUER: http://localhost:${FRONTEND_LOCAL_PORT}
       AUTH_JWT_AUDIENCE: http://localhost:${FRONTEND_LOCAL_PORT}
+      # The agent server itself opens no database or Redis connection (the
+      # core does); this is for the usage ledger and quota checks
+      # (backend/agents/usage.py).
       POSTGRES_URI: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       # Selects the postgres backend in the runtime edition router
       # (hard-required — the router raises if unset).
       LANGGRAPH_RUNTIME_EDITION: postgres
       LSD_GRPC_SERVER_ADDRESS: core-server:50052
-      # Repo-owned migrations, applied at boot under a Redis lock (the code
-      # default is the official image's /storage/migrations).
-      MIGRATIONS_PATH: /deps/next-role/backend/storage/migrations
+      # Persistence goes through the core over gRPC: checkpoints and store via
+      # its Checkpointer/Store services, and the core applies the migrations.
+      # Both are the only supported values.
+      PREFER_GRPC_CHECKPOINTER: "true"
+      DB_MIGRATION_BY_CORE_API: "true"
       LANGSERVE_GRAPHS: >-
         {
           "career_agent": "/deps/next-role/backend/agents/career_agent/agents.py:career_agent",
@@ -274,7 +274,7 @@ services:
       interval: 60s
       timeout: 5s
       retries: 5
-      # First boot budget: migrations no-op + up to 60s waiting on core-server
+      # First boot budget: graph imports + up to 60s waiting on core-server
       # gRPC readiness.
       start_period: 60s
       start_interval: 2s

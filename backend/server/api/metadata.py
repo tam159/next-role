@@ -12,11 +12,12 @@ What is kept and why:
     ``__pregel_node_finished`` callback in ``stream.py``. Nothing reads them
     today; they are kept for possible local use (a metrics readout, debugging)
     and are never transmitted off-box.
-  * ``metadata_loop`` — still scheduled by the postgres and inmem lifespans.
-    Kept as an async no-op so that wiring keeps working without sending anything.
-  * ``HOST`` / ``PLAN`` / ``USER_API_URL`` — these are *labels* attached to each
-    run's ``config["metadata"]`` (see ``stream.py``) and to OpenAPI/A2A server
-    URLs. They are not telemetry and are retained unchanged.
+  * ``metadata_loop`` — still scheduled by the shared lifespan
+    (``runtime/lifespan.py``). Kept as an async no-op so that wiring keeps
+    working without sending anything.
+  * ``HOST`` / ``current_plan()`` / ``USER_API_URL`` — these are *labels*
+    attached to each run's ``config["metadata"]`` (see ``stream.py``) and to
+    OpenAPI/A2A server URLs. They are not telemetry and are retained unchanged.
 
 This intentionally does NOT touch LangSmith LLM tracing (LLM run traces), which
 is a separate, supported feature.
@@ -37,23 +38,31 @@ if PROJECT_ID:
         uuid.UUID(PROJECT_ID)
     except ValueError:
         raise ValueError(f"Invalid project ID: {PROJECT_ID}. Must be a valid UUID") from None
+TENANT_ID = os.getenv("LANGSMITH_TENANT_ID")
+if TENANT_ID:
+    try:
+        uuid.UUID(TENANT_ID)
+    except ValueError:
+        raise ValueError(f"Invalid tenant ID: {TENANT_ID}. Must be a valid UUID") from None
 if VARIANT == "cloud":
     HOST = "saas"
 elif PROJECT_ID:
     HOST = "byoc"
 else:
     HOST = "self-hosted"
-# Host/deployment identifiers surfaced by /info and the Prometheus label set
-# (api/meta.py). All are None for self-hosted deployments; the envs are only
-# set by managed control planes.
+# Host/deployment identifiers surfaced by /info and the metric label sets
+# (api/meta.py, metrics_otlp.py). All are empty for self-hosted deployments;
+# the envs are only set by managed control planes.
 REVISION = os.getenv("LANGSMITH_LANGGRAPH_API_REVISION")
 HOST_REVISION_ID = os.getenv("LANGSMITH_HOST_REVISION_ID")
-DEPLOYMENT_TYPE = os.getenv("LANGSMITH_HOST_DEPLOYMENT_TYPE")
-TENANT_ID = os.getenv("LANGSMITH_TENANT_ID")
-# NextRole is open source and ships no license machinery; every feature tier
-# is always on.
-PLAN = "enterprise"
+DEPLOYMENT_TYPE = os.getenv("LSD_DEPLOYMENT_TYPE", "")
 USER_API_URL = os.getenv("LANGGRAPH_API_URL", None)
+
+
+def current_plan() -> str:
+    """NextRole ships no license machinery; every feature tier is always on."""
+    return "enterprise"
+
 
 # Local-only run/node counters, maintained in-process (cumulative since startup).
 # Retained for possible local use (a metrics readout, debugging); nothing reads

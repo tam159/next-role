@@ -16,10 +16,17 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Literal
 
+from server.api import embedded_core
+
 if typing.TYPE_CHECKING:
     from packaging.version import Version
 
-    from server.api.config import AuthConfig, HttpConfig, StoreConfig
+    from server.api.config import (
+        AuthConfig,
+        HttpConfig,
+        PriorityConfig,
+        StoreConfig,
+    )
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -116,6 +123,7 @@ def _resolve_server_url(
     *,
     mount_prefix: str | None,
     tunnel: bool,
+    is_ssl: bool,
 ) -> str:
     """Return the public-facing base URL for the server.
 
@@ -125,11 +133,15 @@ def _resolve_server_url(
     """
     from server.api.utils.network import format_hostport  # noqa: PLC0415
 
-    upstream_url = f"http://{format_hostport(host, port)}"
+    upstream_url = (
+        f"http://{format_hostport(host, port)}"
+        if not is_ssl
+        else f"https://{format_hostport(host, port)}"
+    )
     if mount_prefix:
         upstream_url += mount_prefix
 
-    if not tunnel:
+    if not tunnel or is_ssl:
         return upstream_url
 
     logger.info("Starting Cloudflare Tunnel...")
@@ -181,6 +193,7 @@ def run_server(
     reload_excludes: Sequence[str] | None = None,
     store: typing.Optional["StoreConfig"] = None,
     auth: typing.Optional["AuthConfig"] = None,
+    priority: typing.Optional["PriorityConfig"] = None,
     http: typing.Optional["HttpConfig"] = None,
     ui: dict | None = None,
     webhooks: dict | None = None,
@@ -191,6 +204,8 @@ def run_server(
     allow_blocking: bool = False,
     runtime_edition: Literal["inmem", "community", "postgres"] = "inmem",
     server_level: str = "WARNING",
+    ssl_certfile: str | pathlib.Path | None = None,
+    ssl_keyfile: str | pathlib.Path | None = None,
     __redis_uri__: str | None = "fake",
     __database_uri__: str | None = ":memory:",
     __migrations_path__: str | None = "__inmem",
@@ -249,7 +264,7 @@ def run_server(
             debugpy.wait_for_client()
             logger.info("Debugger attached. Starting server...")
 
-    # Build all env patches up front so that api.config (which
+    # Build all env patches up front so that server.api.config (which
     # is read at import time) sees every config value.  LANGGRAPH_API_URL
     # is resolved inside the block (it depends on tunnel/mount_prefix) and
     # overwritten then; the empty placeholder ensures patch_environment
@@ -265,6 +280,7 @@ def run_server(
         LANGSERVE_GRAPHS=json.dumps(graphs) if graphs else None,
         LANGSMITH_LANGGRAPH_API_VARIANT="local_dev",
         LANGGRAPH_AUTH=json.dumps(auth) if auth else None,
+        LANGGRAPH_PRIORITY=json.dumps(priority) if priority else None,
         LANGGRAPH_HTTP=json.dumps(http) if http else None,
         LANGGRAPH_UI=json.dumps(ui) if ui else None,
         LANGGRAPH_WEBHOOKS=json.dumps(webhooks) if webhooks else None,
@@ -287,12 +303,33 @@ def run_server(
                 continue
             to_patch[k] = v
 
-    with patch_environment(**to_patch):
+    def _env(name: str, default: str = "") -> str:
+        if env_vars and name in env_vars:
+            return env_vars[name]
+        return os.getenv(name, default)
+
+    use_core = runtime_edition == "inmem" and _env("FF_INMEM_CORE", "true").lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+    if use_core:
+        to_patch[embedded_core.ADDRESS_ENV] = ""
+    core = (
+        embedded_core.start(None if disable_persistence else embedded_core.SQLITE_PATH)
+        if use_core
+        else contextlib.nullcontext(None)
+    )
+    with patch_environment(**to_patch), core as core_address:
+        if core_address is not None:
+            os.environ[embedded_core.ADDRESS_ENV] = core_address
+        is_ssl = ssl_certfile is not None and ssl_keyfile is not None
         local_url = _resolve_server_url(
             host,
             port,
             mount_prefix=mount_prefix,
             tunnel=tunnel,
+            is_ssl=is_ssl,
         )
         os.environ["LANGGRAPH_API_URL"] = local_url
 
@@ -301,6 +338,7 @@ def run_server(
 
         def _open_browser():
             nonlocal studio_origin, full_studio_url
+            import ssl  # noqa: PLC0415
             import webbrowser  # noqa: PLC0415
 
             thread_logger = logging.getLogger("browser_opener")
@@ -311,10 +349,14 @@ def run_server(
 
             with ThreadPoolExecutor(max_workers=1) as executor:
                 org_id_future = executor.submit(_get_org_id)
+                context = ssl._create_unverified_context() if ssl_certfile and ssl_keyfile else None
 
                 while True:
                     try:
-                        with urllib.request.urlopen(f"{local_url}/ok") as response:
+                        with urllib.request.urlopen(
+                            f"{local_url}/ok",
+                            context=context,
+                        ) as response:
                             if response.status == 200:
                                 try:
                                     org_id = org_id_future.result(timeout=3.0)
@@ -372,7 +414,7 @@ For production use, please use LangSmith Deployment.
         }
         server_level = server_level.upper()
         uvicorn.run(
-            "api.server:app",
+            "server.api.server:app",
             host=host,
             port=port,
             reload=reload,
@@ -380,13 +422,15 @@ For production use, please use LangSmith Deployment.
             access_log=False,
             reload_includes=list(reload_includes) if reload_includes else None,
             reload_excludes=list(reload_excludes) if reload_excludes else None,
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
             log_config={
                 "version": 1,
                 "incremental": False,
                 "disable_existing_loggers": False,
                 "formatters": {
                     "simple": {
-                        "class": "api.logging.Formatter",
+                        "class": "server.api.logging.Formatter",
                     },
                 },
                 "handlers": {

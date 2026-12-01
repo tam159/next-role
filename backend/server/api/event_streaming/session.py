@@ -39,7 +39,7 @@ from server.api.event_streaming.types import (
     NamespaceInfo,
     Subscription,
 )
-from server.api.metrics_datadog import (
+from server.api.metrics_otlp import (
     COUNTER_PROTOCOL_V2_BUFFER_EVICTED,
     COUNTER_PROTOCOL_V2_EVENT_EMITTED,
     COUNTER_PROTOCOL_V2_RESUME_GAP,
@@ -47,7 +47,7 @@ from server.api.metrics_datadog import (
     COUNTER_STREAMING_DATA_LOSS,
     GAUGE_PROTOCOL_V2_BUFFER_SIZE,
     HISTOGRAM_PROTOCOL_V2_REPLAYED_EVENTS,
-    get_datadog_metrics_reporter,
+    get_otlp_metrics_reporter,
 )
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -92,6 +92,17 @@ def _synth_event_id(run_id: str, *parts: str) -> str:
     """
     suffix = "|".join(parts)
     return f"synth:{run_id}:{suffix}"
+
+
+def _source_time_ms() -> int:
+    """When the source event being normalized was published, in ms.
+
+    Its stream entry id starts with that time, so a session replaying the
+    run stamps each event as the live session did. Outside an ingest scope,
+    or for an id of another shape, it's the current time.
+    """
+    ms = (_CURRENT_STREAM_ID.get() or "").partition("-")[0]
+    return int(ms) if ms.isdigit() else int(time.time() * 1000)
 
 
 class ResumeGap(Exception):
@@ -229,8 +240,8 @@ class EventStreamingSession:
     ) -> None:
         if max_buffer_size is None:
             max_buffer_size = LSD_PROTOCOL_V2_BUFFER_SIZE
-        if max_buffer_size < 1:
-            raise ValueError("max_buffer_size must be a positive integer")
+        if max_buffer_size < 0:
+            raise ValueError("max_buffer_size must be zero or a positive integer")
         self._run_id = run_id
         self._thread_id = thread_id
         self._initial_run = initial_run
@@ -252,6 +263,7 @@ class EventStreamingSession:
         self._buffer: list[dict[str, Any]] = []
         self._source_task: asyncio.Task[None] | None = None
         self._next_seq = 0
+        # 0 keeps no replay buffer, for transports that never replay from it.
         self._max_buffer_size = max_buffer_size
         self._root_graph_name = "root"
         self._terminal_lifecycle_emitted = False
@@ -506,13 +518,29 @@ class EventStreamingSession:
             return
         if event_name == "error":
             self._terminal_lifecycle_emitted = True
+            details: dict[str, Any] | None = None
             try:
                 error_data = orjson.loads(message_bytes)
+                if _is_record(error_data) and error_data.get("error") == "UserRollback":
+                    return
+                if _is_record(error_data) and error_data.get("error") == "UserInterrupt":
+                    await self._emit_namespace_lifecycle(
+                        [],
+                        "interrupted",
+                        graph_name=self._root_graph_name,
+                    )
+                    return
                 error_msg = (
                     error_data.get("message", str(error_data))
                     if _is_record(error_data)
                     else str(error_data)
                 )
+                if _is_record(error_data) and error_data.get("error") == "UnknownInterruptError":
+                    details = {
+                        key: error_data[key]
+                        for key in ("reason", "interrupt_ids", "pending_ids")
+                        if key in error_data
+                    }
             except Exception:
                 error_msg = message_bytes.decode("utf-8", errors="replace")
             await self._emit_namespace_lifecycle(
@@ -520,6 +548,7 @@ class EventStreamingSession:
                 "failed",
                 graph_name=self._root_graph_name,
                 error=error_msg,
+                details=details,
             )
             return
 
@@ -563,6 +592,10 @@ class EventStreamingSession:
         ``_CURRENT_STREAM_ID`` / ``_CURRENT_SOURCE_COUNTER`` ContextVar
         scope cleanly wraps every push triggered by this source event.
         """
+
+        if method == "interrupts":
+            await self._emit_input_answered(data)
+            return
 
         # Core ``langgraph.stream`` already emits canonical ProtocolEvent
         # objects. Re-envelope them with this session's seq/event_id so
@@ -894,7 +927,8 @@ class EventStreamingSession:
         Path 2 move together.
 
         ``timestamp`` lets Path 2 preserve the upstream transformer's
-        timestamp; Path 1 omits it and gets a fresh server-side value.
+        timestamp. Path 1 omits it and gets the time its source event was
+        published (:func:`_source_time_ms`), which a replay keeps.
 
         ``event_id`` lets synthetic-event callers (lifecycle, input,
         checkpoint, message-finalize) pass a deterministic id derived
@@ -933,7 +967,7 @@ class EventStreamingSession:
         )
         params: dict[str, Any] = {
             "namespace": namespace,
-            "timestamp": (timestamp if isinstance(timestamp, int) else int(time.time() * 1000)),
+            "timestamp": (timestamp if isinstance(timestamp, int) else _source_time_ms()),
             "data": normalized_data,
         }
         if node is not None:
@@ -976,8 +1010,9 @@ class EventStreamingSession:
         return _synth_event_id(self._run_id, str(self._next_seq))
 
     async def _push_event(self, event: dict[str, Any]) -> None:
-        self._buffer.append(event)
-        reporter = get_datadog_metrics_reporter()
+        if self._max_buffer_size:
+            self._buffer.append(event)
+        reporter = get_otlp_metrics_reporter()
         if len(self._buffer) > self._max_buffer_size:
             evicted = len(self._buffer) - self._max_buffer_size
             self._buffer = self._buffer[-self._max_buffer_size :]
@@ -1041,9 +1076,10 @@ class EventStreamingSession:
         callback for events with ``seq > since`` that match the filter,
         then the subscription is activated so live events flow.
 
-        Returns the number of events replayed. Used by both the WebSocket
-        ``subscription.subscribe`` command and the SSE event stream, which
-        accept a body ``since`` cursor to resume after a reconnect.
+        Returns the number of events replayed. Used by the WebSocket
+        ``subscription.subscribe`` and ``subscription.reconnect`` commands;
+        ``since`` resumes after a reconnect. SSE streams replay from the
+        thread's event stream instead.
 
         Raises :class:`ResumeGap` when *since* is older than the
         session's retained buffer head. This lets callers surface a
@@ -1063,7 +1099,7 @@ class EventStreamingSession:
             min_available_seq = self._buffer[0].get("seq", 0)
             if isinstance(min_available_seq, int) and since + 1 < min_available_seq:
                 try:
-                    get_datadog_metrics_reporter().inc_counter(
+                    get_otlp_metrics_reporter().inc_counter(
                         COUNTER_PROTOCOL_V2_RESUME_GAP,
                     )
                 except Exception:
@@ -1098,7 +1134,7 @@ class EventStreamingSession:
 
         subscription.active = True
         try:
-            get_datadog_metrics_reporter().record_histogram(
+            get_otlp_metrics_reporter().record_histogram(
                 HISTOGRAM_PROTOCOL_V2_REPLAYED_EVENTS,
                 float(replayed),
             )
@@ -1112,7 +1148,7 @@ class EventStreamingSession:
         event: dict[str, Any],
     ) -> bool:
         raw_method = event.get("method", "")
-        channel = "input" if raw_method == "input.requested" else raw_method
+        channel = "input" if raw_method.startswith("input.") else raw_method
         if not _is_supported_channel(channel):
             return False
         if channel == "custom":
@@ -1168,7 +1204,7 @@ class EventStreamingSession:
             # session down shortly after the first failure.
             self._transport_broken = True
             try:
-                get_datadog_metrics_reporter().inc_counter(
+                get_otlp_metrics_reporter().inc_counter(
                     COUNTER_PROTOCOL_V2_TRANSPORT_SEND_FAILURE,
                     attributes={"method": _metric_event_method(message)},
                 )
@@ -1470,6 +1506,7 @@ class EventStreamingSession:
         graph_name: str | None = None,
         error: str | None = None,
         cause: dict[str, Any] | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         key = to_namespace_key(namespace)
         if namespace and key not in self._namespaces:
@@ -1508,6 +1545,8 @@ class EventStreamingSession:
             lifecycle_data["error"] = error
         if cause is not None:
             lifecycle_data["cause"] = cause
+        if details:
+            lifecycle_data.update(details)
         await self._push_event(
             self._create_event(
                 "lifecycle",
@@ -1573,6 +1612,16 @@ class EventStreamingSession:
         namespace mismatches with ``no_such_interrupt``.
         """
         return self._pending_interrupts.get(interrupt_id)
+
+    async def _emit_input_answered(self, data: Any) -> None:
+        answered = data.get("answered") if _is_record(data) else None
+        if not isinstance(answered, list) or not answered:
+            return
+        for interrupt_id in answered:
+            self.clear_pending_interrupt(interrupt_id)
+        await self._push_event(
+            self._create_event("input.answered", [], {"interrupt_ids": answered}),
+        )
 
     def clear_pending_interrupt(self, interrupt_id: str) -> None:
         """Remove *interrupt_id* from the pending set after a successful resume."""

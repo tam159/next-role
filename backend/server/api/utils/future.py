@@ -135,13 +135,13 @@ def chain_future(source: AnyFuture, destination: AnyFuture) -> AnyFuture:
     try:
         _chain_future(source, destination)
         return destination
-    except (SystemExit, KeyboardInterrupt):
+    except SystemExit, KeyboardInterrupt:
         raise
     except BaseException as exc:
         if isinstance(destination, concurrent.futures.Future):
             if destination.set_running_or_notify_cancel():
                 destination.set_exception(exc)
-        else:
+        elif not destination.done():
             destination.set_exception(exc)
         raise
 
@@ -220,7 +220,7 @@ def run_coroutine_threadsafe(
                     _ensure_future(coro, loop=loop, name=name, context=context),
                     future,
                 )
-            except (SystemExit, KeyboardInterrupt):
+            except SystemExit, KeyboardInterrupt:
                 raise
             except BaseException as exc:
                 future.set_exception(exc)

@@ -6,7 +6,7 @@ EVENT_STREAMING_V2_CONFIG_KEY = "__event_streaming_v2"
 # are dropped (oldest-first) from the replay buffer. Internal
 # memory-safety cap — not tunable over the wire, but operators can
 # override via the ``LSD_PROTOCOL_V2_BUFFER_SIZE`` env var (see
-# ``api.config``). Evictions are tracked via
+# ``server.api.config``). Evictions are tracked via
 # ``COUNTER_STREAMING_DATA_LOSS`` with ``reason=protocol_v2_buffer_overflow``
 # and reconnects whose ``since`` cursor falls behind the buffer head
 # receive a ``resume_gap`` protocol error rather than silent

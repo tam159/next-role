@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from langchain.agents.middleware import ToolCallRequest
 
 
-def _request(**attrs: object) -> "ToolCallRequest":
+def _request(**attrs: object) -> ToolCallRequest:
     """Duck-typed ToolCallRequest — the predicate only reads `.tool_call`."""
     return cast("ToolCallRequest", SimpleNamespace(**attrs))
 

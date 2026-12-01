@@ -3,7 +3,8 @@
 The backend has two halves: the **agents** (the product) and the **agent server** (the
 platform that runs them). Both live in this directory and ship as one Docker image that the
 compose file runs as two services — `backend` (HTTP/SSE/WebSocket API + in-process graph
-workers) and `core-server` (the gRPC data plane owning the database and run queue).
+workers) and `core-server` (the gRPC data plane that owns all persistence: migrations,
+checkpoints, store, run queue, and event streams).
 
 The server implements the LangGraph Server API, so any `@langchain/langgraph-sdk` client —
 including the NextRole frontend — can talk to it, and the agents are also reachable over
@@ -23,18 +24,19 @@ backend/
 │   ├── api/                 #   ASGI app — routes, auth, streaming, graph
 │   │                        #   loading, run workers, gRPC client
 │   ├── runtime/             #   Edition router (selects the runtime backend)
-│   ├── runtime_postgres/    #   Postgres runtime: pool, migrations, queue, store
+│   ├── runtime_postgres/    #   Postgres edition: thin re-exports of the core-backed runtime
 │   ├── grpc_common/         #   gRPC contract: generated proto stubs (never
 │   │                        #   edit proto/ by hand!) + proto↔python conversion
-│   ├── core_server/         #   gRPC data plane (python -m server.core_server)
+│   ├── core_server/         #   gRPC data plane (python -m server.core_server): SQL,
+│   │                        #   migrations, checkpoints, store, run queue, streams
 │   ├── openapi.json         #   Served API spec — must sit next to api/
 │   └── logging.json         #   Uvicorn log config
-├── storage/migrations/      # Consolidated schema (000001_init.up.sql), applied at boot
+├── storage/migrations/      # Versioned schema (000001 baseline + follow-ups), applied by core-server
 ├── vendor/typst_packages/   # Typst packages rendercv needs, baked into the image
-├── tests/                   # Agent/auth/files tests plus server integration smoke tests
+├── tests/                   # Agent/auth/files tests, data-plane unit tests, server smoke tests
 ├── ARCHITECTURE.md          # Agent-server topology and maintenance guide
 ├── init.sql                 # Enables pgvector when Postgres is first initialized
-├── Dockerfile               # One image for both services (python:3.13-slim + uv)
+├── Dockerfile               # One image for both services (python:3.14-slim + uv)
 ├── pyproject.toml           # Single uv project: agent + server dependencies
 └── uv.lock                  # Reproducible Python dependency lock
 ```
@@ -54,7 +56,7 @@ docker compose up -d          # app, data, object-storage, and analytics service
 - API: `http://localhost:${LANGGRAPH_LOCAL_PORT}` — health at `/ok`, docs at `/docs`
 - Backend code hot-reloads (uvicorn `--reload` over the bind mount); `core-server` needs
   `docker compose restart core-server` after edits to `core_server/` or `grpc_common/`
-- Database schema is applied automatically at backend boot (`storage/migrations/`)
+- Database schema is applied automatically when `core-server` boots (`storage/migrations/`)
 
 ## Development
 

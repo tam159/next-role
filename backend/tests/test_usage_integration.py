@@ -7,14 +7,17 @@ written under a unique owner and deleted afterwards.
 
 import os
 import uuid
-from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import psycopg
 import pytest
 from backend.agents import usage
 from backend.agents.usage import TokenUsage
 from dotenv import load_dotenv
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 pytestmark = pytest.mark.integration
 

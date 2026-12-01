@@ -11,11 +11,15 @@ Push notifications are not implemented.
 """
 
 import asyncio
+import base64
+import binascii
 import functools
 import os
+import re
 import uuid
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Literal, NotRequired, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, cast
 
 import orjson
 import structlog
@@ -25,12 +29,33 @@ from starlette.responses import JSONResponse, Response
 from typing_extensions import TypedDict
 
 from server.api import __version__
+from server.api.api.a2a_wire import normalize_parts, to_v1_response
+from server.api.api.a2ui import (
+    A2UI_EXTENSION_URI,
+    A2UI_MIME_TYPE,
+    A2UIValidationError,
+    is_a2ui_mime_type,
+    normalize_metadata,
+    validate_client_metadata,
+    validate_payload,
+)
+from server.api.config import (
+    A2A_A2UI_ENABLED,
+    A2A_A2UI_TOOL_CALL_RESULTS,
+    A2A_ALLOWED_DATA_MIME_TYPES,
+    A2A_ALLOWED_TOOL_CALL_RESULTS,
+)
+from server.api.errors import UserInterrupt, UserRollback
 from server.api.metadata import USER_API_URL
 from server.api.route import ApiRequest, ApiRoute
 from server.api.schema import RunCommand
+from server.api.serde import json_dumpb
 from server.api.sse import EventSourceResponse
 from server.api.utils.cache import LRUCache
 from server.api.utils.uuids import uuid7
+
+if TYPE_CHECKING:
+    from langgraph_sdk.schema import RunCreateMetadata
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -38,7 +63,11 @@ logger = structlog.stdlib.get_logger(__name__)
 _assistant_schemas_cache = LRUCache[dict[str, Any]](max_size=1000, ttl=60)
 
 MAX_HISTORY_LENGTH_REQUESTED = 10
-LANGGRAPH_HISTORY_QUERY_LIMIT = 500
+HISTORY_SCOPE_EXTENSION_URI = "https://langchain.com/a2a/extensions/history-scope/v1"
+HISTORY_SCOPE_HEADER = "LangGraph-A2A-History-Scope"
+A2A_EXTENSIONS_HEADER = "A2A-Extensions"
+A2UI_EXTENSIONS_HEADER = "X-A2A-Extensions"
+HistoryScope = Literal["context", "task"]
 
 
 # ============================================================================
@@ -84,6 +113,7 @@ ERROR_CODE_PUSH_NOTIFICATION_NOT_SUPPORTED = -32003
 ERROR_CODE_UNSUPPORTED_OPERATION = -32004
 ERROR_CODE_CONTENT_TYPE_NOT_SUPPORTED = -32005
 ERROR_CODE_INVALID_AGENT_RESPONSE = -32006
+ERROR_CODE_VERSION_NOT_SUPPORTED = -32009
 
 
 # ============================================================================
@@ -91,6 +121,226 @@ ERROR_CODE_INVALID_AGENT_RESPONSE = -32006
 # ============================================================================
 
 A2A_PROTOCOL_VERSION = "1.0"
+_DEFAULT_A2A_INPUT_MODES = ("application/json", "text/plain")
+_DEFAULT_A2A_OUTPUT_MODES = ("application/json", "text/plain")
+
+
+class InvalidAgentResponseError(ValueError):
+    """Raised when public agent output cannot be represented as an A2A part."""
+
+
+@dataclass(frozen=True)
+class A2UIContext:
+    enabled: bool
+    active: bool
+    metadata: dict[str, Any]
+    extensions: list[str]
+    drop_invalid: bool = False
+    mime_type: str = A2UI_MIME_TYPE
+
+    @property
+    def negotiated(self) -> bool:
+        return self.enabled and self.active
+
+    def part_for(
+        self,
+        data: object,
+        metadata: dict[str, Any],
+        *,
+        direction: Literal["client", "server"],
+    ) -> dict[str, Any] | None:
+        if not self.negotiated:
+            return None
+        try:
+            validate_payload(data, direction=direction)
+        except A2UIValidationError:
+            if not self.drop_invalid:
+                raise
+            logger.warning("Dropping invalid A2UI payload", direction=direction)
+            return None
+        return {
+            "kind": "data",
+            "data": data,
+            "metadata": normalize_metadata(metadata, mime_type=self.mime_type),
+        }
+
+    def parts_per_message(
+        self,
+        data: object,
+        metadata: dict[str, Any],
+        *,
+        direction: Literal["client", "server"],
+    ) -> list[dict[str, Any]]:
+        part = self.part_for(data, metadata, direction=direction)
+        if part is None:
+            return []
+        messages = part["data"] if isinstance(part["data"], list) else [part["data"]]
+        return [{**part, "data": message} for message in messages]
+
+
+_A2UI_DISABLED_CONTEXT = A2UIContext(False, False, {}, [])
+
+
+@dataclass(frozen=True)
+class A2ATask:
+    task_id: str
+    context_id: str
+    run: dict[str, Any]
+    state: str
+    status_timestamp: str
+    task_ids_by_start_id: dict[str, str]
+
+
+@dataclass(frozen=True)
+class RunMessages:
+    messages: list[Any]
+    added_from: int | None
+
+    @classmethod
+    def between(cls, before: list[Any], messages: list[Any]) -> Self:
+        if messages[: len(before)] == before:
+            return cls(messages, len(before))
+        before_ids = {message.get("id") for message in before if isinstance(message, dict)}
+        if len(before_ids) != len(before) or None in before_ids:
+            return cls(messages, None)
+        last_kept = max(
+            (
+                index
+                for index, message in enumerate(messages)
+                if isinstance(message, dict) and message.get("id") in before_ids
+            ),
+            default=-1,
+        )
+        return cls(messages, last_kept + 1)
+
+    @property
+    def added(self) -> list[Any] | None:
+        return None if self.added_from is None else self.messages[self.added_from :]
+
+    def stamped(self, task_id: str) -> list[Any]:
+        if self.added_from is None or self.added_from >= len(self.messages):
+            return self.messages
+        message = self.messages[self.added_from]
+        if not isinstance(message, dict):
+            return self.messages
+        additional_kwargs = message.get("additional_kwargs")
+        additional_kwargs = dict(additional_kwargs) if isinstance(additional_kwargs, dict) else {}
+        stored_a2a = additional_kwargs.get("a2a")
+        stored_a2a = dict(stored_a2a) if isinstance(stored_a2a, dict) else {}
+        if stored_a2a.get("task_id") or stored_a2a.get("task_start_id"):
+            return self.messages
+        messages = list(self.messages)
+        messages[self.added_from] = {
+            **message,
+            "additional_kwargs": {
+                **additional_kwargs,
+                "a2a": {**stored_a2a, "task_id": task_id},
+            },
+        }
+        return messages
+
+
+# Keep each core search rate-limit charge bounded.
+_A2A_CONTEXT_SEARCH_LIMIT = 1000
+_A2A_RUN_SCAN_LIMIT = 1000
+_A2A_LIST_CONCURRENCY = 10
+_TERMINAL_TASK_STATES = frozenset(
+    {
+        "TASK_STATE_COMPLETED",
+        "TASK_STATE_FAILED",
+        "TASK_STATE_CANCELED",
+        "TASK_STATE_REJECTED",
+    },
+)
+
+
+def _a2ui_enabled(assistant: dict[str, Any]) -> bool:
+    metadata = assistant.get("metadata")
+    a2a_metadata = metadata.get("a2a") if isinstance(metadata, dict) else None
+    override = a2a_metadata.get("a2ui") if isinstance(a2a_metadata, dict) else None
+    return override if isinstance(override, bool) else A2A_A2UI_ENABLED
+
+
+def _a2ui_context_for_run(run: dict[str, Any]) -> A2UIContext:
+    metadata = run.get("metadata")
+    a2a_metadata = metadata.get("a2a") if isinstance(metadata, dict) else None
+    if not isinstance(a2a_metadata, dict):
+        a2a_metadata = {}
+    return A2UIContext(
+        enabled=a2a_metadata.get("a2ui") is True,
+        active=a2a_metadata.get("a2ui_active") is True,
+        metadata={},
+        extensions=[],
+        mime_type=(
+            a2a_metadata["a2ui_mime_type"]
+            if is_a2ui_mime_type(a2a_metadata.get("a2ui_mime_type"))
+            else A2UI_MIME_TYPE
+        ),
+    )
+
+
+def _a2a_run_metadata(
+    assistant: dict[str, Any],
+    context: A2UIContext,
+    *,
+    task_id: str | None,
+    task_start_id: str | None,
+) -> dict[str, Any]:
+    metadata = assistant.get("metadata")
+    a2a_metadata = metadata.get("a2a") if isinstance(metadata, dict) else None
+    inherited = (
+        {
+            key: value
+            for key, value in a2a_metadata.items()
+            if key not in {"task_id", "task_start_id"}
+        }
+        if context.enabled and isinstance(a2a_metadata, dict)
+        else {}
+    )
+    return {
+        "a2a": {
+            **inherited,
+            **({"task_id": task_id} if task_id else {}),
+            **({"task_start_id": task_start_id} if task_start_id else {}),
+            **({"a2ui": True, "a2ui_active": context.active} if context.enabled else {}),
+            **({"a2ui_mime_type": context.mime_type} if context.negotiated else {}),
+        },
+    }
+
+
+def _a2ui_message_context(
+    params: dict[str, Any],
+    assistant: dict[str, Any],
+    headers: Headers,
+    *,
+    default_mime_type: str = A2UI_MIME_TYPE,
+) -> A2UIContext:
+    message = params.get("message") or {}
+    metadata = message.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        raise A2UIValidationError("Invalid A2A message metadata")
+    extensions: list[str] = []
+    for header in (A2A_EXTENSIONS_HEADER, A2UI_EXTENSIONS_HEADER):
+        for header_value in headers.getlist(header):
+            for value in header_value.split(","):
+                if (extension := value.strip()) and extension not in extensions:
+                    extensions.append(extension)
+    mime_type = default_mime_type
+    for part in message.get("parts") or []:
+        part_metadata = part.get("metadata") if isinstance(part, dict) else None
+        if isinstance(part_metadata, dict) and is_a2ui_mime_type(
+            part_metadata.get("mimeType"),
+        ):
+            mime_type = part_metadata["mimeType"]
+            break
+    return A2UIContext(
+        enabled=_a2ui_enabled(assistant),
+        active=A2UI_EXTENSION_URI in extensions,
+        metadata=metadata,
+        extensions=extensions,
+        mime_type=mime_type,
+    )
+
 
 # ============================================================================
 # Legacy (v0.x) format helpers
@@ -121,6 +371,34 @@ def _normalize_input_role(role: str) -> str:
     return _ROLE_LEGACY_TO_V1.get(role, role)
 
 
+def _validate_history_length(history_length: Any) -> str | None:
+    """Return an error message when an A2A historyLength is invalid."""
+
+    if history_length is None:
+        return None
+    if (
+        not isinstance(history_length, int)
+        or isinstance(history_length, bool)
+        or history_length < 0
+    ):
+        return "historyLength must be a non-negative integer"
+    if history_length > MAX_HISTORY_LENGTH_REQUESTED:
+        return f"historyLength cannot exceed {MAX_HISTORY_LENGTH_REQUESTED}"
+    return None
+
+
+def _resolve_history_scope(
+    options: dict[str, Any],
+    headers: Headers,
+) -> tuple[HistoryScope, str | None]:
+    history_scope = options.get("historyScope")
+    if history_scope is None:
+        history_scope = headers.get(HISTORY_SCOPE_HEADER, "context")
+    if history_scope not in ("context", "task"):
+        return "context", "historyScope must be 'context' or 'task'"
+    return cast("HistoryScope", history_scope), None
+
+
 def _to_spec_format(data: Any) -> Any:
     """Recursively convert internal roles/states to A2A spec format.
 
@@ -144,6 +422,17 @@ def _to_spec_format(data: Any) -> Any:
     if isinstance(data, list):
         return [_to_spec_format(item) for item in data]
     return data
+
+
+def _serialize_a2a_sse_payload(data: Any) -> bytes:
+    """Serialize one A2A SSE payload without exposing Unicode line boundaries."""
+
+    return (
+        json_dumpb(data)
+        .replace(b"\xc2\x85", b"\\u0085")
+        .replace(b"\xe2\x80\xa8", b"\\u2028")
+        .replace(b"\xe2\x80\xa9", b"\\u2029")
+    )
 
 
 @functools.lru_cache(maxsize=1)
@@ -180,6 +469,195 @@ def _parse_task_id(task_id: str) -> tuple[str, str]:
     return "", task_id
 
 
+def _http_status_code(exception: Exception) -> int | None:
+    response = getattr(exception, "response", None)
+    return getattr(response, "status_code", None)
+
+
+def _run_a2a_metadata(run: dict[str, Any]) -> dict[str, Any]:
+    metadata = run.get("metadata")
+    a2a = metadata.get("a2a") if isinstance(metadata, dict) else None
+    return a2a if isinstance(a2a, dict) else {}
+
+
+def _task_id_for_run(context_id: str, run: dict[str, Any]) -> str:
+    stored_task_id = _run_a2a_metadata(run).get("task_id")
+    if isinstance(stored_task_id, str) and stored_task_id:
+        return stored_task_id
+    return _make_task_id(context_id, str(run["run_id"]))
+
+
+def _task_ids_by_start_id(
+    runs: list[dict[str, Any]],
+    context_id: str,
+    assistant_id: str,
+) -> dict[str, str]:
+    task_ids: dict[str, str] = {}
+    for run in runs:
+        if str(run.get("assistant_id")) != assistant_id:
+            continue
+        task_start_id = _run_a2a_metadata(run).get("task_start_id")
+        if isinstance(task_start_id, str) and task_start_id:
+            task_ids[task_start_id] = _task_id_for_run(context_id, run)
+    return task_ids
+
+
+def _run_sort_key(run: dict[str, Any]) -> tuple[str, str]:
+    created_at = run.get("created_at")
+    if isinstance(created_at, datetime):
+        created_at = created_at.isoformat()
+    return str(created_at or ""), str(run.get("run_id") or "")
+
+
+def _latest_run_id(runs: list[dict[str, Any]]) -> str | None:
+    return str(max(runs, key=_run_sort_key).get("run_id")) if runs else None
+
+
+def _runs_for_assistant(
+    runs: list[dict[str, Any]],
+    assistant_id: str,
+) -> list[dict[str, Any]]:
+    return sorted(
+        (run for run in runs if str(run.get("assistant_id")) == assistant_id),
+        key=_run_sort_key,
+        reverse=True,
+    )
+
+
+async def _list_context_runs(
+    client: LangGraphClient,
+    *,
+    context_id: str,
+    headers: Headers | dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    runs = await client.runs.list(
+        context_id,
+        limit=_A2A_RUN_SCAN_LIMIT,
+        headers=headers,
+    )
+    if len(runs) == _A2A_RUN_SCAN_LIMIT:
+        await logger.awarning(
+            "A2A context run scan reached its limit; task state or history may be truncated",
+            context_id=context_id,
+            run_scan_limit=_A2A_RUN_SCAN_LIMIT,
+        )
+    return runs
+
+
+def _lg_status_to_a2a_state(lg_status: str) -> str:
+    """Map a LangGraph run status to an A2A task state."""
+    mapping = {
+        "pending": "TASK_STATE_SUBMITTED",
+        "running": "TASK_STATE_WORKING",
+        "success": "TASK_STATE_COMPLETED",
+        # LangGraph uses this for an externally canceled run. Graph-level HITL
+        # interrupts finish the run successfully and interrupt the thread.
+        "interrupted": "TASK_STATE_CANCELED",
+        "error": "TASK_STATE_FAILED",
+        "timeout": "TASK_STATE_FAILED",
+    }
+    return mapping.get(lg_status, "TASK_STATE_SUBMITTED")
+
+
+_CANCEL_ERROR_NAMES = frozenset({UserInterrupt.__name__, UserRollback.__name__})
+
+
+def _is_cancel_error(error: object) -> bool:
+    return isinstance(error, dict) and error.get("error") in _CANCEL_ERROR_NAMES
+
+
+def _task_state_for_run(
+    run: dict[str, Any],
+    thread: dict[str, Any] | None = None,
+) -> str:
+    state = _lg_status_to_a2a_state(run.get("status", "unknown"))
+    if (
+        run.get("status") == "success"
+        and thread is not None
+        and thread.get("status") == "interrupted"
+    ):
+        return "TASK_STATE_INPUT_REQUIRED"
+    return state
+
+
+def _run_timestamp(run: dict[str, Any]) -> str:
+    timestamp = run.get("updated_at") or run.get("created_at")
+    if isinstance(timestamp, datetime):
+        return timestamp.isoformat()
+    if isinstance(timestamp, str):
+        return timestamp
+    return datetime.now(UTC).isoformat()
+
+
+async def _resolve_task(
+    client: LangGraphClient,
+    *,
+    task_id: str,
+    context_id: str | None,
+    assistant_id: str,
+    headers: Headers | dict[str, Any] | None,
+) -> A2ATask | None:
+    parsed_context_id, anchor_run_id = _parse_task_id(task_id)
+    if parsed_context_id and context_id and parsed_context_id != context_id:
+        return None
+    resolved_context_id = context_id or parsed_context_id
+    if not resolved_context_id:
+        return None
+
+    try:
+        anchor_run, thread = await asyncio.gather(
+            client.runs.get(
+                thread_id=resolved_context_id,
+                run_id=anchor_run_id,
+                headers=headers,
+            ),
+            client.threads.get(resolved_context_id, headers=headers),
+        )
+    except Exception as exc:
+        if _http_status_code(exc) in {400, 404, 422}:
+            return None
+        raise
+    if str(anchor_run.get("assistant_id")) != assistant_id:
+        return None
+
+    anchor_stored_task_id = _run_a2a_metadata(anchor_run).get("task_id")
+    if (
+        isinstance(anchor_stored_task_id, str)
+        and anchor_stored_task_id
+        and anchor_stored_task_id != task_id
+    ):
+        return None
+
+    runs = await _list_context_runs(
+        client,
+        context_id=resolved_context_id,
+        headers=headers,
+    )
+    latest_run = anchor_run
+    context_latest_run_id = _latest_run_id(runs)
+    is_context_latest = False
+    for run in _runs_for_assistant(runs, assistant_id):
+        if str(run.get("run_id")) == anchor_run_id or (
+            _run_a2a_metadata(run).get("task_id") == task_id
+        ):
+            latest_run = run
+            is_context_latest = str(run.get("run_id")) == context_latest_run_id
+            break
+
+    return A2ATask(
+        task_id=task_id,
+        context_id=resolved_context_id,
+        run=latest_run,
+        state=_task_state_for_run(latest_run, thread if is_context_latest else None),
+        status_timestamp=_run_timestamp(latest_run),
+        task_ids_by_start_id=_task_ids_by_start_id(
+            runs,
+            resolved_context_id,
+            assistant_id,
+        ),
+    )
+
+
 async def _get_assistant(
     assistant_id: str,
     headers: Headers | dict[str, Any] | None,
@@ -213,9 +691,9 @@ async def _validate_supports_messages(
     headers: Headers | dict[str, Any] | None,
     parts: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Validate that assistant supports messages if text parts are present.
+    """Validate that assistant supports messages if text or file parts are present.
 
-    If the parts contain text parts, the agent must support the 'messages' field.
+    If the parts contain text or file parts, the agent must support the 'messages' field.
     If the parts only contain data parts, no validation is performed.
 
     Args:
@@ -227,7 +705,7 @@ async def _validate_supports_messages(
         The schemas dictionary from the assistant
 
     Raises:
-        ValueError: If assistant doesn't support messages when text parts are present
+        ValueError: If assistant doesn't support messages when text or file parts are present
     """
     assistant_id = assistant["assistant_id"]
 
@@ -246,14 +724,24 @@ async def _validate_supports_messages(
                 f"Failed to get schemas for assistant '{assistant_id}': {e}",
             ) from e
 
-    # Validate messages field only if there are text parts
-    has_text_parts = any("text" in part for part in parts)
-    if has_text_parts:
+    # Validate messages field only if there are text or file parts
+    has_message_parts = any(
+        ("text" in part)
+        or ("file" in part)
+        or (
+            "data" in part
+            and isinstance(part.get("metadata"), dict)
+            and is_a2ui_mime_type(part["metadata"].get("mimeType"))
+        )
+        for part in parts
+        if isinstance(part, dict)
+    )
+    if has_message_parts:
         input_schema = schemas.get("input_schema") or schemas.get("state_schema")
         if not input_schema:
             raise ValueError(
                 f"Assistant '{assistant_id}' has no input schema defined. "
-                f"A2A conversational agents using text parts must have an input schema with a 'messages' field.",
+                f"A2A conversational agents using text or file parts must have an input schema with a 'messages' field.",
             )
 
         properties = input_schema.get("properties", {})
@@ -261,7 +749,7 @@ async def _validate_supports_messages(
             graph_id = assistant["graph_id"]
             raise ValueError(
                 f"Assistant '{assistant_id}' (graph '{graph_id}') does not support A2A conversational messages. "
-                f"Graph input schema must include a 'messages' field to accept text parts. "
+                f"Graph input schema must include a 'messages' field to accept text or file parts. "
                 f"Available input fields: {list(properties.keys())}",
             )
 
@@ -409,17 +897,10 @@ async def _maybe_promote_resume_to_command(
 
     if not context_id:
         return None, None, input_content
+    if not task_id:
+        return None, None, input_content
     if not await _is_thread_interrupted(client, context_id, headers):
         return None, None, input_content
-    if not task_id:
-        return (
-            None,
-            {
-                "code": ERROR_CODE_INVALID_PARAMS,
-                "message": "contextId and taskId are required when resuming a task",
-            },
-            input_content,
-        )
 
     if resume_source == "text" and "messages" in input_content:
         input_content = dict(input_content)
@@ -428,16 +909,60 @@ async def _maybe_promote_resume_to_command(
     return {"resume": resume_value}, None, input_content
 
 
+def _mime_to_block_type(mime_type: str | None) -> str:
+    """Map a MIME type to a LangChain multimodal content-block type."""
+    if isinstance(mime_type, str):
+        top = mime_type.split("/", 1)[0].strip().lower()
+        if top in ("image", "audio", "video"):
+            return top
+    return "file"
+
+
+def _a2a_file_part_to_content_block(part: dict[str, Any]) -> dict[str, Any]:
+    """Convert an A2A FilePart to a LangChain multimodal content block.
+
+    URI values are passed through as ``url`` and are never fetched server-side
+    (SSRF safety).
+    """
+    file_obj = part.get("file")
+    if not isinstance(file_obj, dict):
+        raise ValueError("FilePart must contain a 'file' object with 'bytes' or 'uri'.")
+    data_b64, uri = file_obj.get("bytes"), file_obj.get("uri")
+    if data_b64 is None and uri is None:
+        raise ValueError("FilePart 'file' must contain either 'bytes' or 'uri'.")
+    if data_b64 is not None and uri is not None:
+        raise ValueError("FilePart 'file' must contain only one of 'bytes' or 'uri'.")
+    mime_type = file_obj.get("mimeType")
+    block: dict[str, Any] = {"type": _mime_to_block_type(mime_type)}
+    if data_b64 is not None:
+        block["base64"] = data_b64
+    else:
+        block["url"] = uri
+    if mime_type:
+        block["mime_type"] = mime_type
+    if file_obj.get("name"):
+        block["extras"] = {"filename": file_obj["name"]}
+    return block
+
+
 def _process_a2a_message_parts(
     parts: list[dict[str, Any]],
     message_role: str,
     message_id: str,
+    *,
+    a2ui: A2UIContext,
+    task_id: str | None = None,
+    task_start_id: str | None = None,
 ) -> dict[str, Any]:
     """Convert A2A message parts to LangChain messages format.
 
+    Text-only messages keep today's per-part string content. When a file or
+    A2UI part is present, emit one consolidated message whose ``content`` is an
+    ordered list of LangChain content blocks.
+
     Args:
         parts: List of A2A message parts
-        message_role: A2A message role ("user" or "agent")
+        message_role: A2A message role ("ROLE_USER" or "ROLE_AGENT")
 
     Returns:
         Input content with messages in LangChain format
@@ -447,19 +972,73 @@ def _process_a2a_message_parts(
     """
     messages = []
     additional_data = {}
+    content_blocks: list[dict[str, Any]] = []
+    validate_client_metadata(a2ui.metadata)
+    has_content_blocks = any(
+        isinstance(part, dict)
+        and (
+            "file" in part
+            or (
+                "data" in part
+                and isinstance(part.get("metadata"), dict)
+                and is_a2ui_mime_type(part["metadata"].get("mimeType"))
+            )
+        )
+        for part in parts
+    )
+    langgraph_role = "human" if message_role == "ROLE_USER" else "assistant"
 
     for part in parts:
-        if "text" in part:
-            # Text parts become messages with role based on A2A message role
-            # Map A2A role to LangGraph role
-            langgraph_role = "human" if message_role == "ROLE_USER" else "assistant"
-            messages.append(
-                {"role": langgraph_role, "content": part["text"], "id": message_id},
+        if not isinstance(part, dict):
+            raise ValueError(
+                "Each message part must be an object. "
+                "A2A agents support 'text', 'data', and 'file' parts only.",
             )
 
+        present_keys = [k for k in ("text", "file", "data") if k in part]
+        if len(present_keys) > 1:
+            raise ValueError(
+                "Each message part must contain exactly one of 'text', 'file', or 'data'. "
+                f"Got multiple: {present_keys}.",
+            )
+
+        if "text" in part:
+            if has_content_blocks:
+                content_blocks.append({"type": "text", "text": part["text"]})
+            else:
+                messages.append(
+                    {
+                        "role": langgraph_role,
+                        "content": part["text"],
+                        "id": message_id,
+                    },
+                )
+
+        elif "file" in part:
+            content_blocks.append(_a2a_file_part_to_content_block(part))
+
         elif "data" in part:
-            # Data parts become structured input parameters
             part_data = part.get("data", {})
+            part_metadata = part.get("metadata") if isinstance(part.get("metadata"), dict) else {}
+            if is_a2ui_mime_type(part_metadata.get("mimeType")):
+                if not a2ui.enabled:
+                    raise A2UIValidationError("A2UI is not enabled for this agent")
+                if not a2ui.active:
+                    raise A2UIValidationError("The A2UI extension must be activated")
+                validate_payload(part_data, direction="client")
+                content_blocks.append(
+                    {
+                        "type": "data",
+                        "data": part_data,
+                        "metadata": normalize_metadata(
+                            part_metadata,
+                            mime_type=a2ui.mime_type,
+                        ),
+                    },
+                )
+                continue
+
+            # Non-A2UI data parts remain structured top-level input parameters.
             if not isinstance(part_data, dict):
                 raise ValueError(
                     "DataPart must contain a JSON object in the 'data' field",
@@ -468,11 +1047,32 @@ def _process_a2a_message_parts(
 
         else:
             raise ValueError(
-                "Unsupported part type. A2A agents support 'text' and 'data' parts only.",
+                "Unsupported part type. A2A agents support 'text', 'data', and 'file' parts only.",
             )
 
+    if has_content_blocks:
+        messages.append(
+            {
+                "role": langgraph_role,
+                "content": content_blocks,
+                "id": message_id,
+            },
+        )
+
+    if task_id or task_start_id or a2ui.metadata or a2ui.extensions:
+        a2a_data = {
+            **({"task_id": task_id} if task_id else {}),
+            **({"task_start_id": task_start_id} if task_start_id else {}),
+            **({"metadata": a2ui.metadata} if a2ui.metadata else {}),
+            **({"extensions": a2ui.extensions} if a2ui.extensions else {}),
+        }
+        for graph_message in messages:
+            graph_message["additional_kwargs"] = {"a2a": a2a_data}
+
     if not messages and not additional_data:
-        raise ValueError("Message must contain at least one valid text or data part")
+        raise ValueError(
+            "Message must contain at least one valid text, data, or file part",
+        )
 
     # Create input with messages in LangChain format
     input_content = {}
@@ -484,67 +1084,269 @@ def _process_a2a_message_parts(
     return input_content
 
 
-def _extract_a2a_response(result: dict[str, Any]) -> str:
-    """Extract the last assistant message from graph execution result.
+_USER_MESSAGE_TYPES = {"human", "humanmessage", "humanmessagechunk"}
+_AGENT_MESSAGE_TYPES = {"ai", "aimessage", "aimessagechunk"}
+_ROLE_DEFINED_MESSAGE_TYPES = {"chat", "chatmessage", "chatmessagechunk"}
+_USER_MESSAGE_ROLES = {"human", "user"}
+_AGENT_MESSAGE_ROLES = {"agent", "assistant"}
+_MEDIA_CONTENT_BLOCK_TYPES = {"audio", "file", "image", "video"}
 
-    Args:
-        result: Graph execution result
 
-    Returns:
-        Content of the last assistant message
+def _normalize_message_label(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.lower().replace("_", "").replace("-", "")
 
-    Raises:
-        ValueError: If result doesn't contain messages or is invalid
-    """
+
+def _a2a_role_for_message(
+    message: dict[str, Any],
+) -> Literal["ROLE_AGENT", "ROLE_USER"] | None:
+    """Map public LangChain messages to A2A roles and reject internals."""
+
+    message_type = _normalize_message_label(message.get("type"))
+    message_role = _normalize_message_label(message.get("role"))
+    type_role: Literal["ROLE_AGENT", "ROLE_USER"] | None = None
+    role_role: Literal["ROLE_AGENT", "ROLE_USER"] | None = None
+    if message_type:
+        if message_type in _USER_MESSAGE_TYPES:
+            type_role = "ROLE_USER"
+        elif message_type in _AGENT_MESSAGE_TYPES:
+            type_role = "ROLE_AGENT"
+        elif message_type in _ROLE_DEFINED_MESSAGE_TYPES:
+            pass
+        else:
+            return None
+    if message_role:
+        if message_role in _USER_MESSAGE_ROLES:
+            role_role = "ROLE_USER"
+        elif message_role in _AGENT_MESSAGE_ROLES:
+            role_role = "ROLE_AGENT"
+        else:
+            return None
+    if type_role is not None and role_role is not None and type_role != role_role:
+        return None
+    return type_role or role_role
+
+
+def _content_block_to_a2a_file_part(block: dict[str, Any]) -> dict[str, Any]:
+    """Convert one canonical LangChain media block to an A2A FilePart."""
+
+    source = next(
+        (key for key in ("base64", "data", "url") if block.get(key) is not None),
+        None,
+    )
+    if source is None:
+        raise InvalidAgentResponseError(
+            "Media content blocks must contain 'base64', 'data', or 'url'.",
+        )
+
+    value = block[source]
+    file_obj: dict[str, Any] = {}
+    if source == "url":
+        if not isinstance(value, str) or not value:
+            raise InvalidAgentResponseError(
+                "Media content block 'url' must be a non-empty string.",
+            )
+        file_obj["uri"] = value
+    else:
+        if source == "data" and isinstance(value, (bytes, bytearray)):
+            value = base64.b64encode(value).decode("ascii")
+        if not isinstance(value, str):
+            raise InvalidAgentResponseError(
+                f"Media content block '{source}' must be base64-encoded text or bytes.",
+            )
+        compact_value = "".join(value.split())
+        padded_value = compact_value + ("=" * (-len(compact_value) % 4))
+        try:
+            decoded = base64.b64decode(
+                padded_value,
+                altchars=b"-_",
+                validate=True,
+            )
+        except (binascii.Error, ValueError) as e:
+            raise InvalidAgentResponseError(
+                f"Media content block '{source}' must contain valid base64 data.",
+            ) from e
+        file_obj["bytes"] = base64.b64encode(decoded).decode("ascii")
+
+    mime_type = block.get("mime_type")
+    if mime_type is not None:
+        if not isinstance(mime_type, str):
+            raise InvalidAgentResponseError(
+                "Media content block 'mime_type' must be a string.",
+            )
+        if mime_type:
+            file_obj["mimeType"] = mime_type
+
+    filename = block.get("filename")
+    if filename is None:
+        extras = block.get("extras")
+        if isinstance(extras, dict):
+            filename = extras.get("filename")
+    if filename is not None:
+        if not isinstance(filename, str):
+            raise InvalidAgentResponseError(
+                "Media content block filename must be a string.",
+            )
+        if filename:
+            file_obj["name"] = filename
+
+    return {"kind": "file", "file": file_obj}
+
+
+def _data_block_to_a2a_part(
+    block: dict[str, Any],
+    *,
+    a2ui: A2UIContext,
+    a2ui_direction: Literal["client", "server"],
+) -> dict[str, Any] | None:
+    metadata = block.get("metadata") if isinstance(block.get("metadata"), dict) else {}
+    mime_type = metadata.get("mimeType")
+    if is_a2ui_mime_type(mime_type):
+        return a2ui.part_for(block.get("data"), metadata, direction=a2ui_direction)
+    if mime_type not in A2A_ALLOWED_DATA_MIME_TYPES:
+        return None
+    data = block.get("data")
+    if not isinstance(data, dict):
+        if a2ui.drop_invalid:
+            logger.warning("Dropping non-object data block", mime_type=mime_type)
+            return None
+        raise InvalidAgentResponseError(
+            f"Data content block with mimeType '{mime_type}' must contain a JSON object.",
+        )
+    return {"kind": "data", "data": data, "metadata": metadata}
+
+
+def _content_to_a2a_parts(
+    content: Any,
+    *,
+    a2ui: A2UIContext,
+    a2ui_direction: Literal["client", "server"] = "server",
+) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"kind": "text", "text": content}]
+    if content is None:
+        return []
+    if not isinstance(content, list):
+        return [{"kind": "text", "text": str(content)}]
+
+    parts: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+
+    def flush_text() -> None:
+        if text_parts:
+            parts.append({"kind": "text", "text": "".join(text_parts)})
+            text_parts.clear()
+
+    for block in content:
+        if isinstance(block, str):
+            text_parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                text_parts.append(text)
+        elif isinstance(block, dict) and block.get("type") == "data":
+            part = _data_block_to_a2a_part(
+                block,
+                a2ui=a2ui,
+                a2ui_direction=a2ui_direction,
+            )
+            if part is not None:
+                flush_text()
+                parts.append(part)
+        elif isinstance(block, dict) and block.get("type") in _MEDIA_CONTENT_BLOCK_TYPES:
+            flush_text()
+            parts.append(_content_block_to_a2a_file_part(block))
+
+    flush_text()
+    return parts
+
+
+def _a2a_parts_have_content(parts: list[dict[str, Any]]) -> bool:
+    """Return whether converted parts contain public text or file content."""
+
+    return any(
+        part.get("kind") in {"data", "file"}
+        or (part.get("kind") == "text" and bool(part.get("text")))
+        for part in parts
+    )
+
+
+def _content_to_text(content: Any) -> str:
+    """Convert public LangChain message content to A2A text."""
+
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                text_parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    text_parts.append(text)
+        return "".join(text_parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _current_turn(messages: list[object]) -> list[object]:
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, dict) and _a2a_role_for_message(message) == "ROLE_USER":
+            return messages[index + 1 :]
+    return messages
+
+
+def _extract_a2a_response(
+    result: dict[str, Any],
+    *,
+    a2ui: A2UIContext,
+    turn: list[object] | None = None,
+) -> list[dict[str, Any]]:
     if "__error__" in result:
-        # Let the caller handle errors
-        return str(result)
+        return [{"kind": "text", "text": str(result)}]
 
     if "messages" not in result:
-        # Fallback to the full result if no messages schema. It is not optimal to do A2A on assistants without
-        # a messages key, but it is not a hard requirement.
-        return str(result)
+        return [{"kind": "text", "text": str(result)}]
 
     messages = result["messages"]
     if not isinstance(messages, list) or not messages:
-        return str(result)
+        return [{"kind": "text", "text": str(result)}]
 
-    # Find the last assistant message
-    for message in reversed(messages):
+    turn = _current_turn(messages) if turn is None else turn
+    tool_ui = [part for message in turn for part in _tool_result_a2ui_parts(message, a2ui)]
+    for message in reversed(turn):
         if (
             isinstance(message, dict)
-            and message.get("role") == "assistant"
+            and _a2a_role_for_message(message) == "ROLE_AGENT"
             and "content" in message
-        ) or (message.get("type") == "ai" and "content" in message):
-            return message["content"]
+        ):
+            reply = _content_to_a2a_parts(message["content"], a2ui=a2ui)
+            if _a2a_parts_have_content(reply):
+                return [*reply, *tool_ui]
 
-    # If no assistant message found, return the last message content
-    last_message = messages[-1]
-    if isinstance(last_message, dict):
-        return last_message.get("content", str(last_message))
-
-    return str(last_message)
+    return tool_ui or [{"kind": "text", "text": ""}]
 
 
 def _create_interrupt_artifact(interrupts: list[dict[str, Any]]) -> dict[str, Any]:
     """Create an A2A artifact from interrupt data.
 
     Args:
-        interrupts: List of interrupt objects with 'id' and 'value' keys
+        interrupts: List of interrupt objects with 'id' and 'value' keys and an
+            optional 'response_schema'
 
     Returns:
         A2A artifact dict with interrupt data parts
     """
-    interrupt_parts = [
-        {
-            "kind": "data",
-            "data": {
-                "id": interrupt_obj.get("id"),
-                "value": interrupt_obj.get("value"),
-            },
-        }
-        for interrupt_obj in interrupts
-    ]
+    interrupt_parts = []
+    for interrupt_obj in interrupts:
+        data = {"id": interrupt_obj.get("id"), "value": interrupt_obj.get("value")}
+        if (schema := interrupt_obj.get("response_schema")) is not None:
+            data["response_schema"] = schema
+        interrupt_parts.append({"kind": "data", "data": data})
     return {
         "artifactId": str(uuid.uuid4()),
         "name": "Interrupt",
@@ -553,20 +1355,110 @@ def _create_interrupt_artifact(interrupts: list[dict[str, Any]]) -> dict[str, An
     }
 
 
-def _tool_result_data(it: dict[str, Any]) -> dict[str, Any] | None:
-    tool_call_id = it.get("tool_call_id")
-    if not isinstance(tool_call_id, str) or not tool_call_id:
+def _create_response_artifact(
+    parts: list[dict[str, Any]],
+    assistant_id: str,
+) -> dict[str, Any]:
+    """Create an A2A artifact carrying the agent's final response parts.
+
+    Shared by ``message/send`` and ``message/stream`` so both paths return the
+    same first-class Artifact shape. Per A2A spec section 3.7, task outputs
+    SHOULD be returned via Artifacts rather than embedded in a status Message.
+
+    Args:
+        parts: The final response parts (from ``_extract_a2a_response``).
+        assistant_id: The assistant ID, used only for the description.
+
+    Returns:
+        A2A artifact dict containing the ordered public response parts.
+    """
+    return {
+        "artifactId": str(uuid.uuid4()),
+        "name": "Assistant Response",
+        "description": f"Response from assistant {assistant_id}",
+        "parts": parts,
+    }
+
+
+def _create_response_artifact_update(
+    *,
+    task_id: str,
+    context_id: str,
+    parts: list[dict[str, Any]],
+    assistant_id: str,
+) -> dict[str, Any]:
+    """Create a final streaming update containing the response artifact."""
+
+    return {
+        "taskId": task_id,
+        "contextId": context_id,
+        "kind": "artifact-update",
+        "artifact": _create_response_artifact(parts, assistant_id),
+        "append": False,
+        "lastChunk": True,
+    }
+
+
+def _tool_call_id(message: dict[str, Any]) -> str | None:
+    tool_call_id = message.get("tool_call_id")
+    return tool_call_id if isinstance(tool_call_id, str) and tool_call_id else None
+
+
+def _tool_result_data(message: dict[str, Any]) -> dict[str, Any] | None:
+    tool_call_id = _tool_call_id(message)
+    if tool_call_id is None:
+        return None
+
+    if (
+        A2A_ALLOWED_TOOL_CALL_RESULTS is not None
+        and message.get("name") not in A2A_ALLOWED_TOOL_CALL_RESULTS
+    ):
         return None
 
     result: dict[str, Any] = {"toolCallId": tool_call_id}
-    content = it.get("content")
+    content = message.get("content")
     if content not in (None, ""):
         result["content"] = content
     for key in ("name", "status"):
-        value = it.get(key)
+        value = message.get(key)
         if isinstance(value, str) and value:
             result[key] = value
     return result
+
+
+def _tool_results_data_part(
+    tool_results: list[dict[str, Any]],
+    *,
+    v1: bool = False,
+) -> dict[str, Any]:
+    """Wrap one or more tool results in a single A2A DataPart."""
+
+    return {
+        "kind": "data",
+        "data": {"toolResults" if v1 else "tool_results": tool_results},
+    }
+
+
+def _tool_result_a2ui_parts(message: object, a2ui: A2UIContext) -> list[dict[str, Any]]:
+    if (
+        not a2ui.negotiated
+        or not isinstance(message, dict)
+        or message.get("name") not in A2A_A2UI_TOOL_CALL_RESULTS
+        or message.get("status") == "error"
+        or _tool_call_id(message) is None
+    ):
+        return []
+    content = message.get("content")
+    try:
+        data = orjson.loads(content) if isinstance(content, str) else content
+    except orjson.JSONDecodeError:
+        logger.warning("Dropping non-JSON A2UI tool result", tool=message.get("name"))
+        return []
+    return replace(a2ui, drop_invalid=True).parts_per_message(
+        data,
+        {"mimeType": a2ui.mime_type},
+        direction="server",
+    )
 
 
 def _lc_stream_items_to_a2a_message(
@@ -575,12 +1467,16 @@ def _lc_stream_items_to_a2a_message(
     task_id: str,
     context_id: str,
     role: Literal["ROLE_AGENT", "ROLE_USER"] = "ROLE_AGENT",
+    v1: bool = False,
 ) -> dict[str, Any]:
     """Convert LangChain stream "messages/*" items into a valid A2A Message.
 
     This takes the list found in a messages/* StreamPart's data field and
-    constructs a single A2A Message object, concatenating textual content and
-    preserving select structured metadata into a DataPart.
+    constructs a single A2A Message object. Only public agent prose becomes
+    text; internal system/tool prose and LangChain metadata are omitted.
+    Correlated tool results are published separately as a structured DataPart
+    so data-consuming clients keep receiving them without tool output ever
+    being rendered as agent speech.
 
     Args:
         items: List of LangChain message dicts from stream (e.g., with keys like
@@ -594,42 +1490,24 @@ def _lc_stream_items_to_a2a_message(
     """
     # Aggregate any text content across items
     text_parts: list[str] = []
-    # Collect a small amount of structured data for debugging/traceability
-    extra_data: dict[str, Any] = {}
-
-    def _sse_safe_text(s: str) -> str:
-        return s.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-
+    tool_results: list[dict[str, Any]] = []
     for it in items:
         if not isinstance(it, dict):
             continue
-        content = it.get("content")
-        if isinstance(content, str) and content:
-            text_parts.append(_sse_safe_text(content))
-        elif isinstance(content, list):
-            # Handle Anthropic-style content blocks: [{"type": "text", "text": "..."}]
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    text = block.get("text", "")
-                    if text:
-                        text_parts.append(_sse_safe_text(text))
-                elif isinstance(block, str) and block:
-                    text_parts.append(_sse_safe_text(block))
-
-        # Only preserve tool_calls as structured data — response_metadata is
-        # internal LangChain metadata that should not leak to A2A clients.
-        tc = it.get("tool_calls")
-        if isinstance(tc, list) and tc:
-            extra_data.setdefault("tool_calls", tc)
-        tool_result = _tool_result_data(it)
-        if tool_result is not None:
-            extra_data.setdefault("tool_results", []).append(tool_result)
+        if _a2a_role_for_message(it) is None:
+            tool_result = _tool_result_data(it)
+            if tool_result is not None:
+                tool_results.append(tool_result)
+            continue
+        text = _content_to_text(it.get("content"))
+        if text:
+            text_parts.append(text)
 
     parts: list[dict[str, Any]] = []
     if text_parts:
         parts.append({"kind": "text", "text": "".join(text_parts)})
-    if extra_data:
-        parts.append({"kind": "data", "data": extra_data})
+    if tool_results:
+        parts.append(_tool_results_data_part(tool_results, v1=v1))
 
     # Ensure we always produce a minimally valid A2A Message
     if not parts:
@@ -651,6 +1529,7 @@ def _lc_items_to_status_update_event(
     task_id: str,
     context_id: str,
     state: str = "TASK_STATE_WORKING",
+    v1: bool = False,
 ) -> dict[str, Any]:
     """Build a TaskStatusUpdateEvent embedding a converted A2A Message.
 
@@ -662,6 +1541,7 @@ def _lc_items_to_status_update_event(
         task_id=task_id,
         context_id=context_id,
         role="ROLE_AGENT",
+        v1=v1,
     )
     return {
         "taskId": task_id,
@@ -745,115 +1625,112 @@ def _map_runs_create_error_to_rpc(
     }
 
 
-def _map_runs_get_error_to_rpc(
-    exception: Exception,
-    task_id: str,
-    thread_id: str,
-) -> dict[str, Any]:
-    """Map runs.get() exceptions to A2A JSON-RPC error responses.
-
-    Args:
-        exception: Exception from runs.get()
-        task_id: The task/run ID that was requested
-        thread_id: The thread ID that was requested
-
-    Returns:
-        A2A error response dictionary
-    """
-    if hasattr(exception, "response") and hasattr(exception.response, "status_code"):
-        status_code = exception.response.status_code
-        error_text = str(exception)
-
-        status_code_handlers = {
-            404: {
-                "error": {
-                    "code": ERROR_CODE_TASK_NOT_FOUND,
-                    "message": f"Task '{task_id}' not found in thread '{thread_id}'",
-                },
-            },
-            400: {
-                "error": {
-                    "code": ERROR_CODE_INVALID_PARAMS,
-                    "message": f"Invalid request: {error_text}",
-                },
-            },
-            403: {
-                "error": {
-                    "code": ERROR_CODE_INVALID_PARAMS,
-                    "message": "Access denied to task",
-                },
-            },
-        }
-
-        return status_code_handlers.get(
-            status_code,
-            {
-                "error": {
-                    "code": ERROR_CODE_INVALID_PARAMS,
-                    "message": f"Failed to get task: {error_text}",
-                },
-            },
-        )
-
-    return {
-        "error": {
-            "code": ERROR_CODE_INTERNAL_ERROR,
-            "message": "Internal server error",
-        },
-    }
-
-
 def _convert_messages_to_a2a_format(
     messages: list[dict[str, Any]],
     task_id: str,
     context_id: str,
+    *,
+    history_length: int | None = None,
+    history_scope: HistoryScope = "context",
+    a2ui: A2UIContext,
+    task_ids_by_start_id: dict[str, str] | None = None,
+    v1: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert LangChain messages to A2A message format.
 
+    Public human/agent turns become text (and file) parts. Internal messages
+    never become prose: a system prompt or uncorrelated tool output is dropped
+    outright, while a tool result correlated by ``tool_call_id`` is published
+    as a data-only agent message so clients can consume the structured payload
+    without it being rendered as agent speech.
+
     Args:
         messages: List of LangChain messages
-        task_id: The task ID to assign to all messages
+        task_id: Requested task ID and context-scope fallback for legacy messages
         context_id: The context ID to assign to all messages
+        history_length: Maximum number of visible A2A messages to return.
+        history_scope: Whether to return the whole context or only this task.
 
     Returns:
         List of A2A messages
     """
 
+    history_a2ui = replace(a2ui, drop_invalid=True)
+
+    # A task-stamped user message starts a new provenance segment. Agent and
+    # tool messages that follow belong to that task until the next stamped turn.
+    current_task_id: str | None = None if history_scope == "task" else task_id
+    known_task_ids = (
+        set(task_ids_by_start_id.values()) if task_ids_by_start_id is not None else None
+    )
+
     # Convert each LangChain message to A2A format
     a2a_messages = []
     for msg in messages:
         if isinstance(msg, dict):
-            msg_type = msg.get("type", "ai")
-            msg_role = msg.get("role", "")
-            content = msg.get("content", "")
-            id = msg.get("id") or str(uuid7())
+            additional_kwargs = msg.get("additional_kwargs")
+            stored_a2a = (
+                additional_kwargs.get("a2a") if isinstance(additional_kwargs, dict) else None
+            )
+            stored_task_id = stored_a2a.get("task_id") if isinstance(stored_a2a, dict) else None
+            stored_task_start_id = (
+                stored_a2a.get("task_start_id") if isinstance(stored_a2a, dict) else None
+            )
+            if isinstance(stored_task_id, str) and stored_task_id:
+                current_task_id = (
+                    stored_task_id
+                    if known_task_ids is None
+                    or stored_task_id == task_id
+                    or stored_task_id in known_task_ids
+                    else None
+                )
+            elif isinstance(stored_task_start_id, str) and stored_task_start_id:
+                if task_ids_by_start_id is not None:
+                    current_task_id = task_ids_by_start_id.get(stored_task_start_id)
+                elif history_scope == "task":
+                    current_task_id = None
 
-            # Support both LangChain style (type: "human"/"ai") and OpenAI style (role: "user"/"assistant")
-            # Map to A2A roles: "human"/"user" -> "ROLE_USER", everything else -> "ROLE_AGENT"
-            a2a_role = "ROLE_USER" if msg_type == "human" or msg_role == "user" else "ROLE_AGENT"
+            if current_task_id is None:
+                continue
 
-            parts: list[dict[str, Any]] = [{"kind": "text", "text": str(content)}]
-            extra_data: dict[str, Any] = {}
-            tc = msg.get("tool_calls")
-            if isinstance(tc, list) and tc:
-                extra_data["tool_calls"] = tc
-            tool_result = _tool_result_data(msg)
-            if tool_result is not None:
-                extra_data["tool_results"] = [tool_result]
-            if extra_data:
-                parts.append({"kind": "data", "data": extra_data})
+            a2a_role = _a2a_role_for_message(msg)
+
+            if a2a_role is None:
+                parts = []
+                if (tool_result := _tool_result_data(msg)) is not None:
+                    parts.append(_tool_results_data_part([tool_result], v1=v1))
+                parts.extend(_tool_result_a2ui_parts(msg, history_a2ui))
+                if not parts:
+                    continue
+                a2a_role = "ROLE_AGENT"
+            else:
+                parts = _content_to_a2a_parts(
+                    msg.get("content", ""),
+                    a2ui=history_a2ui,
+                    a2ui_direction=("client" if a2a_role == "ROLE_USER" else "server"),
+                )
+                if a2a_role == "ROLE_AGENT" and not _a2a_parts_have_content(parts):
+                    continue
+                if not parts:
+                    parts = [{"kind": "text", "text": ""}]
 
             a2a_message = {
                 "kind": "message",
                 "role": a2a_role,
                 "parts": parts,
-                "messageId": id,
-                "taskId": task_id,
+                "messageId": msg.get("id") or str(uuid7()),
+                "taskId": current_task_id,
                 "contextId": context_id,
             }
             a2a_messages.append(a2a_message)
 
-    return a2a_messages
+    if history_scope == "task":
+        a2a_messages = [message for message in a2a_messages if message["taskId"] == task_id]
+    if history_length is None:
+        return a2a_messages
+    if history_length == 0:
+        return []
+    return a2a_messages[-history_length:]
 
 
 async def _create_task_response(
@@ -861,32 +1738,39 @@ async def _create_task_response(
     context_id: str,
     result: dict[str, Any],
     assistant_id: str,
+    a2ui: A2UIContext,
+    history_length: int | None = None,
+    history_scope: HistoryScope = "context",
+    task_ids_by_start_id: dict[str, str] | None = None,
+    turn: list[object] | None = None,
+    v1: bool = False,
 ) -> dict[str, Any]:
-    """Create A2A Task response structure for both success and failure cases.
-
-    Args:
-        task_id: The task/run ID
-        context_id: The context/thread ID
-        message: Original A2A message from request
-        result: LangGraph execution result
-        assistant_id: The assistant ID used
-        headers: Request headers
-
-    Returns:
-        A2A Task response dictionary
-    """
-    # Convert result messages to A2A message format
     messages = result.get("messages", []) or []
-    thread_history = _convert_messages_to_a2a_format(messages, task_id, context_id)
+    thread_history = _convert_messages_to_a2a_format(
+        messages,
+        task_id,
+        context_id,
+        history_length=history_length,
+        history_scope=history_scope,
+        a2ui=a2ui,
+        task_ids_by_start_id=task_ids_by_start_id,
+        v1=v1,
+    )
 
     base_task: dict[str, Any] = {
         "kind": "task",
         "id": task_id,
         "contextId": context_id,
-        "history": thread_history,
     }
+    if history_length != 0:
+        base_task["history"] = thread_history
 
-    if "__error__" in result:
+    if _is_cancel_error(result.get("__error__")):
+        base_task["status"] = {
+            "state": "TASK_STATE_CANCELED",
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+    elif "__error__" in result:
         base_task["status"] = {
             "state": "TASK_STATE_FAILED",
             "message": {
@@ -910,26 +1794,16 @@ async def _create_task_response(
         }
         base_task["artifacts"] = [_create_interrupt_artifact(result["__interrupt__"])]
     else:
-        artifact_id = str(uuid.uuid4())
-        artifacts = [
-            {
-                "artifactId": artifact_id,
-                "name": "Assistant Response",
-                "description": f"Response from assistant {assistant_id}",
-                "parts": [
-                    {
-                        "kind": "text",
-                        "text": _extract_a2a_response(result),
-                    },
-                ],
-            },
-        ]
-
         base_task["status"] = {
             "state": "TASK_STATE_COMPLETED",
             "timestamp": datetime.now(UTC).isoformat(),
         }
-        base_task["artifacts"] = artifacts
+        base_task["artifacts"] = [
+            _create_response_artifact(
+                _extract_a2a_response(result, a2ui=a2ui, turn=turn),
+                assistant_id,
+            ),
+        ]
 
     return {"result": {"task": base_task}}
 
@@ -1022,6 +1896,18 @@ async def handle_post_request(request: ApiRequest, assistant_id: str) -> Respons
             None,  # Can't echo back invalid id
         )
 
+    version = (request.headers.get("A2A-Version") or "").strip() or "0.3"
+    parsed_version = re.fullmatch(r"([0-9]+)\.([0-9]+)(?:\.[0-9]+)?", version)
+    negotiated_version = ".".join(parsed_version.groups()) if parsed_version is not None else None
+    if negotiated_version not in ("0.3", "1.0"):
+        logger.debug("Unsupported A2A version", a2a_version=version[:64])
+        return create_jsonrpc_error_response(
+            ERROR_CODE_VERSION_NOT_SUPPORTED,
+            "Unsupported A2A version. Supported versions: 0.3, 1.0",
+            message.get("id"),
+        )
+    request.state.a2a_v1_format = negotiated_version == "1.0"
+
     # Validate method type: JSON-RPC 2.0 requires method to be a String
     # Per A2A TCK, invalid method type returns "Method Not Found" (-32601)
     if method is not None and not isinstance(method, str):
@@ -1062,6 +1948,26 @@ async def handle_post_request(request: ApiRequest, assistant_id: str) -> Respons
                 "Missing or invalid 'message' in params",
                 id_,
             )
+
+    if method in (
+        "SendMessage",
+        "SendStreamingMessage",
+    ):
+        try:
+            parts = normalize_parts(
+                params["message"].get("parts", []),
+                v1=request.state.a2a_v1_format,
+            )
+        except ValueError as exc:
+            return create_jsonrpc_error_response(
+                ERROR_CODE_INVALID_PARAMS,
+                str(exc),
+                id_,
+            )
+        message = {
+            **message,
+            "params": {**params, "message": {**params["message"], "parts": parts}},
+        }
 
     accept_header = request.headers.get("Accept") or ""
     if method == "SendStreamingMessage":
@@ -1183,6 +2089,14 @@ async def handle_jsonrpc_request(
     Returns:
         JSON-RPC response
     """
+    try:
+        assistant_id = str(uuid.UUID(assistant_id))
+    except ValueError:
+        return create_jsonrpc_error_response(
+            ERROR_CODE_INVALID_PARAMS,
+            "Invalid assistant ID: must be a UUID",
+            message["id"],
+        )
     method = message["method"]
     params = message.get("params", {})
     # Route to appropriate A2A method handler
@@ -1191,11 +2105,11 @@ async def handle_jsonrpc_request(
     elif method == "SendMessage":
         result_or_error = await handle_message_send(request, params, assistant_id)
     elif method == "GetTask":
-        result_or_error = await handle_tasks_get(request, params)
+        result_or_error = await handle_tasks_get(request, params, assistant_id)
     elif method == "CancelTask":
-        result_or_error = await handle_tasks_cancel(request, params)
+        result_or_error = await handle_tasks_cancel(request, params, assistant_id)
     elif method == "ListTasks":
-        result_or_error = await handle_list_tasks(request, params)
+        result_or_error = await handle_list_tasks(request, params, assistant_id)
     elif method == "GetExtendedAgentCard":
         result_or_error = await handle_get_extended_card(request, assistant_id)
     else:
@@ -1217,7 +2131,9 @@ async def handle_jsonrpc_request(
         "id": message["id"],
         **result_or_error,
     }
-    if getattr(request.state, "a2a_spec_format", False):
+    if getattr(request.state, "a2a_v1_format", False):
+        response_body = to_v1_response(response_body)
+    elif getattr(request.state, "a2a_spec_format", False):
         response_body = _to_spec_format(response_body)
     return JSONResponse(response_body)
 
@@ -1264,6 +2180,50 @@ async def handle_message_send(
     run_context = params.get("context")
 
     try:
+        configuration = params.get("configuration")
+        if configuration is None:
+            configuration = {}
+        if not isinstance(configuration, dict):
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": "Invalid params: 'configuration' must be an object",
+                },
+            }
+        for field in ("returnImmediately", "blocking"):
+            if configuration.get(field) is not None and not isinstance(
+                configuration[field],
+                bool,
+            ):
+                return {
+                    "error": {
+                        "code": ERROR_CODE_INVALID_PARAMS,
+                        "message": f"Invalid params: '{field}' must be a boolean",
+                    },
+                }
+        return_immediately = configuration.get("returnImmediately")
+        if return_immediately is None:
+            return_immediately = configuration.get("blocking") is False
+        history_length = configuration.get("historyLength")
+        if history_error := _validate_history_length(history_length):
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": history_error,
+                },
+            }
+        history_scope, history_scope_error = _resolve_history_scope(
+            configuration,
+            request.headers,
+        )
+        if history_scope_error:
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": history_scope_error,
+                },
+            }
+
         message = params.get("message")
         if not message:
             return {
@@ -1318,10 +2278,84 @@ async def handle_message_send(
                 },
             }
 
+        requested_context_id = message.get("contextId")
+        existing_task_id = message.get("taskId")
+        if requested_context_id is not None and not isinstance(
+            requested_context_id,
+            str,
+        ):
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": "contextId must be a string",
+                },
+            }
+        if existing_task_id is not None and not isinstance(existing_task_id, str):
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": "taskId must be a string",
+                },
+            }
+
+        if existing_task_id is None:
+            context_id = requested_context_id or str(uuid.uuid4())
+            task_id = None
+            task_start_id = str(uuid7())
+            task_ids_by_start_id: dict[str, str] = {}
+            a2ui_mime_type = A2UI_MIME_TYPE
+        else:
+            task = await _resolve_task(
+                client,
+                task_id=existing_task_id,
+                context_id=requested_context_id,
+                assistant_id=assistant_id,
+                headers=request.headers,
+            )
+            if task is None:
+                return {
+                    "error": {
+                        "code": ERROR_CODE_TASK_NOT_FOUND,
+                        "message": f"Task not found: {existing_task_id}",
+                    },
+                }
+            if task.state in _TERMINAL_TASK_STATES:
+                return {
+                    "error": {
+                        "code": ERROR_CODE_UNSUPPORTED_OPERATION,
+                        "message": "A terminal task cannot accept another message",
+                    },
+                }
+            context_id = task.context_id
+            task_id = task.task_id
+            task_start_id = None
+            task_ids_by_start_id = task.task_ids_by_start_id
+            a2ui_mime_type = _a2ui_context_for_run(task.run).mime_type
+
         # Process A2A message parts into LangChain messages format
         try:
+            a2ui = _a2ui_message_context(
+                params,
+                assistant,
+                request.headers,
+                default_mime_type=a2ui_mime_type,
+            )
             message_role = _normalize_input_role(message.get("role", "ROLE_USER"))
-            input_content = _process_a2a_message_parts(parts, message_role, message_id)
+            input_content = _process_a2a_message_parts(
+                parts,
+                message_role,
+                message_id,
+                a2ui=a2ui,
+                task_id=task_id,
+                task_start_id=task_start_id,
+            )
+        except A2UIValidationError as e:
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": str(e),
+                },
+            }
         except ValueError as e:
             return {
                 "error": {
@@ -1330,12 +2364,11 @@ async def handle_message_send(
                 },
             }
 
-        context_id = message.get("contextId")
-        # Check if this is a continuation (taskId provided in message)
-        existing_task_id = message.get("taskId")
-
         # Extract and validate command (LangGraph extension for resuming interrupts)
-        command, command_error = _extract_and_validate_command(message, context_id)
+        command, command_error = _extract_and_validate_command(
+            message,
+            requested_context_id,
+        )
         if command_error:
             return {"error": command_error}
         if command is not None and command.get("resume") and existing_task_id is None:
@@ -1353,7 +2386,7 @@ async def handle_message_send(
             ) = await _maybe_promote_resume_to_command(
                 client=client,
                 parts=parts,
-                context_id=context_id,
+                context_id=context_id if existing_task_id else requested_context_id,
                 task_id=existing_task_id,
                 input_content=input_content,
                 headers=request.headers,
@@ -1367,44 +2400,147 @@ async def handle_message_send(
                 task_id=existing_task_id,
             )
 
-        # If no contextId provided, generate a UUID so we don't pass None to runs.create
-        if context_id is None:
-            context_id = str(uuid.uuid4())
+        run_metadata = _a2a_run_metadata(
+            assistant,
+            a2ui,
+            task_id=task_id,
+            task_start_id=task_start_id,
+        )
+        if return_immediately:
+            try:
+                run = await client.runs.create(
+                    thread_id=context_id,
+                    assistant_id=assistant_id,
+                    input=input_content,
+                    command=command,
+                    context=run_context,
+                    metadata=run_metadata,
+                    if_not_exists="create",
+                    headers=request.headers,
+                )
+            except Exception as e:
+                error_response = _map_runs_create_error_to_rpc(
+                    e,
+                    assistant_id,
+                    context_id,
+                )
+                if error_response.get("error", {}).get("code") == ERROR_CODE_INTERNAL_ERROR:
+                    raise
+                return error_response
+            context_id = str(run["thread_id"])
+            if task_id is None:
+                task_id = _make_task_id(context_id, str(run["run_id"]))
+            immediate_task: dict[str, Any] = {
+                "kind": "task",
+                "id": task_id,
+                "contextId": context_id,
+                "status": {
+                    "state": _task_state_for_run(run),
+                    "timestamp": _run_timestamp(run),
+                },
+            }
+            if history_length is not None and history_length != 0:
+                run_messages = await _load_run_messages(
+                    context_id,
+                    str(run["run_id"]),
+                    request.headers,
+                )
+                if not run_messages.messages:
+                    run_messages = RunMessages(input_content.get("messages", []), 0)
+                if task_start_id:
+                    task_ids_by_start_id.setdefault(task_start_id, task_id)
+                immediate_task["history"] = _convert_messages_to_a2a_format(
+                    run_messages.stamped(task_id),
+                    task_id,
+                    context_id,
+                    history_length=history_length,
+                    history_scope=history_scope,
+                    a2ui=a2ui,
+                    task_ids_by_start_id=task_ids_by_start_id,
+                    v1=getattr(getattr(request, "state", None), "a2a_v1_format", False),
+                )
+            return {"result": {"task": immediate_task}}
 
+        # runs.wait subscribes to the run before creating it, so a cancel that lands
+        # right after the run starts still reaches this call; a create followed by a
+        # join starts listening too late and misses it.
+        created: list[RunCreateMetadata] = []
         try:
-            run = await client.runs.create(
-                thread_id=context_id,
-                assistant_id=assistant_id,
-                input=input_content,
-                command=command,
-                context=run_context,
-                if_not_exists="create",
-                headers=request.headers,
+            result = cast(
+                "dict[str, Any]",
+                await client.runs.wait(
+                    thread_id=context_id,
+                    assistant_id=assistant_id,
+                    input=input_content,
+                    command=command,
+                    context=run_context,
+                    metadata=run_metadata,
+                    if_not_exists="create",
+                    raise_error=False,
+                    on_run_created=created.append,
+                    headers=request.headers,
+                ),
             )
         except Exception as e:
             error_response = _map_runs_create_error_to_rpc(e, assistant_id, context_id)
             if error_response.get("error", {}).get("code") == ERROR_CODE_INTERNAL_ERROR:
                 raise
             return error_response
+        run_id = str(created[0]["run_id"])
+        if task_id is None:
+            task_id = _make_task_id(context_id, run_id)
 
-        result = await client.runs.join(
-            thread_id=run["thread_id"],
-            run_id=run["run_id"],
-            headers=request.headers,
-        )
+        if existing_task_id is None:
+            try:
+                runs = await _list_context_runs(
+                    client,
+                    context_id=context_id,
+                    headers=request.headers,
+                )
+                task_ids_by_start_id = _task_ids_by_start_id(
+                    runs,
+                    context_id,
+                    assistant_id,
+                )
+            except Exception:
+                await logger.awarning(
+                    "Failed to resolve A2A history provenance",
+                    context_id=context_id,
+                    exc_info=True,
+                )
+            if task_start_id:
+                task_ids_by_start_id.setdefault(task_start_id, task_id)
 
-        context_id = str(run["thread_id"])
-        # If continuing an existing task, preserve the original task_id
-        # Otherwise create a new composite task_id
-        task_id = existing_task_id or _make_task_id(context_id, run["run_id"])
+        data_only_input = command is None and "messages" not in input_content
+        turn = None
+        if data_only_input or (
+            history_scope == "task" and history_length != 0 and "messages" not in input_content
+        ):
+            run_messages = await _load_run_messages(context_id, run_id, request.headers)
+            result = {**result, "messages": run_messages.stamped(task_id)}
+            if data_only_input:
+                turn = run_messages.added
 
         return await _create_task_response(
             task_id=task_id,
             context_id=context_id,
             result=result,
             assistant_id=assistant_id,
+            history_length=history_length,
+            history_scope=history_scope,
+            a2ui=a2ui,
+            task_ids_by_start_id=task_ids_by_start_id,
+            turn=turn,
+            v1=getattr(getattr(request, "state", None), "a2a_v1_format", False),
         )
 
+    except InvalidAgentResponseError as e:
+        return {
+            "error": {
+                "code": ERROR_CODE_INVALID_AGENT_RESPONSE,
+                "message": str(e),
+            },
+        }
     except Exception:
         logger.exception(f"Error in message/send for assistant {assistant_id}")
         return {
@@ -1415,41 +2551,51 @@ async def handle_message_send(
         }
 
 
+async def _latest_messages(
+    context_id: str,
+    metadata: dict[str, str],
+    headers: Headers,
+) -> list[Any] | None:
+    history = await get_client().threads.get_history(
+        context_id,
+        limit=1,
+        metadata=metadata,
+        headers=headers,
+    )
+    return (history[0]["values"].get("messages") or []) if history else None
+
+
+async def _load_run_messages(
+    context_id: str,
+    run_id: str,
+    headers: Headers,
+) -> RunMessages:
+    messages, before = await asyncio.gather(
+        _latest_messages(context_id, {"run_id": run_id}, headers),
+        _latest_messages(context_id, {"run_id": run_id, "source": "input"}, headers),
+    )
+    if messages is None:
+        return RunMessages([], None)
+    if before is None:
+        return RunMessages(messages, None)
+    return RunMessages.between(before, messages)
+
+
 async def _get_historical_messages_for_task(
     context_id: str,
     task_run_id: str,
     request_headers: Headers,
-    history_length: int | None = None,
+    *,
+    task_id: str,
 ) -> list[Any]:
-    """Get historical messages for a specific task by matching run_id."""
-    history = await get_client().threads.get_history(
-        context_id,
-        limit=LANGGRAPH_HISTORY_QUERY_LIMIT,
-        metadata={"run_id": task_run_id},
-        headers=request_headers,
-    )
-
-    if history:
-        # Find the checkpoint with the highest step number (final state for this task)
-        target_checkpoint = max(
-            history,
-            key=lambda c: c.get("metadata", {}).get("step", 0),
-        )
-        values = target_checkpoint["values"]
-        messages = values.get("messages", [])
-
-        # Apply client-requested history length limit per A2A spec
-        if history_length is not None and len(messages) > history_length:
-            # Return the most recent messages up to the limit
-            messages = messages[-history_length:]
-        return messages
-    else:
-        return []
+    run_messages = await _load_run_messages(context_id, task_run_id, request_headers)
+    return run_messages.stamped(task_id)
 
 
 async def handle_tasks_get(
     request: ApiRequest,
     params: dict[str, Any],
+    assistant_id: str,
 ) -> dict[str, Any]:
     """Handle tasks/get requests to retrieve task status.
 
@@ -1471,6 +2617,10 @@ async def handle_tasks_get(
         task_id_raw = params.get("id")
         context_id_param = params.get("contextId")
         history_length = params.get("historyLength")
+        history_scope, history_scope_error = _resolve_history_scope(
+            params,
+            request.headers,
+        )
 
         if not task_id_raw:
             return {
@@ -1479,123 +2629,144 @@ async def handle_tasks_get(
                     "message": "Missing required parameter: id (task_id)",
                 },
             }
+        if not isinstance(task_id_raw, str) or (
+            context_id_param is not None and not isinstance(context_id_param, str)
+        ):
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": "Task id and contextId must be strings",
+                },
+            }
 
-        # Parse composite task_id to extract context_id and run_id
-        parsed_context_id, run_id = _parse_task_id(task_id_raw)
-
-        # Use contextId from params if provided, otherwise from task_id
-        context_id = context_id_param or parsed_context_id
-
-        if not context_id:
-            # If task_id isn't a composite ID and no contextId provided, task doesn't exist
+        task = await _resolve_task(
+            client,
+            task_id=task_id_raw,
+            context_id=context_id_param,
+            assistant_id=assistant_id,
+            headers=request.headers,
+        )
+        if task is None:
+            location = f" in context '{context_id_param}'" if context_id_param else ""
             return {
                 "error": {
                     "code": ERROR_CODE_TASK_NOT_FOUND,
-                    "message": f"Task not found: {task_id_raw}",
+                    "message": f"Task not found: {task_id_raw}{location}",
                 },
             }
 
         # Keep original task_id for A2A response (preserve what was sent/received)
-        task_id = task_id_raw
+        task_id = task.task_id
+        context_id = task.context_id
+        run_info = task.run
 
-        # Validate history_length parameter per A2A spec
-        if history_length is not None:
-            if not isinstance(history_length, int) or history_length < 0:
-                return {
-                    "error": {
-                        "code": ERROR_CODE_INVALID_PARAMS,
-                        "message": "historyLength must be a non-negative integer",
-                    },
-                }
-            if history_length > MAX_HISTORY_LENGTH_REQUESTED:
-                return {
-                    "error": {
-                        "code": ERROR_CODE_INVALID_PARAMS,
-                        "message": f"historyLength cannot exceed {MAX_HISTORY_LENGTH_REQUESTED}",
-                    },
-                }
-
-        try:
-            # TODO: fix the N+1 query issue
-            run_info, thread_info = await asyncio.gather(
-                client.runs.get(
-                    thread_id=context_id,
-                    run_id=run_id,
-                    headers=request.headers,
-                ),
-                client.threads.get(
-                    thread_id=context_id,
-                    headers=request.headers,
-                ),
-            )
-        except Exception as e:
-            error_response = _map_runs_get_error_to_rpc(e, run_id, context_id)
-            if error_response.get("error", {}).get("code") == ERROR_CODE_INTERNAL_ERROR:
-                # For unmapped errors, re-raise to be caught by outer exception handler
-                raise
-            return error_response
+        if history_error := _validate_history_length(history_length):
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": history_error,
+                },
+            }
+        if history_scope_error:
+            return {
+                "error": {
+                    "code": ERROR_CODE_INVALID_PARAMS,
+                    "message": history_scope_error,
+                },
+            }
 
         lg_status = run_info.get("status", "unknown")
+        a2a_state = task.state
 
-        if lg_status == "pending":
-            a2a_state = "TASK_STATE_SUBMITTED"
-        elif lg_status == "running":
-            a2a_state = "TASK_STATE_WORKING"
-        elif lg_status == "success":
-            # Hack hack: if the thread **at present** is interrupted, assume
-            # the run also is interrupted
-            if thread_info.get("status") == "interrupted":
-                a2a_state = "TASK_STATE_INPUT_REQUIRED"
-            else:
-                # Inspect whether there are next tasks
-                a2a_state = "TASK_STATE_COMPLETED"
-        elif (
-            lg_status == "interrupted"
-        ):  # Note that this is if you interrupt FROM the outside (i.e., with double texting)
-            a2a_state = "TASK_STATE_INPUT_REQUIRED"
-        elif lg_status in ["error", "timeout"]:
-            a2a_state = "TASK_STATE_FAILED"
-        else:
-            a2a_state = "TASK_STATE_SUBMITTED"
+        if a2a_state in ("TASK_STATE_COMPLETED", "TASK_STATE_INPUT_REQUIRED"):
+            states, before = await asyncio.gather(
+                get_client().threads.get_history(
+                    context_id,
+                    limit=1,
+                    metadata={"run_id": str(run_info["run_id"])},
+                    headers=request.headers,
+                ),
+                _latest_messages(
+                    context_id,
+                    {"run_id": str(run_info["run_id"]), "source": "input"},
+                    request.headers,
+                ),
+            )
+            result = dict(states[0]["values"]) if states else {}
+            messages = result.get("messages", []) or []
+            run_messages = (
+                RunMessages.between(before, messages)
+                if before is not None
+                else RunMessages(messages, None)
+            )
+            if "messages" in result:
+                result["messages"] = run_messages.stamped(task_id)
+            if a2a_state == "TASK_STATE_INPUT_REQUIRED":
+                result["__interrupt__"] = states[0].get("interrupts", []) if states else []
+            response = await _create_task_response(
+                task_id=task_id,
+                context_id=context_id,
+                result=result,
+                assistant_id=assistant_id,
+                a2ui=_a2ui_context_for_run(run_info),
+                history_length=history_length,
+                history_scope=history_scope,
+                task_ids_by_start_id=task.task_ids_by_start_id,
+                turn=run_messages.added,
+                v1=getattr(getattr(request, "state", None), "a2a_v1_format", False),
+            )
+            task_response = response["result"]["task"]
+            task_response["status"]["timestamp"] = task.status_timestamp
+            return {"result": task_response}
 
-        try:
-            task_run_id = run_info.get("run_id")
-            messages = await _get_historical_messages_for_task(
-                context_id,
-                task_run_id,
-                request.headers,
-                history_length,
-            )
-            thread_history = _convert_messages_to_a2a_format(
-                messages,
-                task_id,
-                context_id,
-            )
-        except Exception as e:
-            await logger.aexception(f"Failed to get thread state for tasks/get: {e}")
-            thread_history = []
+        thread_history = []
+        if history_length != 0:
+            try:
+                task_run_id = run_info.get("run_id")
+                messages = await _get_historical_messages_for_task(
+                    context_id,
+                    task_run_id,
+                    request.headers,
+                    task_id=task_id,
+                )
+                thread_history = _convert_messages_to_a2a_format(
+                    messages,
+                    task_id,
+                    context_id,
+                    history_length=history_length,
+                    history_scope=history_scope,
+                    a2ui=_a2ui_context_for_run(run_info),
+                    task_ids_by_start_id=task.task_ids_by_start_id,
+                    v1=getattr(getattr(request, "state", None), "a2a_v1_format", False),
+                )
+            except A2UIValidationError:
+                raise
+            except InvalidAgentResponseError as e:
+                return {
+                    "error": {
+                        "code": ERROR_CODE_INVALID_AGENT_RESPONSE,
+                        "message": str(e),
+                    },
+                }
+            except Exception as e:
+                await logger.aexception(
+                    f"Failed to get thread state for tasks/get: {e}",
+                )
 
         # Build the A2A Task response
         task_response: dict[str, Any] = {
             "kind": "task",
             "id": task_id,
             "contextId": context_id,
-            "history": thread_history,
             "status": {
                 "state": a2a_state,
+                "timestamp": task.status_timestamp,
             },
         }
+        if history_length != 0:
+            task_response["history"] = thread_history
 
-        # Add result message if completed
-        if a2a_state == "TASK_STATE_COMPLETED":
-            task_response["status"]["message"] = {
-                "kind": "message",
-                "role": "ROLE_AGENT",
-                "parts": [{"kind": "text", "text": "Task completed successfully"}],
-                "messageId": str(uuid.uuid4()),
-                "taskId": task_id,
-            }
-        elif a2a_state == "TASK_STATE_FAILED":
+        if a2a_state == "TASK_STATE_FAILED":
             task_response["status"]["message"] = {
                 "kind": "message",
                 "role": "ROLE_AGENT",
@@ -1608,6 +2779,13 @@ async def handle_tasks_get(
 
         return {"result": task_response}
 
+    except InvalidAgentResponseError as e:
+        return {
+            "error": {
+                "code": ERROR_CODE_INVALID_AGENT_RESPONSE,
+                "message": str(e),
+            },
+        }
     except Exception as e:
         await logger.aexception(
             f"Error in tasks/get for task {params.get('id')}: {e!s}",
@@ -1624,6 +2802,7 @@ async def handle_tasks_get(
 async def handle_tasks_cancel(
     request: ApiRequest,
     params: dict[str, Any],
+    assistant_id: str,
 ) -> dict[str, Any]:
     """Handle tasks/cancel requests to cancel running tasks.
 
@@ -1652,13 +2831,34 @@ async def handle_tasks_cancel(
                 "message": "Missing required parameter: id (task_id)",
             },
         }
+    if not isinstance(task_id_raw, str) or (
+        context_id_param is not None and not isinstance(context_id_param, str)
+    ):
+        return {
+            "error": {
+                "code": ERROR_CODE_INVALID_PARAMS,
+                "message": "Task id and contextId must be strings",
+            },
+        }
 
-    # Parse composite task_id to extract context_id and run_id
-    parsed_context_id, run_id = _parse_task_id(task_id_raw)
-    context_id = context_id_param or parsed_context_id
+    try:
+        task = await _resolve_task(
+            client,
+            task_id=task_id_raw,
+            context_id=context_id_param,
+            assistant_id=assistant_id,
+            headers=request.headers,
+        )
+    except Exception:
+        logger.exception("Failed to resolve A2A task for cancellation")
+        return {
+            "error": {
+                "code": ERROR_CODE_INTERNAL_ERROR,
+                "message": "Failed to check task status",
+            },
+        }
 
-    if not context_id:
-        # If task_id isn't a composite ID and no contextId provided, task doesn't exist
+    if task is None:
         return {
             "error": {
                 "code": ERROR_CODE_TASK_NOT_FOUND,
@@ -1666,73 +2866,76 @@ async def handle_tasks_cancel(
             },
         }
 
-    # Check if the task exists first
-    try:
-        run_info = await client.runs.get(
-            thread_id=context_id,
-            run_id=run_id,
-            headers=request.headers,
-        )
-    except Exception as e:
-        # Check if it's a 404 error
-        if (
-            hasattr(e, "response")
-            and hasattr(e.response, "status_code")
-            and e.response.status_code == 404
-        ):
-            return {
-                "error": {
-                    "code": ERROR_CODE_TASK_NOT_FOUND,
-                    "message": f"Task not found: {task_id_raw}",
-                },
-            }
-        # For other errors, return internal error
+    if task.state in _TERMINAL_TASK_STATES:
         return {
             "error": {
-                "code": ERROR_CODE_INTERNAL_ERROR,
-                "message": f"Failed to check task status: {e!s}",
+                "code": ERROR_CODE_TASK_NOT_CANCELABLE,
+                "message": "Task is not cancelable in its current state",
             },
         }
 
-    # Check if the task is in a cancelable state
-    lg_status = run_info.get("status", "unknown")
-
-    # If task is already in a terminal state, return it as "canceled" per A2A spec
-    # The spec expects idempotent behavior - tasks/cancel always returns canceled state
-    if lg_status not in ("pending", "running"):
-        task_response = {
-            "kind": "task",
-            "id": task_id_raw,
-            "contextId": context_id,
-            "status": {
-                "state": "TASK_STATE_CANCELED",
-                "message": {
-                    "kind": "message",
-                    "role": "ROLE_AGENT",
-                    "parts": [
-                        {
-                            "kind": "text",
-                            "text": f"Task cancel acknowledged (was: {lg_status})",
-                        },
-                    ],
-                    "messageId": str(uuid.uuid4()),
-                    "taskId": task_id_raw,
-                },
-            },
-        }
-        return {"result": task_response}
-
-    # Cancel the run
+    marker_run_id: str | None = None
     try:
-        await client.runs.cancel(
-            thread_id=context_id,
-            run_id=run_id,
-            wait=True,  # Wait for cancellation to complete
-            action="interrupt",
-            headers=request.headers,
-        )
+        run_id = str(task.run["run_id"])
+        if task.state == "TASK_STATE_INPUT_REQUIRED":
+            canonical_task_id = _task_id_for_run(task.context_id, task.run)
+            marker_a2a = {**_run_a2a_metadata(task.run), "task_id": canonical_task_id}
+            marker = await client.runs.create(
+                thread_id=task.context_id,
+                assistant_id=assistant_id,
+                metadata={"a2a": marker_a2a},
+                # Keep the marker pending until it is persisted as canceled below.
+                after_seconds=3600,
+                headers=request.headers,
+            )
+            marker_run_id = str(marker["run_id"])
+            await client.runs.cancel(
+                thread_id=task.context_id,
+                run_id=marker_run_id,
+                wait=True,
+                action="interrupt",
+                headers=request.headers,
+            )
+            await client.threads.update_state(
+                task.context_id,
+                None,
+                as_node="__end__",
+                headers=request.headers,
+            )
+        elif task.run.get("status") not in {"pending", "running"}:
+            return {
+                "error": {
+                    "code": ERROR_CODE_TASK_NOT_CANCELABLE,
+                    "message": "Task has no active run to cancel",
+                },
+            }
+        else:
+            await client.runs.cancel(
+                thread_id=task.context_id,
+                run_id=run_id,
+                wait=True,
+                action="interrupt",
+                headers=request.headers,
+            )
     except Exception as e:
-        await logger.aerror(f"Failed to cancel run {run_id}: {e!s}", exc_info=True)
+        if marker_run_id is not None:
+            try:
+                await client.runs.delete(
+                    task.context_id,
+                    marker_run_id,
+                    headers=request.headers,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to roll back A2A cancellation marker",
+                    task_id=task_id_raw,
+                    marker_run_id=marker_run_id,
+                )
+        await logger.aerror(
+            "Failed to cancel A2A task",
+            task_id=task_id_raw,
+            exc_info=True,
+        )
         return {
             "error": {
                 "code": ERROR_CODE_INTERNAL_ERROR,
@@ -1744,9 +2947,10 @@ async def handle_tasks_cancel(
     task_response = {
         "kind": "task",
         "id": task_id_raw,
-        "contextId": context_id,
+        "contextId": task.context_id,
         "status": {
             "state": "TASK_STATE_CANCELED",
+            "timestamp": datetime.now(UTC).isoformat(),
             "message": {
                 "kind": "message",
                 "role": "ROLE_AGENT",
@@ -1760,22 +2964,10 @@ async def handle_tasks_cancel(
     return {"result": task_response}
 
 
-def _lg_status_to_a2a_state(lg_status: str) -> str:
-    """Map a LangGraph run status to an A2A task state."""
-    mapping = {
-        "pending": "TASK_STATE_SUBMITTED",
-        "running": "TASK_STATE_WORKING",
-        "success": "TASK_STATE_COMPLETED",
-        "interrupted": "TASK_STATE_INPUT_REQUIRED",
-        "error": "TASK_STATE_FAILED",
-        "timeout": "TASK_STATE_FAILED",
-    }
-    return mapping.get(lg_status, "TASK_STATE_SUBMITTED")
-
-
 async def handle_list_tasks(
     request: ApiRequest,
     params: dict[str, Any],
+    assistant_id: str,
 ) -> dict[str, Any]:
     """Handle ListTasks requests to list tasks with filtering and pagination.
 
@@ -1808,16 +3000,22 @@ async def handle_list_tasks(
     requested_page_size: int = raw_page_size if raw_page_size is not None else 50
 
     raw_history_length = params.get("historyLength")
-    if raw_history_length is not None and (
-        not isinstance(raw_history_length, int) or raw_history_length < 0
-    ):
+    if history_error := _validate_history_length(raw_history_length):
         return {
             "error": {
                 "code": ERROR_CODE_INVALID_PARAMS,
-                "message": "historyLength must be a non-negative integer.",
+                "message": history_error,
             },
         }
-    history_length: int = raw_history_length if raw_history_length is not None else 0
+    history_length: int | None = raw_history_length
+    history_scope, history_scope_error = _resolve_history_scope(params, request.headers)
+    if history_scope_error:
+        return {
+            "error": {
+                "code": ERROR_CODE_INVALID_PARAMS,
+                "message": history_scope_error,
+            },
+        }
 
     valid_states = {
         "TASK_STATE_SUBMITTED",
@@ -1848,7 +3046,7 @@ async def handle_list_tasks(
                 datetime.fromisoformat(status_timestamp_after.replace("Z", "+00:00"))
             else:
                 raise ValueError("Not a string")
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return {
                 "error": {
                     "code": ERROR_CODE_INVALID_PARAMS,
@@ -1869,7 +3067,7 @@ async def handle_list_tasks(
         if page_token != "":
             try:
                 int(page_token)
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 return {
                     "error": {
                         "code": ERROR_CODE_INVALID_PARAMS,
@@ -1879,48 +3077,94 @@ async def handle_list_tasks(
 
     include_artifacts = params.get("includeArtifacts", False)
     context_id = params.get("contextId")
+    if context_id is not None and not isinstance(context_id, str):
+        return {
+            "error": {
+                "code": ERROR_CODE_INVALID_PARAMS,
+                "message": "contextId must be a string.",
+            },
+        }
 
     client = _client()
 
     try:
         # Determine which threads to search
-        if context_id:
-            thread_ids = [context_id]
+        if context_id is not None:
+            try:
+                thread = await client.threads.get(context_id, headers=request.headers)
+            except Exception as exc:
+                if _http_status_code(exc) not in {400, 404, 422}:
+                    raise
+                threads = []
+            else:
+                threads = [thread]
         else:
             threads = await client.threads.search(
-                limit=1000,
+                limit=_A2A_CONTEXT_SEARCH_LIMIT,
                 headers=request.headers,
             )
-            thread_ids = [t["thread_id"] for t in threads]
 
-        # Collect all runs from matching threads
-        all_tasks: list[dict[str, Any]] = []
-        for tid in thread_ids:
-            try:
-                runs = await client.runs.list(
-                    tid,
-                    limit=100,
-                    headers=request.headers,
+        # ponytail: runs are thread-scoped; bounded fan-out is the smallest safe
+        # option until the core API supports bulk run searches across threads.
+        semaphore = asyncio.Semaphore(_A2A_LIST_CONCURRENCY)
+
+        async def list_thread_runs(thread: dict[str, Any]) -> list[dict[str, Any]]:
+            tid = str(thread["thread_id"])
+            async with semaphore:
+                try:
+                    return await _list_context_runs(
+                        client,
+                        context_id=tid,
+                        headers=request.headers,
+                    )
+                except Exception as exc:
+                    if _http_status_code(exc) in {401, 403}:
+                        raise
+                    await logger.awarning(
+                        "Failed to list runs for A2A context",
+                        context_id=tid,
+                        exc_info=True,
+                    )
+                    return []
+
+        runs_by_thread = await asyncio.gather(
+            *(list_thread_runs(thread) for thread in threads),
+        )
+
+        # Collect all tasks from matching threads.
+        tasks_by_id: dict[str, dict[str, Any]] = {}
+        seen_task_ids: set[str] = set()
+        a2ui_by_task_id: dict[str, A2UIContext] = {}
+        run_id_by_task_id: dict[str, str] = {}
+        task_ids_by_start_id_by_context: dict[str, dict[str, str]] = {}
+        for thread, runs in zip(threads, runs_by_thread, strict=True):
+            tid = str(thread["thread_id"])
+            context_latest_run_id = _latest_run_id(runs)
+            task_ids_by_start_id_by_context[tid] = _task_ids_by_start_id(
+                runs,
+                tid,
+                assistant_id,
+            )
+            for run in _runs_for_assistant(runs, assistant_id):
+                task_id = _task_id_for_run(tid, run)
+                if task_id in seen_task_ids:
+                    continue
+                seen_task_ids.add(task_id)
+                a2a_state = _task_state_for_run(
+                    run,
+                    thread if str(run.get("run_id")) == context_latest_run_id else None,
                 )
-            except Exception:
-                continue
-
-            for run in runs:
-                task_id = _make_task_id(tid, run["run_id"])
-                a2a_state = _lg_status_to_a2a_state(run.get("status", "unknown"))
 
                 if status_filter and a2a_state != status_filter:
                     continue
 
-                timestamp = run.get("updated_at") or run.get("created_at") or ""
-                if hasattr(timestamp, "isoformat"):
-                    timestamp = timestamp.isoformat()
+                timestamp = _run_timestamp(run)
 
                 if status_timestamp_after and timestamp:
                     try:
                         if timestamp < status_timestamp_after:
                             continue
-                    except (TypeError, ValueError):
+                    except TypeError, ValueError:
                         pass
 
                 task: dict[str, Any] = {
@@ -1933,30 +3177,15 @@ async def handle_list_tasks(
                     },
                 }
 
-                if history_length > 0:
-                    try:
-                        messages = await _get_historical_messages_for_task(
-                            tid,
-                            run["run_id"],
-                            request.headers,
-                            history_length,
-                        )
-                        task["history"] = _convert_messages_to_a2a_format(
-                            messages,
-                            task_id,
-                            tid,
-                        )
-                    except Exception:
-                        task["history"] = []
-                else:
-                    task["history"] = []
-
                 if not include_artifacts:
                     task["artifacts"] = []
 
-                all_tasks.append(task)
+                tasks_by_id[task_id] = task
+                a2ui_by_task_id[task_id] = _a2ui_context_for_run(run)
+                run_id_by_task_id[task_id] = str(run["run_id"])
 
         # Sort by timestamp descending (newest first)
+        all_tasks = list(tasks_by_id.values())
         all_tasks.sort(
             key=lambda t: t["status"].get("timestamp", ""),
             reverse=True,
@@ -1966,6 +3195,30 @@ async def handle_list_tasks(
         offset = int(page_token) if page_token else 0
 
         page_tasks = all_tasks[offset : offset + requested_page_size]
+        if history_length != 0:
+
+            async def populate_history(task: dict[str, Any]) -> None:
+                messages = await _get_historical_messages_for_task(
+                    task["contextId"],
+                    run_id_by_task_id[task["id"]],
+                    request.headers,
+                    task_id=task["id"],
+                )
+                task["history"] = _convert_messages_to_a2a_format(
+                    messages,
+                    task["id"],
+                    task["contextId"],
+                    history_length=history_length,
+                    history_scope=history_scope,
+                    a2ui=a2ui_by_task_id[task["id"]],
+                    task_ids_by_start_id=task_ids_by_start_id_by_context.get(
+                        task["contextId"],
+                    ),
+                    v1=getattr(getattr(request, "state", None), "a2a_v1_format", False),
+                )
+
+            await asyncio.gather(*(populate_history(task) for task in page_tasks))
+
         next_offset = offset + len(page_tasks)
         next_page_token = str(next_offset) if next_offset < total_size else ""
 
@@ -1978,6 +3231,13 @@ async def handle_list_tasks(
             },
         }
 
+    except InvalidAgentResponseError as e:
+        return {
+            "error": {
+                "code": ERROR_CODE_INVALID_AGENT_RESPONSE,
+                "message": str(e),
+            },
+        }
     except Exception:
         logger.exception("Error in ListTasks")
         return {
@@ -2029,6 +3289,60 @@ async def handle_get_extended_card(
 # ============================================================================
 
 
+def _validate_agent_card_modes(
+    value: Any,
+    *,
+    field: str,
+    default: tuple[str, ...],
+) -> list[str]:
+    """Validate one optional assistant A2A media-mode override."""
+
+    if value is None:
+        return list(default)
+    if not isinstance(value, list) or not value:
+        raise ValueError(
+            f"Assistant metadata.a2a.{field} must be a non-empty array of strings.",
+        )
+
+    modes: list[str] = []
+    for mode in value:
+        if not isinstance(mode, str) or not mode.strip():
+            raise ValueError(
+                f"Assistant metadata.a2a.{field} must be a non-empty array of strings.",
+            )
+        modes.append(mode.strip())
+    return modes
+
+
+def _resolve_agent_card_modes(
+    assistant: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Resolve per-assistant A2A modes with backward-compatible defaults."""
+
+    metadata = assistant.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        raise ValueError("Assistant metadata must be an object.")
+
+    a2a_metadata = metadata.get("a2a")
+    if a2a_metadata is None:
+        return list(_DEFAULT_A2A_INPUT_MODES), list(_DEFAULT_A2A_OUTPUT_MODES)
+    if not isinstance(a2a_metadata, dict):
+        raise ValueError("Assistant metadata.a2a must be an object.")
+
+    return (
+        _validate_agent_card_modes(
+            a2a_metadata.get("input_modes"),
+            field="input_modes",
+            default=_DEFAULT_A2A_INPUT_MODES,
+        ),
+        _validate_agent_card_modes(
+            a2a_metadata.get("output_modes"),
+            field="output_modes",
+            default=_DEFAULT_A2A_OUTPUT_MODES,
+        ),
+    )
+
+
 async def generate_agent_card(request: ApiRequest, assistant_id: str) -> dict[str, Any]:
     """Generate A2A Agent Card for a specific assistant.
 
@@ -2054,6 +3368,38 @@ async def generate_agent_card(request: ApiRequest, assistant_id: str) -> dict[st
 
     assistant_name = assistant["name"]
     assistant_description = assistant.get("description") or f"{assistant_name} assistant"
+    input_modes, output_modes = _resolve_agent_card_modes(assistant)
+    extensions: list[dict[str, Any]] = [
+        {
+            "uri": HISTORY_SCOPE_EXTENSION_URI,
+            "description": "Choose task-only or full-context response history",
+            "required": False,
+            "params": {
+                "header": HISTORY_SCOPE_HEADER,
+                "values": ["context", "task"],
+                "default": "context",
+                "methods": ["SendMessage", "GetTask", "ListTasks"],
+            },
+        },
+    ]
+    if _a2ui_enabled(assistant):
+        if A2UI_MIME_TYPE not in input_modes:
+            input_modes.append(A2UI_MIME_TYPE)
+        if A2UI_MIME_TYPE not in output_modes:
+            output_modes.append(A2UI_MIME_TYPE)
+        extensions.append(
+            {
+                "uri": A2UI_EXTENSION_URI,
+                "description": "Ability to render A2UI v0.9",
+                "required": False,
+                "params": {
+                    "v0.9": {
+                        "supportedCatalogIds": [],
+                        "acceptsInlineCatalogs": False,
+                    },
+                },
+            },
+        )
 
     # For now, each assistant has one main skill - itself
     skills = [
@@ -2063,8 +3409,8 @@ async def generate_agent_card(request: ApiRequest, assistant_id: str) -> dict[st
             "description": assistant_description,
             "tags": ["assistant", "langgraph"],
             "examples": [],
-            "inputModes": ["application/json", "text/plain"],
-            "outputModes": ["application/json", "text/plain"],
+            "inputModes": input_modes,
+            "outputModes": output_modes,
             "metadata": {
                 "inputSchema": {
                     "required": required,
@@ -2095,6 +3441,13 @@ async def generate_agent_card(request: ApiRequest, assistant_id: str) -> dict[st
 
     agent_url = f"{base_url}{agent_path}"
 
+    capabilities: dict[str, Any] = {
+        "streaming": True,
+        "pushNotifications": False,  # Not implemented yet
+        "stateTransitionHistory": False,
+    }
+    capabilities["extensions"] = extensions
+
     return {
         "name": assistant_name,
         "description": assistant_description,
@@ -2102,17 +3455,13 @@ async def generate_agent_card(request: ApiRequest, assistant_id: str) -> dict[st
         "supportedInterfaces": [
             {
                 "url": agent_url,
-                "protocolBinding": "jsonrpc",
+                "protocolBinding": "JSONRPC",
                 "protocolVersion": "1.0",
             },
         ],
-        "capabilities": {
-            "streaming": True,
-            "pushNotifications": False,  # Not implemented yet
-            "stateTransitionHistory": False,
-        },
-        "defaultInputModes": ["application/json", "text/plain"],
-        "defaultOutputModes": ["application/json", "text/plain"],
+        "capabilities": capabilities,
+        "defaultInputModes": input_modes,
+        "defaultOutputModes": output_modes,
         "skills": skills,
         "version": __version__,
     }
@@ -2285,14 +3634,113 @@ async def handle_message_stream(
                 )
                 return
 
+            context_id_from_message = message.get("contextId")
+            existing_task_id = message.get("taskId")
+            if context_id_from_message is not None and not isinstance(
+                context_id_from_message,
+                str,
+            ):
+                yield (
+                    b"message",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": ERROR_CODE_INVALID_PARAMS,
+                            "message": "contextId must be a string",
+                        },
+                    },
+                )
+                return
+            if existing_task_id is not None and not isinstance(existing_task_id, str):
+                yield (
+                    b"message",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": ERROR_CODE_INVALID_PARAMS,
+                            "message": "taskId must be a string",
+                        },
+                    },
+                )
+                return
+
+            is_new_task = existing_task_id is None
+            if existing_task_id is None:
+                context_id = context_id_from_message or str(uuid.uuid4())
+                task_id = None
+                task_start_id = str(uuid7())
+                a2ui_mime_type = A2UI_MIME_TYPE
+            else:
+                task = await _resolve_task(
+                    client,
+                    task_id=existing_task_id,
+                    context_id=context_id_from_message,
+                    assistant_id=assistant_id,
+                    headers=request.headers,
+                )
+                if task is None:
+                    yield (
+                        b"message",
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": ERROR_CODE_TASK_NOT_FOUND,
+                                "message": f"Task not found: {existing_task_id}",
+                            },
+                        },
+                    )
+                    return
+                if task.state in _TERMINAL_TASK_STATES:
+                    yield (
+                        b"message",
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": ERROR_CODE_UNSUPPORTED_OPERATION,
+                                "message": "A terminal task cannot accept another message",
+                            },
+                        },
+                    )
+                    return
+                context_id = task.context_id
+                task_id = task.task_id
+                task_start_id = None
+                a2ui_mime_type = _a2ui_context_for_run(task.run).mime_type
+
             # Process A2A message parts into LangChain messages format
             try:
+                a2ui = _a2ui_message_context(
+                    params,
+                    assistant,
+                    request.headers,
+                    default_mime_type=a2ui_mime_type,
+                )
                 message_role = _normalize_input_role(message.get("role", "ROLE_USER"))
                 input_content = _process_a2a_message_parts(
                     parts,
                     message_role,
                     message_id,
+                    a2ui=a2ui,
+                    task_id=task_id,
+                    task_start_id=task_start_id,
                 )
+            except A2UIValidationError as e:
+                yield (
+                    b"message",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": ERROR_CODE_INVALID_PARAMS,
+                            "message": str(e),
+                        },
+                    },
+                )
+                return
             except ValueError as e:
                 yield (
                     b"message",
@@ -2306,10 +3754,6 @@ async def handle_message_stream(
                     },
                 )
                 return
-
-            # Check if this is a continuation (taskId provided in message)
-            existing_task_id = message.get("taskId")
-            context_id_from_message = message.get("contextId")
 
             # Extract and validate command (LangGraph extension for resuming interrupts)
             command, command_error = _extract_and_validate_command(
@@ -2347,7 +3791,7 @@ async def handle_message_stream(
                 ) = await _maybe_promote_resume_to_command(
                     client=client,
                     parts=parts,
-                    context_id=context_id_from_message,
+                    context_id=(context_id if existing_task_id else context_id_from_message),
                     task_id=existing_task_id,
                     input_content=input_content,
                     headers=request.headers,
@@ -2369,10 +3813,6 @@ async def handle_message_stream(
                     task_id=existing_task_id,
                 )
 
-            if context_id_from_message is None:
-                context_id_from_message = str(uuid.uuid4())
-            context_id = context_id_from_message
-
             stream = client.runs.stream(
                 thread_id=context_id,
                 assistant_id=assistant_id,
@@ -2381,6 +3821,12 @@ async def handle_message_stream(
                 input=input_content,
                 command=command,
                 context=run_context,
+                metadata=_a2a_run_metadata(
+                    assistant,
+                    a2ui,
+                    task_id=task_id,
+                    task_start_id=task_start_id,
+                ),
                 headers=request.headers,
             )
 
@@ -2389,9 +3835,15 @@ async def handle_message_stream(
             run_id = run_event.data.get("run_id")
             if not run_id:
                 raise ValueError("Stream did not include run_id")
+            run = await client.runs.get(
+                thread_id=context_id,
+                run_id=str(run_id),
+                headers=request.headers,
+            )
+            context_id = str(run["thread_id"])
+            if is_new_task:
+                task_id = _make_task_id(context_id, str(run_id))
 
-            # If continuing an existing task, preserve the original task_id
-            task_id = existing_task_id or _make_task_id(context_id, run_id)
             # Emit initial Task object to establish task context
             initial_task = {
                 "kind": "task",
@@ -2415,6 +3867,16 @@ async def handle_message_stream(
                 {"jsonrpc": "2.0", "id": rpc_id, "result": {"task": initial_task}},
             )
 
+            async def data_only_turn() -> list[Any] | None:
+                if command is not None or "messages" in input_content:
+                    return None
+                run_messages = await _load_run_messages(
+                    context_id,
+                    str(run_id),
+                    request.headers,
+                )
+                return run_messages.added
+
             result = None
             err = None
             notified_is_working = False
@@ -2423,51 +3885,67 @@ async def handle_message_stream(
                     if chunk.event == "metadata":
                         data = chunk.data or {}
                         if data.get("status") == "run_done":
-                            final_message = None
+                            is_interrupt = isinstance(result, dict) and "__interrupt__" in result
+                            # Extract the final response parts (shared by both
+                            # the completed and interrupt paths).
+                            final_parts: list[dict[str, Any]] | None = None
                             if isinstance(result, dict):
+                                turn = await data_only_turn()
                                 try:
-                                    final_text = _extract_a2a_response(result)
-                                    final_message = {
-                                        "kind": "message",
-                                        "role": "ROLE_AGENT",
-                                        "parts": [{"kind": "text", "text": final_text}],
-                                        "messageId": str(uuid.uuid4()),
-                                        "taskId": task_id,
-                                        "contextId": context_id,
-                                    }
+                                    final_parts = _extract_a2a_response(
+                                        result,
+                                        a2ui=a2ui,
+                                        turn=turn,
+                                    )
+                                except A2UIValidationError:
+                                    await logger.aexception(
+                                        "Agent emitted an invalid A2UI payload",
+                                    )
+                                    yield (
+                                        b"message",
+                                        {
+                                            "jsonrpc": "2.0",
+                                            "id": rpc_id,
+                                            "error": {
+                                                "code": ERROR_CODE_INTERNAL_ERROR,
+                                                "message": "Internal server error",
+                                            },
+                                        },
+                                    )
+                                    return
+                                except InvalidAgentResponseError as e:
+                                    yield (
+                                        b"message",
+                                        {
+                                            "jsonrpc": "2.0",
+                                            "id": rpc_id,
+                                            "error": {
+                                                "code": ERROR_CODE_INVALID_AGENT_RESPONSE,
+                                                "message": str(e),
+                                            },
+                                        },
+                                    )
+                                    return
                                 except Exception:
                                     await logger.aexception(
                                         "Failed to extract final message from result",
                                         result=result,
                                     )
-                            if final_message is None:
+                            if final_parts is None:
+                                final_parts = [{"kind": "text", "text": str(result)}]
+
+                            if is_interrupt:
+                                # Interrupt path is unchanged: emit the interrupt
+                                # artifact plus an INPUT_REQUIRED status carrying
+                                # the agent's prompt as its message.
                                 final_message = {
                                     "kind": "message",
                                     "role": "ROLE_AGENT",
-                                    "parts": [{"kind": "text", "text": str(result)}],
+                                    "parts": final_parts,
                                     "messageId": str(uuid.uuid4()),
                                     "taskId": task_id,
                                     "contextId": context_id,
                                 }
-                            # Check if result contains an interrupt
-                            final_state = (
-                                "TASK_STATE_INPUT_REQUIRED"
-                                if isinstance(result, dict) and "__interrupt__" in result
-                                else "TASK_STATE_COMPLETED"
-                            )
-                            completed = {
-                                "taskId": task_id,
-                                "contextId": context_id,
-                                "kind": "status-update",
-                                "status": {
-                                    "state": final_state,
-                                    "message": final_message,
-                                    "timestamp": datetime.now(UTC).isoformat(),
-                                },
-                                "final": True,
-                            }
-                            # Emit interrupt artifact as separate event
-                            if isinstance(result, dict) and "__interrupt__" in result:
                                 yield (
                                     b"message",
                                     {
@@ -2483,9 +3961,62 @@ async def handle_message_stream(
                                         },
                                     },
                                 )
+                                yield (
+                                    b"message",
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": rpc_id,
+                                        "result": {
+                                            "taskId": task_id,
+                                            "contextId": context_id,
+                                            "kind": "status-update",
+                                            "status": {
+                                                "state": "TASK_STATE_INPUT_REQUIRED",
+                                                "message": final_message,
+                                                "timestamp": datetime.now(
+                                                    UTC,
+                                                ).isoformat(),
+                                            },
+                                            "final": True,
+                                        },
+                                    },
+                                )
+                                return
+
+                            # Completed path: return the produced output as a
+                            # first-class Artifact (A2A spec 3.7), emitted BEFORE
+                            # the terminal status-update. The terminal event is
+                            # output-free (state + timestamp only) so the answer
+                            # is not duplicated into the status "message".
                             yield (
                                 b"message",
-                                {"jsonrpc": "2.0", "id": rpc_id, "result": completed},
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": _create_response_artifact_update(
+                                        task_id=task_id,
+                                        context_id=context_id,
+                                        parts=final_parts,
+                                        assistant_id=assistant_id,
+                                    ),
+                                },
+                            )
+                            yield (
+                                b"message",
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": {
+                                        "taskId": task_id,
+                                        "contextId": context_id,
+                                        "kind": "status-update",
+                                        "status": {
+                                            "state": "TASK_STATE_COMPLETED",
+                                            "timestamp": datetime.now(UTC).isoformat(),
+                                        },
+                                        "final": True,
+                                    },
+                                },
                             )
                             return
                         # TODO: This should just be sent from the start as well
@@ -2519,6 +4050,11 @@ async def handle_message_stream(
                                 task_id=task_id,
                                 context_id=context_id,
                                 state="TASK_STATE_WORKING",
+                                v1=getattr(
+                                    getattr(request, "state", None),
+                                    "a2a_v1_format",
+                                    False,
+                                ),
                             )
                             # Skip emitting events with no meaningful content
                             # (e.g. Anthropic metadata-only chunks).
@@ -2534,7 +4070,7 @@ async def handle_message_stream(
                                         "result": update,
                                     },
                                 )
-                    else:
+                    elif chunk.event != "end":
                         await logger.awarning(
                             "Ignoring unknown event type: " + chunk.event,
                         )
@@ -2544,9 +4080,10 @@ async def handle_message_stream(
                     err = {"error": type(e).__name__, "message": str(e)}
                     continue
 
-            # If we exit unexpectedly, send a final status based on error presence
+            # The stream ended: report the final state from the last error or result.
+            canceled = _is_cancel_error(err)
             final_message = None
-            if isinstance(err, dict) and ("__error__" in err or "error" in err):
+            if not canceled and isinstance(err, dict) and ("__error__" in err or "error" in err):
                 msg = (
                     err.get("__error__", {}).get("error")
                     if isinstance(err.get("__error__"), dict)
@@ -2561,8 +4098,10 @@ async def handle_message_stream(
                     "taskId": task_id,
                     "contextId": context_id,
                 }
-            # Determine final state: failed > input-required > completed
-            if err:
+            # Determine final state: canceled > failed > input-required > completed
+            if canceled:
+                fallback_state = "TASK_STATE_CANCELED"
+            elif err:
                 fallback_state = "TASK_STATE_FAILED"
             elif isinstance(result, dict) and "__interrupt__" in result:
                 fallback_state = "TASK_STATE_INPUT_REQUIRED"
@@ -2579,6 +4118,60 @@ async def handle_message_stream(
                 },
                 "final": True,
             }
+            # Emit the produced output as an artifact before the terminal event
+            # (mirrors the run_done path). Only when the run completed normally
+            # and we actually captured a result; a degenerate empty exit keeps
+            # its plain terminal status-update.
+            if fallback_state == "TASK_STATE_COMPLETED" and isinstance(result, dict):
+                turn = await data_only_turn()
+                try:
+                    fallback_parts = _extract_a2a_response(result, a2ui=a2ui, turn=turn)
+                except A2UIValidationError:
+                    await logger.aexception("Agent emitted an invalid A2UI payload")
+                    yield (
+                        b"message",
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": ERROR_CODE_INTERNAL_ERROR,
+                                "message": "Internal server error",
+                            },
+                        },
+                    )
+                    return
+                except InvalidAgentResponseError as e:
+                    yield (
+                        b"message",
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": ERROR_CODE_INVALID_AGENT_RESPONSE,
+                                "message": str(e),
+                            },
+                        },
+                    )
+                    return
+                except Exception:
+                    await logger.aexception(
+                        "Failed to extract final message from result",
+                        result=result,
+                    )
+                    fallback_parts = [{"kind": "text", "text": str(result)}]
+                yield (
+                    b"message",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": _create_response_artifact_update(
+                            task_id=task_id,
+                            context_id=context_id,
+                            parts=fallback_parts,
+                            assistant_id=assistant_id,
+                        ),
+                    },
+                )
             # Emit interrupt artifact as separate event
             if isinstance(result, dict) and "__interrupt__" in result:
                 yield (
@@ -2615,13 +4208,15 @@ async def handle_message_stream(
             )
 
     spec_format = getattr(request.state, "a2a_spec_format", False)
+    v1_format = getattr(request.state, "a2a_v1_format", False)
 
     async def consume_():
-        async for chunk in stream_body():
-            if spec_format:
-                event_type, data = chunk
+        async for event_type, data in stream_body():
+            if v1_format:
+                data = to_v1_response(data)
+            elif spec_format:
                 data = _to_spec_format(data)
-                chunk = (event_type, data)
+            chunk = (event_type, _serialize_a2a_sse_payload(data))
             await logger.adebug("A2A.stream_body: Yielding chunk", chunk=chunk)
             yield chunk
 
@@ -2722,6 +4317,12 @@ a2a_routes = [
         "/a2a/{assistant_id}",
         handle_a2a_assistant_endpoint,
         methods=["GET", "POST", "DELETE"],
+    ),
+    ApiRoute(
+        "/a2a/{assistant_id}/",
+        handle_a2a_assistant_endpoint,
+        methods=["GET", "POST", "DELETE"],
+        include_in_schema=False,
     ),
     # Per-assistant agent card (multi-tenant pattern)
     ApiRoute(

@@ -18,7 +18,17 @@ def serialized_value_from_proto(value: engine_common_pb2.SerializedValue) -> Any
 
 
 def any_to_serialized_value(value: Any) -> engine_common_pb2.SerializedValue:
-    if isinstance(value, tuple):
+    # Wrap *bare* tuples (e.g. ``(task_id, channel, payload)``-style writes)
+    # in a list so the downstream msgpack consumer sees the expected
+    # list-of-tuples shape. NamedTuples (detected by ``_fields``) MUST NOT be
+    # wrapped: they have registered serde handlers — notably
+    # ``_DeltaSnapshot`` from langgraph >= 1.2, which serializes via the
+    # ``EXT_DELTA_SNAPSHOT`` msgpack ext code — and wrapping them in a list
+    # buries the NamedTuple inside a generic sequence, defeating the handler
+    # and causing the snapshot value to round-trip as ``[inner_list]`` instead
+    # of the original ``_DeltaSnapshot(inner_list)``. That manifested as
+    # ``DeltaChannel`` reconstruction reading back ``[[seed], delta1, ...]``.
+    if isinstance(value, tuple) and not hasattr(value, "_fields"):
         value = [value]
     encoding, ser_val = serde.get_serializer().dumps_typed(value)
     return engine_common_pb2.SerializedValue(encoding=encoding, value=bytes(ser_val))
@@ -47,26 +57,76 @@ def value_from_proto(value: engine_common_pb2.ChannelValue) -> Any:
     raise NotImplementedError(f"Unrecognized value kind: {value_kind}")
 
 
+def _send_timeout_unsupported_error(timeout: Any) -> ValueError:
+    return ValueError(
+        "Per-task Send timeouts are not supported. "
+        f"Omit timeout and retry. Got timeout={timeout!r}.",
+    )
+
+
+def _coerce_send(value: Any) -> Any:
+    """Revive JS / JSON Send shapes into ``langgraph.types.Send``.
+
+    The JS sidecar checkpointers ``JSON.stringify`` ``Send`` instances, which
+    yields ``{lg_name: "Send", node, args, timeout?}``. Outbound Python→JS
+    helpers use ``{node, args}``, and the HTTP Command API uses
+    ``{node, input}``. Without revival, TASKS writes hit
+    ``isinstance(..., Send)`` and fail with HTTP 400.
+
+    ``timeout`` is rejected rather than accepted with changed semantics: the
+    gRPC ``Send`` protobuf only carries ``node`` and ``arg``, so a coerced
+    timeout would be dropped on ``sends_to_proto`` / ``value_from_proto``.
+    """
+    if isinstance(value, Send):
+        return value
+    if not isinstance(value, dict):
+        return value
+    node = value.get("node")
+    if not isinstance(node, str):
+        return value
+    if "arg" in value:
+        arg = value["arg"]
+    elif "args" in value:
+        arg = value["args"]
+    elif "input" in value:
+        arg = value["input"]
+    elif value.get("lg_name") == "Send":
+        arg = None
+    else:
+        return value
+    timeout = value.get("timeout")
+    if timeout is not None:
+        raise _send_timeout_unsupported_error(timeout)
+    return Send(node, arg)
+
+
+def coerce_tasks_value(value: Any) -> Any:
+    """Coerce JS/JSON Send shapes inside a TASKS channel value."""
+    if isinstance(value, list):
+        return [_coerce_send(v) for v in value]
+    return _coerce_send(value)
+
+
 def value_to_proto(
     channel_name: str | None,
     value: Any,
 ) -> engine_common_pb2.ChannelValue:
     """Convert a Python value to a ChannelValue proto."""
     if channel_name == TASKS and value != MISSING:
-        if not isinstance(value, list):
-            if not isinstance(value, Send):
+        # Preserve empty TASKS as msgpack `[]` (not missing) for checkpoint
+        # blob compatibility with existing snapshots / Python savers.
+        if isinstance(value, list) and not value:
+            return base_value_to_proto([])
+        values = value if isinstance(value, list) else [value]
+        coerced: list[Send] = []
+        for v in values:
+            send = _coerce_send(v)
+            if not isinstance(send, Send):
                 raise ValueError(
-                    f"Task must be a Send object objects. Got type={type(value)} value={value}",
+                    f"Task must be a Send object objects. Got type={type(v)} value={v}",
                 )
-            value = [value]
-        else:
-            for v in value:
-                if not isinstance(v, Send):
-                    raise ValueError(
-                        "Task must be a list of Send objects."
-                        f" Got types={[type(v) for v in value]} values={value}",
-                    )
-        return sends_to_proto(value)
+            coerced.append(send)
+        return sends_to_proto(coerced)
     if value == MISSING:
         return missing_to_proto()
     if isinstance(value, Command):
@@ -79,6 +139,9 @@ def value_to_proto(
 
 
 def send_to_proto(send: Send) -> engine_common_pb2.Send:
+    timeout = getattr(send, "timeout", None)
+    if timeout is not None:
+        raise _send_timeout_unsupported_error(timeout)
     encoding, ser_val = serde.get_serializer().dumps_typed(send.arg)
     return engine_common_pb2.Send(
         node=send.node,

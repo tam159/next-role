@@ -1,13 +1,19 @@
 import asyncio
 import contextlib
+import copy
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import ssl
+import sys
+import tempfile
+import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from inspect import signature
 from typing import Any, Literal, Self, cast
 
 import certifi
@@ -23,6 +29,7 @@ from langchain_core.runnables.schema import (
     StandardStreamEvent,
     StreamEvent,
 )
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.base import SerializerProtocol
 from langgraph.store.base import GetOp, Item, ListNamespacesOp, PutOp, SearchOp
 from langgraph.types import Command, PregelTask, Send, StateSnapshot
@@ -40,8 +47,11 @@ from starlette.exceptions import HTTPException
 from starlette.requests import HTTPConnection, Request
 from starlette.routing import Route
 
+from server.api import config as lg_config
 from server.api import store as api_store
-from server.api.auth.custom import DotDict, ProxyUser
+from server.api._factory_utils import AccessContext
+from server.api.asyncio import NoSignalServer
+from server.api.auth.custom import DotDict, ProxyUser, connection_method
 from server.api.config import LANGGRAPH_AUTH, LANGGRAPH_AUTH_TYPE
 from server.api.js.base import BaseRemotePregel, RemoteInterrupt
 from server.api.js.errors import RemoteException
@@ -49,13 +59,59 @@ from server.api.js.sse import SSEDecoder, aiter_lines_raw
 from server.api.route import ApiResponse
 from server.api.schema import Config
 from server.api.serde import json_dumpb
-from server.api.utils import get_auth_ctx, get_user_id
+from server.api.utils import AuthContext, get_auth_ctx, get_user_id
 
 logger = structlog.stdlib.get_logger(__name__)
 
-REMOTE_PORT = 5555
-GRAPH_PORT = 5556
-GRAPH_HTTP_PORT = 5557
+# Loopback IPC between the Python parent and its JS subprocess.
+# GRAPH_* stay on TCP; the remote server (checkpointer/store + /loopback) is a
+# Unix socket except on Windows, where uvicorn cannot bind AF_UNIX.
+# Containers colocated in one pod share a network namespace, so each
+# entrypoint gets its own TCP range (via the offset below); LANGGRAPH_JS_*_PORT
+# overrides any port. The remote socket path includes the pid so API and queue
+# workers in one container do not collide.
+_BASE_REMOTE_PORT = 5555
+_BASE_GRAPH_PORT = 5556
+_BASE_GRAPH_HTTP_PORT = 5557
+
+
+def _js_port_offset(*, is_queue: bool) -> int:
+    """Port offset per entrypoint so colocated containers don't collide.
+
+    The queue worker and API server can run as separate containers in a single
+    pod (shared network namespace), so the queue worker gets its own range.
+    """
+    return 10 if is_queue else 0
+
+
+def _resolve_js_port(base: int, offset: int, override: str | None) -> int:
+    """Explicit env override wins; otherwise base port plus entrypoint offset."""
+    if override:
+        return int(override)
+    return base + offset
+
+
+_JS_PORT_OFFSET = _js_port_offset(is_queue=lg_config.IS_QUEUE_ENTRYPOINT)
+REMOTE_PORT = _resolve_js_port(
+    _BASE_REMOTE_PORT,
+    _JS_PORT_OFFSET,
+    os.getenv("LANGGRAPH_JS_REMOTE_PORT"),
+)
+GRAPH_PORT = _resolve_js_port(
+    _BASE_GRAPH_PORT,
+    _JS_PORT_OFFSET,
+    os.getenv("LANGGRAPH_JS_GRAPH_PORT"),
+)
+GRAPH_HTTP_PORT = _resolve_js_port(
+    _BASE_GRAPH_HTTP_PORT,
+    _JS_PORT_OFFSET,
+    os.getenv("LANGGRAPH_JS_GRAPH_HTTP_PORT"),
+)
+REMOTE_SOCKET = (
+    None
+    if sys.platform == "win32"
+    else os.path.join(tempfile.gettempdir(), f"lg-js-r{os.getpid()}.sock")
+)
 SSL = ssl.create_default_context(cafile=certifi.where())
 
 if (port := int(os.getenv("PORT", "8080"))) and port in (GRAPH_PORT, REMOTE_PORT):
@@ -63,9 +119,48 @@ if (port := int(os.getenv("PORT", "8080"))) and port in (GRAPH_PORT, REMOTE_PORT
         f"PORT={port} is a reserved port for the JS worker. Please choose a different port.",
     )
 
+
+def _js_graph_worker_env(**extra: str | None) -> dict[str, str]:
+    """Env for the Node graph worker. Unix only: path of the remote UDS."""
+    env = {
+        "LANGCHAIN_CALLBACKS_BACKGROUND": "true",
+        "CHOKIDAR_USEPOLLING": "true",
+        **os.environ,
+        "LANGGRAPH_JS_REMOTE_PORT": str(REMOTE_PORT),
+        "LANGGRAPH_JS_GRAPH_PORT": str(GRAPH_PORT),
+        "LANGGRAPH_JS_GRAPH_HTTP_PORT": str(GRAPH_HTTP_PORT),
+        **{key: value for key, value in extra.items() if value is not None},
+    }
+    if REMOTE_SOCKET:
+        env["LANGGRAPH_JS_REMOTE_SOCKET"] = REMOTE_SOCKET
+    else:
+        env.pop("LANGGRAPH_JS_REMOTE_SOCKET", None)
+    return env
+
+
+def _checkpointer_httpx_client() -> httpx.AsyncClient:
+    """Client for the remote server: Unix socket, or TCP localhost on Windows."""
+    if REMOTE_SOCKET:
+        return httpx.AsyncClient(
+            base_url="http://loopback",
+            limits=httpx.Limits(max_connections=1),
+            transport=httpx.AsyncHTTPTransport(uds=REMOTE_SOCKET, verify=SSL),
+        )
+    return httpx.AsyncClient(
+        base_url=f"http://localhost:{REMOTE_PORT}",
+        limits=httpx.Limits(max_connections=1),
+        transport=httpx.AsyncHTTPTransport(verify=SSL),
+    )
+
+
+# Per-graph context schema, prefetched at startup so get_context_jsonschema stays sync.
+_context_jsonschema_cache: dict[str, dict[str, Any] | None] = {}
+
 _client = httpx.AsyncClient(
     base_url=f"http://localhost:{GRAPH_PORT}",
-    timeout=httpx.Timeout(15.0),  # 3 x HEARTBEAT_MS
+    # Temporarily allow longer idle periods between sidecar response chunks.
+    # Connect, write, and pool timeouts remain 3 x HEARTBEAT_MS.
+    timeout=httpx.Timeout(15.0, read=30.0),
     limits=httpx.Limits(),
     transport=httpx.AsyncHTTPTransport(verify=SSL),
 )
@@ -143,7 +238,13 @@ async def _client_stream(method: str, data: dict[str, Any]):
             sse = decoder.decode(line)
             if sse is not None:
                 if sse.event == "error":
-                    raise RemoteException(sse.data["error"], sse.data["message"])
+                    raise RemoteException(
+                        sse.data["error"],
+                        sse.data["message"],
+                        details={
+                            k: v for k, v in sse.data.items() if k not in ("error", "message")
+                        },
+                    )
                 yield sse.data
 
 
@@ -189,11 +290,15 @@ class RemotePregel(BaseRemotePregel):
         graph_id: str,
         *,
         config: Config | None = None,
+        access_context: AccessContext | None = None,
+        factory_context: Any | None = None,
         **kwargs: Any,
     ):
         super().__init__()
         self.graph_id = graph_id
         self.config = config
+        self.access_context = access_context
+        self.factory_context = factory_context
 
     async def astream_events(
         self,
@@ -209,17 +314,23 @@ class RemotePregel(BaseRemotePregel):
         data = {
             "graph_id": self.graph_id,
             "graph_config": self.config,
+            "access_context": self.access_context,
+            "factory_context": self.factory_context,
             "graph_name": self.name,
             "command" if isinstance(input, Command) else "input": input,
-            "config": config,
+            "config": self._with_execution_signal(config),
             **kwargs,
         }
 
-        async for event in _client_stream("streamEvents", data):
-            if event["event"] == "on_custom_event":
-                yield CustomStreamEvent(**event)
-            else:
-                yield StandardStreamEvent(**event)
+        with loopback_grant() as token:
+            async for event in _client_stream(
+                "streamEvents",
+                {**data, "loopback_token": token},
+            ):
+                if event["event"] == "on_custom_event":
+                    yield CustomStreamEvent(**event)
+                else:
+                    yield StandardStreamEvent(**event)
 
     async def astream_protocol_events(
         self,
@@ -241,18 +352,61 @@ class RemotePregel(BaseRemotePregel):
         data = {
             "graph_id": self.graph_id,
             "graph_config": self.config,
+            "access_context": self.access_context,
+            "factory_context": self.factory_context,
             "graph_name": self.name,
             "command" if isinstance(input, Command) else "input": input,
-            "config": config,
+            "config": self._with_execution_signal(config),
             "stream_protocol": "v3",
             **kwargs,
         }
 
-        async for event in _client_stream("streamEvents", data):
-            yield event
+        with loopback_grant() as token:
+            async for event in _client_stream(
+                "streamEvents",
+                {**data, "loopback_token": token},
+            ):
+                yield event
 
     async def fetch_state_schema(self):
-        return await _client_invoke("getSchema", {"graph_id": self.graph_id})
+        # A run can fetch its schema through its own graph, so mark this as a read.
+        config = self.config or {}
+        graph_config = {
+            **config,
+            "configurable": {
+                **(config.get("configurable") or {}),
+                "__is_for_execution__": False,
+            },
+        }
+        return await _client_invoke(
+            "getSchema",
+            {
+                "graph_id": self.graph_id,
+                "graph_config": self._inject_auth_to_config(graph_config),
+                "access_context": "assistants.read",
+            },
+        )
+
+    async def _refresh_context_jsonschema(self) -> None:
+        """Fetch and cache the context schema only when the request succeeds."""
+        try:
+            schema = await self.fetch_state_schema()
+            _context_jsonschema_cache[self.graph_id] = schema.get("config")
+        except Exception as e:
+            await logger.adebug(
+                f"Failed to fetch context schema for JS graph {self.graph_id}; "
+                f"its context will not be filtered this attempt: {e}",
+                exc_info=e,
+            )
+
+    async def prefetch_context_jsonschema(self) -> None:
+        await self._refresh_context_jsonschema()
+
+    async def aget_context_jsonschema(self) -> dict:
+        """Fetch the context schema under request authentication and cache it on success."""
+        if self.graph_id not in _context_jsonschema_cache:
+            await self._refresh_context_jsonschema()
+        return _context_jsonschema_cache.get(self.graph_id) or {}
 
     async def fetch_graph(
         self,
@@ -265,6 +419,7 @@ class RemotePregel(BaseRemotePregel):
             {
                 "graph_id": self.graph_id,
                 "graph_config": self._inject_auth_to_config(self.config),
+                "access_context": self.access_context,
                 "graph_name": self.name,
                 "config": self._inject_auth_to_config(config),
                 "xray": xray,
@@ -309,6 +464,7 @@ class RemotePregel(BaseRemotePregel):
             {
                 "graph_id": self.graph_id,
                 "graph_config": self._inject_auth_to_config(self.config),
+                "access_context": self.access_context,
                 "graph_name": self.name,
                 "namespace": namespace,
                 "recurse": recurse,
@@ -367,6 +523,7 @@ class RemotePregel(BaseRemotePregel):
                 {
                     "graph_id": self.graph_id,
                     "graph_config": self._inject_auth_to_config(self.config),
+                    "access_context": self.access_context,
                     "graph_name": self.name,
                     "config": self._inject_auth_to_config(config),
                     "subgraphs": subgraphs,
@@ -385,6 +542,7 @@ class RemotePregel(BaseRemotePregel):
             {
                 "graph_id": self.graph_id,
                 "graph_config": self._inject_auth_to_config(self.config),
+                "access_context": self.access_context,
                 "graph_name": self.name,
                 "config": self._inject_auth_to_config(config),
                 "values": values,
@@ -406,6 +564,7 @@ class RemotePregel(BaseRemotePregel):
             {
                 "graph_id": self.graph_id,
                 "graph_config": self._inject_auth_to_config(self.config),
+                "access_context": self.access_context,
                 "graph_name": self.name,
                 "config": self._inject_auth_to_config(config),
                 "limit": limit,
@@ -436,7 +595,7 @@ class RemotePregel(BaseRemotePregel):
         raise NotImplementedError()
 
     def get_context_jsonschema(self) -> dict:
-        raise NotImplementedError()
+        return _context_jsonschema_cache.get(self.graph_id) or {}
 
     async def invoke(self, input: Any, config: RunnableConfig | None = None):
         raise NotImplementedError()
@@ -444,6 +603,25 @@ class RemotePregel(BaseRemotePregel):
     def copy(self, update: dict[str, Any] | None = None) -> Self:
         attrs = {**self.__dict__, **(update or {})}
         return self.__class__(**attrs)
+
+    def _with_execution_signal(
+        self,
+        config: RunnableConfig | None,
+    ) -> RunnableConfig | None:
+        # The sidecar builds a run's graph from the run config, not graph_config.
+        signal = ((self.config or {}).get("configurable") or {}).get(
+            "__is_for_execution__",
+        )
+        if signal is None:
+            return config
+        config = config or {}
+        return {
+            **config,
+            "configurable": {
+                **(config.get("configurable") or {}),
+                "__is_for_execution__": signal,
+            },
+        }
 
     async def fetch_nodes_executed(self):
         result = await _client_invoke("getNodesExecuted", {"graph_id": self.graph_id})
@@ -476,6 +654,17 @@ class RemotePregel(BaseRemotePregel):
         return config
 
 
+# A crash loop is this many JS process exits within JS_PROCESS_CRASH_LOOP_SECS,
+# and takes the API down. Exits further apart, even many over the server's
+# life, restart the process.
+JS_PROCESS_CRASH_LOOP_EXITS = 4
+JS_PROCESS_CRASH_LOOP_SECS = 600
+
+
+def _is_crash_loop(exits: deque[float]) -> bool:
+    return len(exits) == exits.maxlen and exits[-1] - exits[0] < JS_PROCESS_CRASH_LOOP_SECS
+
+
 async def run_js_process(paths_str: str | None, watch: bool = False):
     # check if tsx is available
     tsx_path = shutil.which("tsx")
@@ -484,6 +673,7 @@ async def run_js_process(paths_str: str | None, watch: bool = False):
             "tsx not found in PATH. Please upgrade to latest LangGraph CLI to support running JS graphs.",
         )
     attempt = 0
+    exits: deque[float] = deque(maxlen=JS_PROCESS_CRASH_LOOP_EXITS)
     while (current_task := asyncio.current_task()) and not current_task.cancelled():
         client_file = os.path.join(os.path.dirname(__file__), "client.mts")
         client_preload_file = os.path.join(
@@ -508,13 +698,10 @@ async def run_js_process(paths_str: str | None, watch: bool = False):
         try:
             process = await asyncio.create_subprocess_exec(
                 *args,
-                env={
-                    "LANGSERVE_GRAPHS": paths_str,
-                    "LANGCHAIN_CALLBACKS_BACKGROUND": "true",
-                    "NODE_ENV": "development" if watch else "production",
-                    "CHOKIDAR_USEPOLLING": "true",
-                    **os.environ,
-                },
+                env=_js_graph_worker_env(
+                    LANGSERVE_GRAPHS=paths_str,
+                    NODE_ENV="development" if watch else "production",
+                ),
             )
             logger.info(
                 "Started JS graphs process",
@@ -538,11 +725,11 @@ async def run_js_process(paths_str: str | None, watch: bool = False):
                     await process.wait()
             raise
         except Exception:
-            if attempt >= 3:
+            exits.append(time.monotonic())
+            if _is_crash_loop(exits):
                 raise
-            else:
-                logger.warning(f"Retrying JS process {3 - attempt} more times...")
-                attempt += 1
+            logger.warning("Restarting JS process", recent_exits=len(exits))
+            attempt += 1
 
 
 async def run_js_http_process(
@@ -558,6 +745,7 @@ async def run_js_http_process(
         )
 
     attempt = 0
+    exits: deque[float] = deque(maxlen=JS_PROCESS_CRASH_LOOP_EXITS)
     while (current_task := asyncio.current_task()) and not current_task.cancelled():
         client_file = os.path.join(os.path.dirname(__file__), "client.http.mts")
         args = ("tsx", "watch", client_file) if watch else ("tsx", client_file)
@@ -573,6 +761,10 @@ async def run_js_http_process(
                     "NODE_ENV": "development" if watch else "production",
                     "CHOKIDAR_USEPOLLING": "true",
                     **os.environ,
+                    # Pin the child to the parent's resolved ports.
+                    "LANGGRAPH_JS_REMOTE_PORT": str(REMOTE_PORT),
+                    "LANGGRAPH_JS_GRAPH_PORT": str(GRAPH_PORT),
+                    "LANGGRAPH_JS_GRAPH_HTTP_PORT": str(GRAPH_HTTP_PORT),
                 },
             )
 
@@ -601,12 +793,12 @@ async def run_js_http_process(
                     await process.wait()
             raise
         except Exception:
-            if attempt >= 3:
+            exits.append(time.monotonic())
+            if _is_crash_loop(exits):
                 logger.exception("JS HTTP process failed")
                 raise
-            else:
-                logger.warning(f"Retrying JS HTTP process {3 - attempt} more times...")
-                attempt += 1
+            logger.warning("Restarting JS HTTP process", recent_exits=len(exits))
+            attempt += 1
 
 
 _BAD_SURROGATE_RE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
@@ -650,6 +842,11 @@ async def _get_passthrough_checkpointer():
     from server.api import _checkpointer as api_checkpointer  # noqa: PLC0415
 
     checkpointer = await api_checkpointer.get_checkpointer()
+    # The in-memory runtime returns the saver Python graphs share, so swap the
+    # serde on a copy; the copy still shares the saved data. Other runtimes
+    # return a fresh saver per call.
+    if isinstance(checkpointer, InMemorySaver):
+        checkpointer = copy.copy(checkpointer)
     # This checkpointer does not attempt to revive LC-objects.
     # Instead, it will pass through the JSON values as-is.
     checkpointer.serde = PassthroughSerialiser()
@@ -659,6 +856,79 @@ async def _get_passthrough_checkpointer():
 
 async def _get_passthrough_store():
     return await api_store.get_store()
+
+
+async def _put_writes(checkpointer: Any, payload: dict) -> None:
+    task_path = payload.get("taskPath")
+    # A saver written before `task_path` existed doesn't take it.
+    if task_path and "task_path" in signature(checkpointer.aput_writes).parameters:
+        await checkpointer.aput_writes(
+            payload["config"],
+            payload["writes"],
+            payload["taskId"],
+            task_path=task_path,
+        )
+    else:
+        await checkpointer.aput_writes(
+            payload["config"],
+            payload["writes"],
+            payload["taskId"],
+        )
+
+
+async def _wait_for_disconnect(request: Request) -> None:
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def _await_until_disconnect(
+    request: Request,
+    awaitable: Awaitable[Any],
+) -> tuple[bool, Any]:
+    """Await `awaitable`, cancelling it if the client goes away first.
+
+    Starlette does not cancel a plain request handler when the client
+    disconnects, so a JS fetch that times out would otherwise leave its
+    checkpointer/store call (and the gRPC call under it) running.
+    """
+    task = asyncio.ensure_future(awaitable)
+    watcher = asyncio.create_task(_wait_for_disconnect(request))
+    try:
+        done, _ = await asyncio.wait(
+            {task, watcher},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        watcher.cancel()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    if task not in done:
+        return False, None
+    return True, task.result()
+
+
+def wrap_handler(cb: Callable[[dict], Awaitable[Any]]):
+    async def wrapped(request: Request):
+        try:
+            payload = orjson.loads(await request.body())
+            completed, result = await _await_until_disconnect(request, cb(payload))
+            if not completed:
+                await logger.awarning(
+                    "Client disconnected, cancelled remote handler",
+                    path=request.url.path,
+                )
+                return ApiResponse({"error": "client disconnected"}, status_code=499)
+            return ApiResponse(result)
+        except ValueError as exc:
+            await logger.aexception("ValueError calling remote handler", exc_info=exc)
+            return ApiResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:
+            await logger.aexception("Error calling remote handler", exc_info=exc)
+            return ApiResponse({"error": str(exc)}, status_code=500)
+
+    return wrapped
 
 
 # Setup a HTTP server on top of CHECKPOINTER_SOCKET unix socket
@@ -698,12 +968,7 @@ async def run_remote_checkpointer():
     async def checkpointer_put_writes(payload: dict):
         """Put actual checkpoint values (writes)"""
 
-        checkpointer = await _get_passthrough_checkpointer()
-        return await checkpointer.aput_writes(
-            payload["config"],
-            payload["writes"],
-            payload["taskId"],
-        )
+        await _put_writes(await _get_passthrough_checkpointer(), payload)
 
     async def store_batch(payload: dict):
         """Batch operations on the store"""
@@ -855,23 +1120,6 @@ async def run_remote_checkpointer():
 
         return [list(ns) for ns in result]
 
-    def wrap_handler(cb):
-        async def wrapped(request: Request):
-            try:
-                payload = orjson.loads(await request.body())
-                return ApiResponse(await cb(payload))
-            except ValueError as exc:
-                await logger.aexception(
-                    "ValueError calling remote handler",
-                    exc_info=exc,
-                )
-                return ApiResponse({"error": str(exc)}, status_code=400)
-            except Exception as exc:
-                await logger.aexception("Error calling remote handler", exc_info=exc)
-                return ApiResponse({"error": str(exc)}, status_code=500)
-
-        return wrapped
-
     remote = Starlette(
         routes=[
             Route(
@@ -908,20 +1156,122 @@ async def run_remote_checkpointer():
         ],
     )
 
-    server = uvicorn.Server(
-        uvicorn.Config(
-            remote,
-            port=REMOTE_PORT,
-            # We need to _explicitly_ set these values in order
-            # to avoid reinitialising the logger, which removes
-            # the structlog logger setup before.
-            # See: https://github.com/encode/uvicorn/blob/8f4c8a7f34914c16650ebd026127b96560425fde/uvicorn/config.py#L357-L393
-            log_config=None,
-            log_level=None,
-            access_log=True,
-        ),
-    )
-    await server.serve()
+    log_kwargs = {
+        # We need to _explicitly_ set these values in order
+        # to avoid reinitialising the logger, which removes
+        # the structlog logger setup before.
+        # See: https://github.com/encode/uvicorn/blob/8f4c8a7f34914c16650ebd026127b96560425fde/uvicorn/config.py#L357-L393
+        "log_config": None,
+        "log_level": None,
+        "access_log": True,
+    }
+    if REMOTE_SOCKET:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(REMOTE_SOCKET)
+        server = NoSignalServer(
+            uvicorn.Config(loopback_to_api(remote), uds=REMOTE_SOCKET, **log_kwargs),
+        )
+    else:
+        # Windows: checkpointer/store over TCP, no /loopback client.
+        server = NoSignalServer(
+            uvicorn.Config(remote, host="127.0.0.1", port=REMOTE_PORT, **log_kwargs),
+        )
+    try:
+        await server.serve()
+    finally:
+        if REMOTE_SOCKET:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(REMOTE_SOCKET)
+
+
+LOOPBACK_PREFIX = "/loopback"
+"""Path on the Unix remote socket under which JS graphs reach this server's API."""
+
+LOOPBACK_RUN_HEADER = b"x-langgraph-loopback-run"
+"""Header the JS worker sends so loopback calls run as the stream's user."""
+
+_LOOPBACK_GRANTS: dict[str, Auth.types.BaseAuthContext | None] = {}
+"""Live JS graph streams, and the auth context each stream's loopback calls use."""
+
+_MISSING = object()
+
+
+@contextlib.contextmanager
+def loopback_grant() -> Iterator[str]:
+    """Map one JS graph stream to the run's auth context.
+
+    Python graphs' in-process calls keep the run's AuthContext ContextVar
+    because they stay on the same asyncio task. A JS graph's call arrives on
+    the Unix-socket uvicorn task, where that var is empty, so the stream
+    carries this token and loopback_to_api restores the context.
+    """
+    token = secrets.token_urlsafe(32)
+    _LOOPBACK_GRANTS[token] = get_auth_ctx()
+    try:
+        yield token
+    finally:
+        _LOOPBACK_GRANTS.pop(token, None)
+
+
+def _loopback_api_path(path: str) -> str | None:
+    """Return the API path for a `/loopback/...` request, or `None` if it isn't one."""
+    if path == LOOPBACK_PREFIX:
+        return "/"
+    if not path.startswith(f"{LOOPBACK_PREFIX}/"):
+        return None
+    return path.removeprefix(LOOPBACK_PREFIX) or "/"
+
+
+def _loopback_grant(
+    scope: types.Scope,
+    grants: Mapping[str, Auth.types.BaseAuthContext | None],
+) -> Auth.types.BaseAuthContext | object | None:
+    """The run's auth context, or _MISSING if this isn't a live loopback call."""
+    token: str | None = None
+    for name, value in scope.get("headers") or ():
+        if name == LOOPBACK_RUN_HEADER:
+            token = value.decode()
+            break
+    if token is None or token not in grants:
+        return _MISSING
+    return grants[token]
+
+
+def loopback_to_api(
+    remote: types.ASGIApp,
+    grants: Mapping[str, Auth.types.BaseAuthContext | None] | None = None,
+) -> types.ASGIApp:
+    """Serve JS graphs' SDK calls in process, the way Python graphs' `get_client()` does.
+
+    A Python graph's SDK client reaches the API in memory at `root_path="/noauth"`,
+    with its run's auth context still set. A JS graph sends the same calls over
+    the Unix remote socket; a live grant header restores that run's user
+    before the API handler runs. Unix only. Windows does not mount this.
+    """
+    if grants is None:
+        grants = _LOOPBACK_GRANTS
+
+    async def app(scope: types.Scope, receive: types.Receive, send: types.Send) -> None:
+        api_path = _loopback_api_path(scope.get("path", "")) if scope["type"] == "http" else None
+        ctx = _loopback_grant(scope, grants) if api_path is not None else _MISSING
+        if api_path is None or ctx is _MISSING:
+            await remote(scope, receive, send)
+            return
+        from server.api.server import app as api  # noqa: PLC0415
+
+        scope = {
+            **scope,
+            "root_path": "/noauth",
+            "path": api_path,
+            "raw_path": api_path.encode(),
+        }
+        reset = AuthContext.set(cast("Auth.types.BaseAuthContext | None", ctx))
+        try:
+            await api(scope, receive, send)
+        finally:
+            AuthContext.reset(reset)
+
+    return app
 
 
 class DisableHttpxLoggingContextManager(contextlib.AbstractContextManager):
@@ -956,11 +1306,7 @@ async def wait_until_js_ready(
                 limits=httpx.Limits(max_connections=1),
                 transport=httpx.AsyncHTTPTransport(verify=SSL),
             ) as graph_client,
-            httpx.AsyncClient(
-                base_url=f"http://localhost:{REMOTE_PORT}",
-                limits=httpx.Limits(max_connections=1),
-                transport=httpx.AsyncHTTPTransport(verify=SSL),
-            ) as checkpointer_client,
+            _checkpointer_httpx_client() as checkpointer_client,
         ):
             attempt = 0
             graph_ready = False
@@ -1017,11 +1363,7 @@ async def js_healthcheck():
                 limits=httpx.Limits(max_connections=1),
                 transport=httpx.AsyncHTTPTransport(verify=SSL),
             ) as graph_client,
-            httpx.AsyncClient(
-                base_url=f"http://localhost:{REMOTE_PORT}",
-                limits=httpx.Limits(max_connections=1),
-                transport=httpx.AsyncHTTPTransport(verify=SSL),
-            ) as checkpointer_client,
+            _checkpointer_httpx_client() as checkpointer_client,
         ):
             graph_passed = False
             try:
@@ -1046,9 +1388,14 @@ async def js_healthcheck():
 class CustomJsAuthBackend(AuthenticationBackend):
     ls_auth: AuthenticationBackend | None
 
-    def __init__(self, disable_studio_auth: bool = False):
+    def __init__(
+        self,
+        disable_studio_auth: bool = False,
+        allow_langsmith_api_keys: bool | None = None,
+    ):
         from server.api.utils.cache import LRUCache  # noqa: PLC0415
 
+        self.allow_langsmith_api_keys = allow_langsmith_api_keys
         self.ls_auth = None
         if not disable_studio_auth and LANGGRAPH_AUTH_TYPE == "langsmith":
             from server.api.auth.langsmith.backend import (  # noqa: PLC0415
@@ -1076,16 +1423,35 @@ class CustomJsAuthBackend(AuthenticationBackend):
         self,
         conn: HTTPConnection,
     ) -> tuple[AuthCredentials, BaseUser] | None:
-        if self.ls_auth is not None and (
-            (auth_scheme := conn.headers.get("x-auth-scheme")) and auth_scheme == "langsmith"
-        ):
-            return await self.ls_auth.authenticate(conn)
+        ls_auth = self.ls_auth
+        authorization = conn.headers.get("authorization")
+        use_langsmith = ls_auth is not None and (
+            # Studio auth uses the "langsmith" scheme.
+            conn.headers.get("x-auth-scheme") == "langsmith"
+            # LangSmith API keys travel on the Authorization header.
+            or (
+                bool(self.allow_langsmith_api_keys)
+                and (authorization is None or authorization.strip() == "")
+            )
+        )
+        if use_langsmith:
+            result = await ls_auth.authenticate(conn)
+            handler = "langsmith"
+        else:
+            result = await self._authenticate_js(conn)
+            handler = "custom"
+        await logger.ainfo("Resolved authentication handler", auth_handler=handler)
+        return result
 
+    async def _authenticate_js(
+        self,
+        conn: HTTPConnection,
+    ) -> tuple[AuthCredentials, BaseUser] | None:
         headers = dict(conn.headers)
         # need to remove content-length to prevent confusing the HTTP client
         headers.pop("content-length", None)
         headers["x-langgraph-auth-url"] = str(conn.url)
-        headers["x-langgraph-auth-method"] = conn.scope.get("method")
+        headers["x-langgraph-auth-method"] = connection_method(conn.scope)
         cache_key = None
         if self.cache_keys:
             cache_key = tuple((k, headers[k]) for k in self.cache_keys if k in headers)
@@ -1155,19 +1521,106 @@ async def handle_js_auth_event(
 
     filters = cast("Auth.types.FilterType | None", response.get("filters"))
 
-    # mutate metadata in value if applicable
-    # we need to preserve the identity of the object, so cannot create a new
-    # dictionary, otherwise the changes will not persist
-    metadata = None
-    if (
-        isinstance(value, dict)
-        and (updated_value := response.get("value"))
-        and isinstance(value.get("metadata"), dict)
-        and (metadata := updated_value.get("metadata"))
-    ):
-        value["metadata"].update(metadata)
+    try:
+        _apply_auth_mutations(value, response.get("mutations"))
+    except _RefusedAuthMutation as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"JS auth handler result could not be applied: {error}",
+        ) from error
 
     return filters
+
+
+_MutationKey = str | int
+_MutationContainer = dict[str, Any] | list[Any] | tuple[Any, ...]
+_UNADDRESSABLE_MUTATION = "a mutation does not address the request payload"
+
+
+class _RefusedAuthMutation(Exception):
+    pass
+
+
+def _apply_auth_mutations(payload: dict[str, Any], mutations: Any) -> None:
+    if not isinstance(mutations, list):
+        raise _RefusedAuthMutation("the sidecar returned no mutation list")
+    for mutation in mutations:
+        path = _mutation_path(mutation)
+        if "value" in mutation:
+            _write(payload, path, mutation["value"])
+        elif len(path) > 1:
+            _remove(payload, path)
+        else:
+            raise _RefusedAuthMutation(
+                f"a mutation removes the route-owned key {path[0]!r}",
+            )
+
+
+def _mutation_path(mutation: Any) -> list[_MutationKey]:
+    path = mutation.get("path") if isinstance(mutation, dict) else None
+    if (
+        isinstance(path, list)
+        and path
+        and all(isinstance(key, str) or type(key) is int for key in path)
+    ):
+        return path
+    raise _RefusedAuthMutation("a mutation is malformed")
+
+
+def _write(container: _MutationContainer, path: list[_MutationKey], value: Any) -> Any:
+    key = path[0]
+    if len(path) > 1:
+        return _with_member(
+            container,
+            key,
+            _write(_child(container, key), path[1:], value),
+        )
+    existing = _member(container, key)
+    return _with_member(container, key, _keeping_existing_type(existing, value))
+
+
+def _remove(container: _MutationContainer, path: list[_MutationKey]) -> Any:
+    key = path[0]
+    if len(path) > 1:
+        return _with_member(container, key, _remove(_child(container, key), path[1:]))
+    if not (isinstance(container, dict) and _addresses(container, key)):
+        raise _RefusedAuthMutation(_UNADDRESSABLE_MUTATION)
+    container.pop(key, None)
+    return container
+
+
+def _addresses(container: Any, key: _MutationKey) -> bool:
+    if isinstance(container, dict):
+        return isinstance(key, str)
+    if isinstance(container, list | tuple):
+        return type(key) is int and 0 <= key < len(container)
+    return False
+
+
+def _member(container: _MutationContainer, key: _MutationKey) -> Any:
+    if not _addresses(container, key):
+        raise _RefusedAuthMutation(_UNADDRESSABLE_MUTATION)
+    return container.get(key) if isinstance(container, dict) else container[key]
+
+
+def _child(container: _MutationContainer, key: _MutationKey) -> _MutationContainer:
+    child = _member(container, key)
+    if not isinstance(child, dict | list | tuple):
+        raise _RefusedAuthMutation(_UNADDRESSABLE_MUTATION)
+    return child
+
+
+def _with_member(container: _MutationContainer, key: _MutationKey, value: Any) -> Any:
+    if isinstance(container, tuple):
+        return (*container[:key], value, *container[key + 1 :])
+    container[key] = value
+    return container
+
+
+def _keeping_existing_type(existing: Any, replacement: Any) -> Any:
+    if isinstance(existing, tuple) and isinstance(replacement, list):
+        return tuple(replacement)
+    return replacement
 
 
 class JSCustomHTTPProxyMiddleware:

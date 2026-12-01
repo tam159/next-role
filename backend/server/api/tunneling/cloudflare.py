@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 # Not in public docs: internal, controls cloudflared binary version for tunneling
 CLOUDFLARED_VERSION = os.environ.get("LANGGRAPH_CLOUDFLARED_VERSION", "2025.2.1")
-CACHE_DIR = Path(os.path.expanduser("~")) / ".api" / "cloudflared" / CLOUDFLARED_VERSION
+CACHE_DIR = Path(os.path.expanduser("~")) / ".langgraph_api" / "cloudflared" / CLOUDFLARED_VERSION
 
 
 def get_platform_arch():

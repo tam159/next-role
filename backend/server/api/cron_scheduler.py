@@ -7,15 +7,13 @@ import structlog
 
 from server.api import config
 from server.api.encryption.context import set_encryption_context
-from server.api.encryption.middleware import decrypt_response
-from server.api.encryption.shared import BLOB_ENCRYPTION_CONTEXT_KEY
 from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
 from server.api.models.run import create_valid_run
 from server.api.schema import Cron
 from server.api.serde import json_loads
 from server.api.utils import next_cron_date
 from server.api.utils.config import run_in_executor
-from server.api.worker import set_auth_ctx_for_run
+from server.api.worker_runtime import set_auth_ctx_for_run
 from server.runtime.database import connect
 from server.runtime.retry import retry_db
 
@@ -27,6 +25,7 @@ else:
 logger = structlog.stdlib.get_logger(__name__)
 
 SLEEP_TIME = config.CRON_SCHEDULER_SLEEP_TIME
+BATCH_SIZE = config.CRON_SCHEDULER_BATCH_SIZE
 
 
 def get_metadata_from_payload(
@@ -50,21 +49,19 @@ def get_metadata_from_payload(
     return {**cron_metadata, **existing_metadata}
 
 
+def batch_was_full(claimed: int) -> bool:
+    return BATCH_SIZE > 0 and claimed >= BATCH_SIZE
+
+
 @retry_db
 async def cron_scheduler():
     logger.info("Starting cron scheduler")
     while True:
         try:
+            claimed = 0
             async with connect() as conn:
-                async for item in Crons.next(conn):
-                    # gRPC path yields (cron, enc_ctx) tuples;
-                    # non-gRPC path yields plain Cron dicts.
-                    if isinstance(item, tuple):
-                        cron, enc_ctx = item
-                    else:
-                        cron = item
-                        enc_ctx = None
-
+                async for cron, enc_ctx in Crons.next(conn):
+                    claimed += 1
                     on_run_completed = cron.get("on_run_completed")
 
                     run_payload = cron["payload"]
@@ -72,22 +69,7 @@ async def cron_scheduler():
                         run_payload = json_loads(run_payload)
                     run_payload = cast("dict", run_payload)
 
-                    # Restore the encryption context so runs created by crons
-                    # inherit the same context used when the cron was created.
-                    # gRPC path: Go extracts it before decryption and returns
-                    # it as a separate value from next().
-                    # Non-gRPC path: it lives inside the payload blob.
-                    if enc_ctx is None:
-                        enc_ctx = run_payload.get(BLOB_ENCRYPTION_CONTEXT_KEY)
-                    # Always set (even if empty) to avoid leaking context from
-                    # a previous cron iteration.
                     set_encryption_context(enc_ctx or {})
-
-                    run_payload = await decrypt_response(
-                        run_payload,
-                        "cron",
-                        ["metadata", "context", "input", "config"],
-                    )
 
                     if on_run_completed == "keep":
                         run_payload.setdefault("on_completion", "keep")
@@ -103,6 +85,12 @@ async def cron_scheduler():
                     ):
                         logger.debug(f"Scheduling cron run {cron}")
                         try:
+                            cron_id = str(cron["cron_id"])
+                            if run_payload.get("context"):
+                                # Cron persistence and set_auth_ctx_for_run write these into configurable, which create_valid_run rejects next to context.
+                                configurable = run_payload["config"]["configurable"]
+                                configurable.pop("cron_id", None)
+                                configurable.pop("langgraph_auth_user", None)
                             run = await create_valid_run(
                                 conn,
                                 thread_id=(
@@ -110,6 +98,7 @@ async def cron_scheduler():
                                 ),
                                 payload=run_payload,
                                 headers={},
+                                cron_id=cron_id,
                             )
                             if not run:
                                 logger.error(
@@ -140,7 +129,8 @@ async def cron_scheduler():
                                 next_run_date,
                             )
 
-            await asyncio.sleep(SLEEP_TIME)
+            if not batch_was_full(claimed):
+                await asyncio.sleep(SLEEP_TIME)
         except asyncio.CancelledError:
             raise
         except Exception:

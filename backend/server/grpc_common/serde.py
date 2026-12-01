@@ -2,7 +2,9 @@ import re
 import uuid
 from base64 import b64encode
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta, timezone
 from decimal import Decimal
 from ipaddress import (
@@ -13,6 +15,7 @@ from ipaddress import (
     IPv6Interface,
     IPv6Network,
 )
+from itertools import pairwise
 from pathlib import Path
 from re import Pattern
 from typing import Any, NamedTuple, cast
@@ -22,7 +25,16 @@ import orjson
 from langgraph.checkpoint.serde.base import SerializerProtocol
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
+# Process-wide default serializer.
 SERIALIZER: SerializerProtocol = JsonPlusSerializer()
+
+# Task-local override and falls back to ``SERIALIZER`` when unset.
+# (e.g. ``GrpcCheckpointer``) scope a custom serializer to its own RPC
+# bodies without leaking into unrelated gRPC ops
+_SCOPED_SERIALIZER: ContextVar[SerializerProtocol | None] = ContextVar(
+    "_grpc_scoped_serializer",
+    default=None,
+)
 
 
 class Fragment(NamedTuple):
@@ -144,13 +156,43 @@ def json_dumpb(obj) -> bytes:
     # Replace with U+FFFD (replacement character) instead of stripping,
     # so that "key\x00" becomes "key\uFFFD" rather than "key" — preventing
     # a poisoned key from projecting onto a legitimate one.
-    return dumped.replace(rb"\\u0000", rb"\\ufffd").replace(rb"\u0000", rb"\ufffd")
+    parts = dumped.split(rb"\u0000")
+    out = [parts[0]]
+    for before, after in pairwise(parts):
+        # After an odd run of backslashes, \u0000 is the text "\u0000" (its
+        # backslash escaped), not a NUL character.
+        backslashes = len(before) - len(before.rstrip(b"\\"))
+        out.append(rb"\u0000" if backslashes % 2 else rb"\ufffd")
+        out.append(after)
+    return b"".join(out)
 
 
 def set_serializer(serializer: SerializerProtocol) -> None:
+    """Replace the process-wide default serializer.
+
+    This only affects every consumer of ``server.grpc_common.conversion.*``.
+    """
     global SERIALIZER
     SERIALIZER = serializer
 
 
 def get_serializer() -> SerializerProtocol:
-    return SERIALIZER
+    """Return the serializer to use for gRPC payload (de)serialization.
+
+    Resolution order:
+
+    1. A task-local override bound via :func:`use_serializer`, if any.
+    2. The process-wide default set by :func:`set_serializer` (or the
+       ``JsonPlusSerializer()`` baseline if never replaced).
+    """
+    return _SCOPED_SERIALIZER.get() or SERIALIZER
+
+
+@contextmanager
+def use_serializer(serializer: SerializerProtocol) -> Iterator[None]:
+    """Bind ``serializer`` for the current async task / sync context."""
+    token = _SCOPED_SERIALIZER.set(serializer)
+    try:
+        yield
+    finally:
+        _SCOPED_SERIALIZER.reset(token)

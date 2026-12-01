@@ -6,7 +6,7 @@ import warnings
 from . import core_api_pb2 as core__api__pb2
 from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
 
-GRPC_GENERATED_VERSION = '1.80.0'
+GRPC_GENERATED_VERSION = '1.81.1'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -26,7 +26,7 @@ if _version_not_supported:
     )
 
 
-class AssistantsStub(object):
+class AssistantsStub:
     """Missing associated documentation comment in .proto file."""
 
     def __init__(self, channel):
@@ -77,7 +77,7 @@ class AssistantsStub(object):
                 _registered_method=True)
 
 
-class AssistantsServicer(object):
+class AssistantsServicer:
     """Missing associated documentation comment in .proto file."""
 
     def Get(self, request, context):
@@ -179,7 +179,7 @@ def add_AssistantsServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class Assistants(object):
+class Assistants:
     """Missing associated documentation comment in .proto file."""
 
     @staticmethod
@@ -399,7 +399,7 @@ class Assistants(object):
             _registered_method=True)
 
 
-class AdminStub(object):
+class AdminStub:
     """Global database admin operations.
     """
 
@@ -416,7 +416,7 @@ class AdminStub(object):
                 _registered_method=True)
 
 
-class AdminServicer(object):
+class AdminServicer:
     """Global database admin operations.
     """
 
@@ -443,7 +443,7 @@ def add_AdminServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class Admin(object):
+class Admin:
     """Global database admin operations.
     """
 
@@ -475,7 +475,7 @@ class Admin(object):
             _registered_method=True)
 
 
-class ThreadsStub(object):
+class ThreadsStub:
     """Missing associated documentation comment in .proto file."""
 
     def __init__(self, channel):
@@ -539,9 +539,14 @@ class ThreadsStub(object):
                 request_serializer=core__api__pb2.GetGraphIDRequest.SerializeToString,
                 response_deserializer=core__api__pb2.GetGraphIDResponse.FromString,
                 _registered_method=True)
+        self.Storage = channel.unary_unary(
+                '/coreApi.Threads/Storage',
+                request_serializer=core__api__pb2.GetThreadStorageRequest.SerializeToString,
+                response_deserializer=core__api__pb2.ThreadStorage.FromString,
+                _registered_method=True)
 
 
-class ThreadsServicer(object):
+class ThreadsServicer:
     """Missing associated documentation comment in .proto file."""
 
     def Create(self, request, context):
@@ -613,6 +618,13 @@ class ThreadsServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Storage(self, request, context):
+        """Get a thread's checkpoint storage (Postgres only).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ThreadsServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -671,6 +683,11 @@ def add_ThreadsServicer_to_server(servicer, server):
                     request_deserializer=core__api__pb2.GetGraphIDRequest.FromString,
                     response_serializer=core__api__pb2.GetGraphIDResponse.SerializeToString,
             ),
+            'Storage': grpc.unary_unary_rpc_method_handler(
+                    servicer.Storage,
+                    request_deserializer=core__api__pb2.GetThreadStorageRequest.FromString,
+                    response_serializer=core__api__pb2.ThreadStorage.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'coreApi.Threads', rpc_method_handlers)
@@ -679,7 +696,7 @@ def add_ThreadsServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class Threads(object):
+class Threads:
     """Missing associated documentation comment in .proto file."""
 
     @staticmethod
@@ -979,8 +996,35 @@ class Threads(object):
             metadata,
             _registered_method=True)
 
+    @staticmethod
+    def Storage(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/coreApi.Threads/Storage',
+            core__api__pb2.GetThreadStorageRequest.SerializeToString,
+            core__api__pb2.ThreadStorage.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
 
-class RunsStub(object):
+
+class RunsStub:
     """Missing associated documentation comment in .proto file."""
 
     def __init__(self, channel):
@@ -1014,9 +1058,19 @@ class RunsStub(object):
                 request_serializer=core__api__pb2.CancelRunRequest.SerializeToString,
                 response_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
                 _registered_method=True)
+        self.CancelAcceptedBefore = channel.unary_unary(
+                '/coreApi.Runs/CancelAcceptedBefore',
+                request_serializer=core__api__pb2.CancelAcceptedBeforeRequest.SerializeToString,
+                response_deserializer=core__api__pb2.CancelAcceptedBeforeResponse.FromString,
+                _registered_method=True)
         self.SetStatus = channel.unary_unary(
                 '/coreApi.Runs/SetStatus',
                 request_serializer=core__api__pb2.SetRunStatusRequest.SerializeToString,
+                response_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                _registered_method=True)
+        self.Requeue = channel.unary_unary(
+                '/coreApi.Runs/Requeue',
+                request_serializer=core__api__pb2.RequeueRunRequest.SerializeToString,
                 response_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
                 _registered_method=True)
         self.Stream = channel.stream_stream(
@@ -1049,6 +1103,11 @@ class RunsStub(object):
                 request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
                 response_deserializer=core__api__pb2.ConnectionPoolStats.FromString,
                 _registered_method=True)
+        self.PrometheusMetrics = channel.unary_unary(
+                '/coreApi.Runs/PrometheusMetrics',
+                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                response_deserializer=core__api__pb2.PrometheusMetricsResponse.FromString,
+                _registered_method=True)
         self.Count = channel.unary_unary(
                 '/coreApi.Runs/Count',
                 request_serializer=core__api__pb2.CountRunsRequest.SerializeToString,
@@ -1066,7 +1125,7 @@ class RunsStub(object):
                 _registered_method=True)
 
 
-class RunsServicer(object):
+class RunsServicer:
     """Missing associated documentation comment in .proto file."""
 
     def Create(self, request, context):
@@ -1099,8 +1158,23 @@ class RunsServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def CancelAcceptedBefore(self, request, context):
+        """Cancel runs accepted before a boundary, in bounded batches (operator method, no auth)
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def SetStatus(self, request, context):
         """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def Requeue(self, request, context):
+        """Re-queue a drained run: counts the drain, then makes the run pending so
+        another worker resumes it from its checkpoint (internal worker method)
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -1146,6 +1220,13 @@ class RunsServicer(object):
 
     def PoolStats(self, request, context):
         """Get connection pool stats for metrics aggregation (internal method, no auth)
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def PrometheusMetrics(self, request, context):
+        """Dump Go Prometheus registry text for Python /metrics merge (internal, no auth)
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -1201,9 +1282,19 @@ def add_RunsServicer_to_server(servicer, server):
                     request_deserializer=core__api__pb2.CancelRunRequest.FromString,
                     response_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
             ),
+            'CancelAcceptedBefore': grpc.unary_unary_rpc_method_handler(
+                    servicer.CancelAcceptedBefore,
+                    request_deserializer=core__api__pb2.CancelAcceptedBeforeRequest.FromString,
+                    response_serializer=core__api__pb2.CancelAcceptedBeforeResponse.SerializeToString,
+            ),
             'SetStatus': grpc.unary_unary_rpc_method_handler(
                     servicer.SetStatus,
                     request_deserializer=core__api__pb2.SetRunStatusRequest.FromString,
+                    response_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            ),
+            'Requeue': grpc.unary_unary_rpc_method_handler(
+                    servicer.Requeue,
+                    request_deserializer=core__api__pb2.RequeueRunRequest.FromString,
                     response_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
             ),
             'Stream': grpc.stream_stream_rpc_method_handler(
@@ -1236,6 +1327,11 @@ def add_RunsServicer_to_server(servicer, server):
                     request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
                     response_serializer=core__api__pb2.ConnectionPoolStats.SerializeToString,
             ),
+            'PrometheusMetrics': grpc.unary_unary_rpc_method_handler(
+                    servicer.PrometheusMetrics,
+                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                    response_serializer=core__api__pb2.PrometheusMetricsResponse.SerializeToString,
+            ),
             'Count': grpc.unary_unary_rpc_method_handler(
                     servicer.Count,
                     request_deserializer=core__api__pb2.CountRunsRequest.FromString,
@@ -1259,7 +1355,7 @@ def add_RunsServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class Runs(object):
+class Runs:
     """Missing associated documentation comment in .proto file."""
 
     @staticmethod
@@ -1398,6 +1494,33 @@ class Runs(object):
             _registered_method=True)
 
     @staticmethod
+    def CancelAcceptedBefore(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/coreApi.Runs/CancelAcceptedBefore',
+            core__api__pb2.CancelAcceptedBeforeRequest.SerializeToString,
+            core__api__pb2.CancelAcceptedBeforeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def SetStatus(request,
             target,
             options=(),
@@ -1413,6 +1536,33 @@ class Runs(object):
             target,
             '/coreApi.Runs/SetStatus',
             core__api__pb2.SetRunStatusRequest.SerializeToString,
+            google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Requeue(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/coreApi.Runs/Requeue',
+            core__api__pb2.RequeueRunRequest.SerializeToString,
             google_dot_protobuf_dot_empty__pb2.Empty.FromString,
             options,
             channel_credentials,
@@ -1587,6 +1737,33 @@ class Runs(object):
             _registered_method=True)
 
     @staticmethod
+    def PrometheusMetrics(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/coreApi.Runs/PrometheusMetrics',
+            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            core__api__pb2.PrometheusMetricsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def Count(request,
             target,
             options=(),
@@ -1668,7 +1845,7 @@ class Runs(object):
             _registered_method=True)
 
 
-class CronsStub(object):
+class CronsStub:
     """Missing associated documentation comment in .proto file."""
 
     def __init__(self, channel):
@@ -1709,7 +1886,7 @@ class CronsStub(object):
                 _registered_method=True)
         self.Next = channel.unary_unary(
                 '/coreApi.Crons/Next',
-                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                request_serializer=core__api__pb2.NextCronsRequest.SerializeToString,
                 response_deserializer=core__api__pb2.NextCronsResponse.FromString,
                 _registered_method=True)
         self.SetNextRunDate = channel.unary_unary(
@@ -1719,7 +1896,7 @@ class CronsStub(object):
                 _registered_method=True)
 
 
-class CronsServicer(object):
+class CronsServicer:
     """Missing associated documentation comment in .proto file."""
 
     def Create(self, request, context):
@@ -1805,7 +1982,7 @@ def add_CronsServicer_to_server(servicer, server):
             ),
             'Next': grpc.unary_unary_rpc_method_handler(
                     servicer.Next,
-                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                    request_deserializer=core__api__pb2.NextCronsRequest.FromString,
                     response_serializer=core__api__pb2.NextCronsResponse.SerializeToString,
             ),
             'SetNextRunDate': grpc.unary_unary_rpc_method_handler(
@@ -1821,7 +1998,7 @@ def add_CronsServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class Crons(object):
+class Crons:
     """Missing associated documentation comment in .proto file."""
 
     @staticmethod
@@ -2001,7 +2178,7 @@ class Crons(object):
             request,
             target,
             '/coreApi.Crons/Next',
-            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            core__api__pb2.NextCronsRequest.SerializeToString,
             core__api__pb2.NextCronsResponse.FromString,
             options,
             channel_credentials,
@@ -2041,7 +2218,7 @@ class Crons(object):
             _registered_method=True)
 
 
-class CacheStub(object):
+class CacheStub:
     """A generic ephemeral key/value cache backed by Redis (or in-memory for local dev).
     Keys are arbitrary non-empty strings (Redis keys are binary-safe).
     Values must be valid serialized JSON.
@@ -2065,7 +2242,7 @@ class CacheStub(object):
                 _registered_method=True)
 
 
-class CacheServicer(object):
+class CacheServicer:
     """A generic ephemeral key/value cache backed by Redis (or in-memory for local dev).
     Keys are arbitrary non-empty strings (Redis keys are binary-safe).
     Values must be valid serialized JSON.
@@ -2104,7 +2281,7 @@ def add_CacheServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class Cache(object):
+class Cache:
     """A generic ephemeral key/value cache backed by Redis (or in-memory for local dev).
     Keys are arbitrary non-empty strings (Redis keys are binary-safe).
     Values must be valid serialized JSON.

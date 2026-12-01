@@ -105,6 +105,8 @@ class HttpConfig(TypedDict, total=False):
     """Disable /mcp routes"""
     disable_a2a: bool
     """Disable /a2a routes"""
+    disable_event_streaming: bool
+    """Disable the v2 event streaming routes"""
     mount_prefix: str
     """Prefix for mounted routes. E.g., "/my-deployment/api"."""
     configurable_headers: ConfigurableHeaders | None
@@ -142,7 +144,7 @@ class ThreadTTLConfig(TypedDict, total=False):
     sweep_interval_minutes: int | None
     """How often to scan for expired threads, in minutes."""
     sweep_limit: int | None
-    """Maximum number of threads to process per sweep iteration. Defaults to 1000."""
+    """Maximum number of threads to process per sweep iteration. Defaults to 10000."""
 
 
 class IndexConfig(TypedDict, total=False):
@@ -339,6 +341,22 @@ class AuthConfig(TypedDict, total=False):
     """Path to the authentication function in a Python file."""
     disable_studio_auth: bool
     """Whether to disable auth when connecting from the LangSmith Studio."""
+    allow_langsmith_api_keys: bool
+    """Run LangSmith API-key auth alongside custom auth.
+
+    Omitted or false (default): custom auth handles every request except
+    Studio (``x-auth-scheme: langsmith``).
+
+    True: requests with an ``Authorization`` header go to custom auth; all
+    others go to LangSmith (API keys use ``x-api-key``, not
+    ``Authorization``). No retry if the chosen handler fails.
+
+    LangSmith-authenticated users are ``StudioUser``. Custom ``@auth.on``
+    resource handlers still run.
+
+    Requires ``LANGGRAPH_AUTH_TYPE=langsmith`` and ``disable_studio_auth``
+    unset/false.
+    """
     openapi: SecurityConfig
     """The schema to use for updating the openapi spec.
 
@@ -486,7 +504,7 @@ def webhooks_validator(cfg: "WebhooksConfig") -> "WebhooksConfig":
     # Validate allowed_fields if present
     allowed_fields = cfg.get("allowed_fields")
     if allowed_fields is not None:
-        if not isinstance(allowed_fields, list):
+        if not isinstance(allowed_fields, (list, set)):
             raise ValueError(
                 f"webhooks.allowed_fields must be a list of strings. Got: {type(allowed_fields).__name__}",
             )
@@ -549,4 +567,16 @@ class EncryptionConfig(TypedDict, total=False):
 
     The module should export an Encrypt instance with registered
     encryption and decryption handlers for blobs and metadata.
+    """
+
+
+class PriorityConfig(TypedDict, total=False):
+    path: Required[str]
+    """Path to the priority module in a Python file.
+
+    Example: "./priority.py:priority"
+
+    The module should export a Priority instance with a registered
+    `@priority.assign` function, which sets a thread's priority settings
+    at its first run.
     """

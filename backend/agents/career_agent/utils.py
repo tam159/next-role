@@ -1,10 +1,14 @@
 """Utils for the career agent."""
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
-from langchain.agents.middleware import AgentMiddleware
-from langchain_core.tools import BaseTool
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.tools import BaseTool
 
 
 def load_subagents(

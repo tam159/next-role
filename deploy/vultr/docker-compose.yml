@@ -126,7 +126,9 @@ services:
       start_period: 10s
       start_interval: 1s
 
-  # gRPC data plane of the agent server (same image as the backend).
+  # gRPC data plane of the agent server (same image as the backend). Owns all
+  # persistence: applies the schema migrations at boot and serves checkpoints,
+  # store, run queue and event streams.
   core-server:
     build:
       context: ../../backend
@@ -141,10 +143,12 @@ services:
         condition: service_healthy
     environment:
       CORE_SERVER_BIND: 0.0.0.0:50052
-      CORE_SERVER_GO_FALLBACK: ""
       CORE_SERVER_POSTGRES_URI: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       CORE_SERVER_REDIS_URI: redis://redis:6379
-      LANGSERVE_GRAPHS: *graphs
+      DB_MIGRATION_BY_CORE_API: "true"
+      MIGRATIONS_PATH: /deps/next-role/backend/storage/migrations
+      # Admin.Truncate wipes every table; nothing in this stack calls it.
+      ENABLE_ADMIN_APIS: "false"
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 50052), 2)"]
       interval: 30s
@@ -161,8 +165,6 @@ services:
     image: next-role-backend:prod
     restart: unless-stopped
     depends_on:
-      redis:
-        condition: service_healthy
       postgres:
         condition: service_healthy
       core-server:
@@ -170,11 +172,13 @@ services:
     # API keys, OBJECT_STORE_*, QUOTA_*, MODEL_OVERRIDE_ENABLED, SANDBOX_PROVIDER, …
     env_file: .env
     environment:
+      # Usage ledger + quota checks only; the agent server's own persistence
+      # goes through the core.
       POSTGRES_URI: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-      REDIS_URI: redis://redis:6379
       LANGGRAPH_RUNTIME_EDITION: postgres
       LSD_GRPC_SERVER_ADDRESS: core-server:50052
-      MIGRATIONS_PATH: /deps/next-role/backend/storage/migrations
+      PREFER_GRPC_CHECKPOINTER: "true"
+      DB_MIGRATION_BY_CORE_API: "true"
       LANGSERVE_GRAPHS: *graphs
       # Files API + quota endpoint behind the auth middleware; MCP and A2A are
       # authentication-only (no per-resource authz yet), so they stay off.

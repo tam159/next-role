@@ -1,8 +1,7 @@
-"""Entrypoint: serve the data-plane gRPC services on :50052.
+"""Entry point: `python -m server.core_server` (Go: cmd/core-server/main.go).
 
-Native servicers are used where implemented; every other RPC forwards to the
-Go server at CORE_SERVER_GO_FALLBACK. A failing native import degrades to
-forwarding (never breaks the server), so services can be ported incrementally.
+Start order mirrors the Go binary: connect Postgres, connect Redis, apply the
+schema, start background jobs, register the gRPC services, serve.
 """
 
 from __future__ import annotations
@@ -11,210 +10,98 @@ import asyncio
 import logging
 import signal
 
-from grpc import aio
+import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
-from server.core_server import db, settings
-from server.core_server._forward import install_fallback
-from server.core_server.redis_db import close_redis
-from server.grpc_common.proto import checkpointer_pb2, core_api_pb2
-from server.grpc_common.proto import checkpointer_pb2_grpc as ckpg
-from server.grpc_common.proto import core_api_pb2_grpc as capg
+from server.core_server import __version__, background, config, db, migrations, rds
+from server.core_server.servers.assistants import AssistantsServer
+from server.core_server.servers.checkpointer import CheckpointerServer
+from server.core_server.servers.crons import CronsServer
+from server.core_server.servers.misc import AdminServer, CacheServer
+from server.core_server.servers.runs import RunsServer
+from server.core_server.servers.store import StoreServer
+from server.core_server.servers.threads import ThreadsServer
+from server.grpc_common.proto import checkpointer_pb2_grpc, core_api_pb2_grpc, store_pb2_grpc
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)-5s %(name)s: %(message)s",
-)
-log = logging.getLogger("core_server")
-
-# service name -> (base servicer cls, add-to-server fn, stub ctor, pb module, full name)
-SERVICES = {
-    "Assistants": (
-        capg.AssistantsServicer,
-        capg.add_AssistantsServicer_to_server,
-        capg.AssistantsStub,
-        core_api_pb2,
-        "coreApi.Assistants",
-    ),
-    "Threads": (
-        capg.ThreadsServicer,
-        capg.add_ThreadsServicer_to_server,
-        capg.ThreadsStub,
-        core_api_pb2,
-        "coreApi.Threads",
-    ),
-    "Runs": (
-        capg.RunsServicer,
-        capg.add_RunsServicer_to_server,
-        capg.RunsStub,
-        core_api_pb2,
-        "coreApi.Runs",
-    ),
-    "Crons": (
-        capg.CronsServicer,
-        capg.add_CronsServicer_to_server,
-        capg.CronsStub,
-        core_api_pb2,
-        "coreApi.Crons",
-    ),
-    "Admin": (
-        capg.AdminServicer,
-        capg.add_AdminServicer_to_server,
-        capg.AdminStub,
-        core_api_pb2,
-        "coreApi.Admin",
-    ),
-    "Cache": (
-        capg.CacheServicer,
-        capg.add_CacheServicer_to_server,
-        capg.CacheStub,
-        core_api_pb2,
-        "coreApi.Cache",
-    ),
-    "Checkpointer": (
-        ckpg.CheckpointerServicer,
-        ckpg.add_CheckpointerServicer_to_server,
-        ckpg.CheckpointerStub,
-        checkpointer_pb2,
-        "checkpointer.Checkpointer",
-    ),
-}
+logger = logging.getLogger("core_server")
 
 
-def _load_native() -> dict[str, type]:
-    """Import native servicer impls; tolerate failures (degrade to forwarding)."""
-    native: dict[str, type] = {}
-    try:
-        from server.core_server.servicers.assistants import AssistantsServicerImpl
+class ErrorLogger(grpc.aio.ServerInterceptor):
+    """Log unexpected handler exceptions with the method name (gRPC would only say UNKNOWN)."""
 
-        native["Assistants"] = AssistantsServicerImpl
-    except Exception:
-        log.exception("native Assistants import failed; will forward to Go")
-    try:
-        from server.core_server.servicers.threads import ThreadsServicerImpl
+    async def intercept_service(self, continuation, handler_call_details):
+        handler = await continuation(handler_call_details)
+        if handler is None or handler.unary_unary is None:
+            return handler
+        method, inner = handler_call_details.method, handler.unary_unary
 
-        native["Threads"] = ThreadsServicerImpl
-    except Exception:
-        log.exception("native Threads import failed; will forward to Go")
-    try:
-        from server.core_server.servicers.crons import CronsServicerImpl
+        async def wrapped(request, context):
+            try:
+                return await inner(request, context)
+            except grpc.aio.AbortError, asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("RPC %s failed", method)
+                await context.abort(grpc.StatusCode.INTERNAL, f"{type(exc).__name__}: {exc}")
 
-        native["Crons"] = CronsServicerImpl
-    except Exception:
-        log.exception("native Crons import failed; will forward to Go")
-    try:
-        from server.core_server.servicers.cache import CacheServicerImpl
-
-        native["Cache"] = CacheServicerImpl
-    except Exception:
-        log.exception("native Cache import failed; will forward to Go")
-    try:
-        from server.core_server.servicers.admin import AdminServicerImpl
-
-        native["Admin"] = AdminServicerImpl
-    except Exception:
-        log.exception("native Admin import failed; will forward to Go")
-    try:
-        from server.core_server.servicers.checkpointer import CheckpointerServicerImpl
-
-        native["Checkpointer"] = CheckpointerServicerImpl
-    except Exception:
-        log.exception("native Checkpointer import failed; will forward to Go")
-    try:
-        from server.core_server.servicers.runs import RunsServicerImpl
-
-        native["Runs"] = RunsServicerImpl
-    except Exception:
-        log.exception("native Runs import failed; will forward to Go")
-    return native
+        return grpc.unary_unary_rpc_method_handler(
+            wrapped,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+        )
 
 
-def _go_channel() -> aio.Channel | None:
-    if not settings.GO_FALLBACK:
-        return None
-    return aio.insecure_channel(
-        settings.GO_FALLBACK,
-        options=[
-            ("grpc.max_receive_message_length", settings.MAX_MSG_BYTES),
-            ("grpc.max_send_message_length", settings.MAX_MSG_BYTES),
-        ],
+async def serve() -> None:
+    logging.basicConfig(
+        level=getattr(logging, config.LOG_LEVEL, logging.INFO),
+        format="time=%(asctime)s level=%(levelname)s logger=%(name)s msg=%(message)s",
     )
+    logger.info("Starting core_server %s", __version__)
+    logger.info("Connecting to Postgres")
+    await db.open_pool()
+    logger.info("Connecting to Redis")
+    await rds.client().ping()
+    await migrations.apply_postgres_schema()
 
-
-async def build_server() -> tuple[aio.Server, aio.Channel | None]:
-    server = aio.server(
+    server = grpc.aio.server(
+        interceptors=[ErrorLogger()],
         options=[
+            ("grpc.max_receive_message_length", config.MAX_MSG_BYTES),
+            ("grpc.max_send_message_length", config.MAX_MSG_BYTES),
             ("grpc.keepalive_permit_without_calls", 1),
-            ("grpc.http2.min_recv_ping_interval_without_data_ms", 50000),
-            ("grpc.http2.max_ping_strikes", 2),
-            ("grpc.max_receive_message_length", settings.MAX_MSG_BYTES),
-            ("grpc.max_send_message_length", settings.MAX_MSG_BYTES),
+            ("grpc.http2.min_recv_ping_interval_without_data_ms", 5000),
+            ("grpc.http2.max_ping_strikes", 0),
         ],
     )
-    go = _go_channel()
-    native = _load_native()
+    core_api_pb2_grpc.add_AssistantsServicer_to_server(AssistantsServer(), server)
+    core_api_pb2_grpc.add_ThreadsServicer_to_server(ThreadsServer(), server)
+    core_api_pb2_grpc.add_RunsServicer_to_server(RunsServer(), server)
+    core_api_pb2_grpc.add_CronsServicer_to_server(CronsServer(), server)
+    core_api_pb2_grpc.add_CacheServicer_to_server(CacheServer(), server)
+    core_api_pb2_grpc.add_AdminServicer_to_server(AdminServer(), server)
+    checkpointer_pb2_grpc.add_CheckpointerServicer_to_server(CheckpointerServer(), server)
+    store_pb2_grpc.add_StoreServicer_to_server(StoreServer(), server)
+    hs = health.aio.HealthServicer()
+    health_pb2_grpc.add_HealthServicer_to_server(hs, server)
+    await hs.set("", health_pb2.HealthCheckResponse.SERVING)
 
-    for name, (base_cls, add_fn, stub_ctor, pb_mod, _full) in SERVICES.items():
-        impl_cls = native.get(name, base_cls)
-        inst = impl_cls()
-        desc = pb_mod.DESCRIPTOR.services_by_name[name]
-        if go is not None:
-            forwarded = install_fallback(inst, base_cls, stub_ctor(go), desc)
-        else:
-            forwarded = []
-        native_methods = [m.name for m in desc.methods if m.name not in forwarded]
-        add_fn(inst, server)
-        log.info(
-            "service %-12s native=%s forwarded=%d",
-            name,
-            native_methods if name in native else "[]",
-            len(forwarded),
-        )
-
-    health_servicer = health.HealthServicer()
-    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
-
-    server.add_insecure_port(settings.BIND)
+    server.add_insecure_port(config.BIND)
+    tasks = background.start()
     await server.start()
-
-    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
-    for _name, (_b, _a, _s, _m, full) in SERVICES.items():
-        health_servicer.set(full, health_pb2.HealthCheckResponse.SERVING)
-    return server, go
-
-
-async def main() -> None:
-    try:
-        await db.open_pool()
-        log.info("postgres pool opened: %s", settings.POSTGRES_URI)
-    except Exception:
-        log.exception(
-            "postgres pool open failed (native services will error; forwarding still works)",
-        )
-
-    server, go = await build_server()
-    log.info(
-        "core_server listening on %s | go_fallback=%s",
-        settings.BIND,
-        settings.GO_FALLBACK or "(disabled)",
-    )
+    logger.info("Core API server listening uri=%s", config.BIND)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except NotImplementedError:
-            pass
+        loop.add_signal_handler(sig, stop.set)
     await stop.wait()
-
-    log.info("shutting down")
-    await server.stop(5.0)
-    if go is not None:
-        await go.close()
-    await close_redis()
+    logger.info("Shutting down")
+    for t in tasks:
+        t.cancel()
+    await server.stop(grace=5)
+    await rds.close()
     await db.close_pool()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(serve())

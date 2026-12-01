@@ -18,7 +18,8 @@ from contextlib import suppress
 
 import structlog
 
-from server.api.api.meta import meta_pool_stats
+from server.api.asyncio import NoSignalServer, run_main_loop
+from server.api.go_prometheus_metrics import merge_go_prometheus_text
 from server.api.utils.errors import GraphLoadError, HealthServerStartupError
 from server.api.utils.network import format_hostport, normalize_host
 from server.runtime import lifespan
@@ -36,10 +37,11 @@ def _ensure_port_available(host: str, port: int) -> None:
     # Pin AF_INET6 for IPv6 literals: glibc's getaddrinfo can return EAI_ADDRFAMILY
     # on IPv6-only hosts when the family is unspecified.
     family = socket.AF_INET6 if ":" in host else socket.AF_UNSPEC
+    lookup_host = None if host == "" else host
     last_error: OSError | None = None
     try:
         addrinfos = socket.getaddrinfo(
-            host,
+            lookup_host,
             port,
             family=family,
             type=socket.SOCK_STREAM,
@@ -64,17 +66,19 @@ def _ensure_port_available(host: str, port: int) -> None:
 
 async def health_and_metrics_server():
     import uvicorn  # noqa: PLC0415
+    from prometheus_client import CONTENT_TYPE_LATEST, generate_latest  # noqa: PLC0415
     from starlette.applications import Starlette  # noqa: PLC0415
     from starlette.requests import Request  # noqa: PLC0415
     from starlette.responses import JSONResponse, PlainTextResponse  # noqa: PLC0415
     from starlette.routing import Mount, Route  # noqa: PLC0415
 
     from server.api import config as lc_config  # noqa: PLC0415
-    from server.api.api.meta import METRICS_FORMATS  # noqa: PLC0415
+    from server.api.api.meta import METRICS_FORMATS, meta_pool_stats  # noqa: PLC0415
 
     port = int(os.getenv("PORT", "8080"))
-    # Not in public docs: LANGGRAPH_SERVER_HOST is internal
-    host = normalize_host(os.getenv("LANGGRAPH_SERVER_HOST", "0.0.0.0"))
+    # Empty means every interface: asyncio then opens one socket per address
+    # family, so the server answers on IPv4 and IPv6.
+    host = normalize_host(os.getenv("LANGGRAPH_SERVER_HOST", ""))
 
     async def health_endpoint(request: Request):
         check_db = int(request.query_params.get("check_db", "1"))
@@ -90,42 +94,21 @@ async def health_and_metrics_server():
             )
             metrics_format = "prometheus"
 
-        metrics = get_metrics()
-        worker_metrics = metrics["workers"]
-        workers_max = worker_metrics["max"]
-        workers_active = worker_metrics["active"]
-        workers_available = worker_metrics["available"]
+        if metrics_format == "prometheus":
+            # Served from THIS process's OTLP Prometheus registry. The collector
+            # runs in every process, so this queue worker exposes its worker
+            # gauges and its own pool stats — but NOT queue depth
+            # (num_pending/num_running), which the collector emits on the API
+            # process only. Mirrors the main API /metrics (api/meta.py:meta_metrics).
+            # In multi-process, Go owns workers + queue depth; merge that registry
+            # via Runs.PrometheusMetrics gRPC so scrapers still only hit this path.
+            body = await merge_go_prometheus_text(generate_latest())
+            return PlainTextResponse(body, media_type=CONTENT_TYPE_LATEST)
 
-        project_id = os.getenv("LANGSMITH_HOST_PROJECT_ID")
-        revision_id = os.getenv("LANGSMITH_HOST_REVISION_ID")
-
-        pg_redis_stats = await meta_pool_stats(metrics_format)
-
-        if metrics_format == "json":
-            resp = {
-                **pg_redis_stats,
-                "workers": worker_metrics,
-            }
-            return JSONResponse(resp)
-        elif metrics_format == "prometheus":
-            metrics_lines = [
-                "# HELP lg_api_workers_max The maximum number of workers available.",
-                "# TYPE lg_api_workers_max gauge",
-                f'lg_api_workers_max{{project_id="{project_id}", revision_id="{revision_id}"}} {workers_max}',
-                "# HELP lg_api_workers_active The number of currently active workers.",
-                "# TYPE lg_api_workers_active gauge",
-                f'lg_api_workers_active{{project_id="{project_id}", revision_id="{revision_id}"}} {workers_active}',
-                "# HELP lg_api_workers_available The number of available (idle) workers.",
-                "# TYPE lg_api_workers_available gauge",
-                f'lg_api_workers_available{{project_id="{project_id}", revision_id="{revision_id}"}} {workers_available}',
-            ]
-
-            metrics_lines.extend(pg_redis_stats)
-
-            return PlainTextResponse(
-                "\n".join(metrics_lines),
-                media_type="text/plain; version=0.0.4; charset=utf-8",
-            )
+        # JSON: hand-built snapshot of workers + pool stats.
+        worker_metrics = get_metrics()["workers"]
+        pg_redis_stats = await meta_pool_stats()
+        return JSONResponse({**pg_redis_stats, "workers": worker_metrics})
 
     routes = [
         Route("/ok", health_endpoint),
@@ -158,15 +141,13 @@ async def health_and_metrics_server():
         access_log=False,
     )
     # Server will run indefinitely until the process is terminated
-    server = uvicorn.Server(config)
+    server = NoSignalServer(config)
 
     logger.info(
         f"Health and metrics server started at http://{format_hostport(host, port)}",
     )
     try:
-        # Use the internal serve to skip capturing signals, otherwise there's a race condition
-        # where uvicorn captures the signal and will exit early before the queue can gracefully shutdown
-        await server._serve()
+        await server.serve()
     except SystemExit as exc:
         if exc.code == 0:
             return
@@ -198,9 +179,7 @@ async def health_and_metrics_server():
         )
         raise error from exc
     except asyncio.CancelledError:
-        # Close the health server cleanly once we've exited the lifespan to make sure we respect graceful shutdown
         logger.info("Shutting down health and metrics server")
-        await server.shutdown()
 
 
 async def entrypoint(
@@ -209,12 +188,11 @@ async def entrypoint(
 ):
     from server.api import logging as lg_logging  # noqa: PLC0415
     from server.api import timing  # noqa: PLC0415
-    from server.api.api import user_router  # noqa: PLC0415
+    from server.api.api import custom_app_lifespan  # noqa: PLC0415
     from server.api.server import app  # noqa: PLC0415
 
     lg_logging.set_logging_context({"entrypoint": entrypoint_name})
     tasks: set[asyncio.Task] = set()
-    user_lifespan = None if user_router is None else user_router.router.lifespan_context
     wrapped_lifespan = timing.combine_lifespans(
         functools.partial(
             lifespan.lifespan,
@@ -222,7 +200,7 @@ async def entrypoint(
             taskset=tasks,
             cancel_event=cancel_event,
         ),
-        user_lifespan,
+        custom_app_lifespan,
     )
 
     async with wrapped_lifespan(app):
@@ -267,7 +245,7 @@ async def main(entrypoint_name: str = "python-queue"):
 
     try:
         loop.add_signal_handler(signal.SIGTERM, _handle_signal)
-    except (NotImplementedError, RuntimeError):
+    except NotImplementedError, RuntimeError:
         signal.signal(signal.SIGTERM, lambda *_: _handle_signal())
 
     # Start the queue entrypoint
@@ -290,7 +268,17 @@ async def main(entrypoint_name: str = "python-queue"):
 
     # Wait for something to trigger shutdown
     await cancel_event.wait()
-    logger.info("Shutting down queue...", shutdown_reason=shutdown_reason)
+    from server.api.timing.startup import shutdown_log_fields  # noqa: PLC0415
+
+    shutdown_fields = shutdown_log_fields()
+    log_shutdown = (
+        logger.warning if not shutdown_fields.get("startup_complete", True) else logger.info
+    )
+    log_shutdown(
+        "Shutting down queue...",
+        shutdown_reason=shutdown_reason,
+        **shutdown_fields,
+    )
 
     # Wait for the queue entrypoint to finish
     entry_task.cancel()
@@ -326,17 +314,15 @@ async def main(entrypoint_name: str = "python-queue"):
 
 
 if __name__ == "__main__":
+    # Set before any server.api.api import. That package's __init__ pulls in
+    # auth.middleware, which builds the auth backend at import time. Custom JS
+    # auth then imports js.remote and freezes REMOTE_PORT from this flag; if we
+    # set it too late the colocated queue worker binds 5555 instead of 5565.
     from server.api import config
 
     config.IS_QUEUE_ENTRYPOINT = True
+
     with open(pathlib.Path(__file__).parent.parent / "logging.json") as file:
         loaded_config = json.load(file)
         logging.config.dictConfig(loaded_config)
-    try:
-        import uvloop
-
-        uvloop.install()
-    except ImportError:
-        pass
-    # run the entrypoint
-    asyncio.run(main())
+    run_main_loop(main())

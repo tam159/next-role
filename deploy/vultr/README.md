@@ -232,7 +232,7 @@ docker compose -f deploy/vultr/docker-compose.yml run --rm auth-migrate
 docker compose -f deploy/vultr/docker-compose.yml ps
 ```
 
-All services should report `healthy` within about two minutes of the build finishing (the first build takes several minutes on 2 vCPUs). The backend applies its own migrations on boot; the `usage_ledger` table is created on the first run.
+All services should report `healthy` within about two minutes of the build finishing (the first build takes several minutes on 2 vCPUs). `core-server` applies the agent server's schema migrations when it boots (`backend/storage/migrations/`, additive and idempotent); the `usage_ledger` table is created on the first run.
 
 ### 7. Smoke test
 
@@ -245,7 +245,7 @@ All services should report `healthy` within about two minutes of the build finis
 
 ## Part 4 — Operating it
 
-- **Deploy an update:** `cd /opt/next-role && git pull && docker compose -f deploy/vultr/docker-compose.yml up -d --build`. `.env` changes need `up -d <service>` (recreate), not `restart`; a flag the frontend bakes in at build time (`API_DOMAIN`, `AUTH_*_ENABLED`, `MODEL_OVERRIDE_ENABLED`) needs `up -d --build frontend`. After a Better Auth upgrade, bump the CLI version in the compose file and re-run `auth-migrate`.
+- **Deploy an update:** `cd /opt/next-role && git pull && docker compose -f deploy/vultr/docker-compose.yml up -d --build`. `.env` changes need `up -d <service>` (recreate), not `restart`; a flag the frontend bakes in at build time (`API_DOMAIN`, `AUTH_*_ENABLED`, `MODEL_OVERRIDE_ENABLED`) needs `up -d --build frontend`. After a Better Auth upgrade, bump the CLI version in the compose file and re-run `auth-migrate`. An update that ships a new file under `backend/storage/migrations/` changes the schema as soon as `core-server` restarts — take a snapshot first (see Backups), and check that no run is stuck in `running` from before the update (`select run_id, created_at from run where status = 'running'`): the runs sweeper re-queues a running run that has no live worker.
 - **One-time: Better Auth 1.7.2 → 1.7.3+.** A stack first started on 1.7.2 has a `NOT NULL` `account.issuer` column that 1.7.3+ never writes, so every sign-up fails until it is relaxed. Run the cleanup before the rebuild. `git pull` alone doesn't touch the running containers, and the script is safe while 1.7.2 still serves:
 
   ```bash

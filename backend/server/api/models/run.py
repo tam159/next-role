@@ -10,12 +10,8 @@ import structlog
 from starlette.exceptions import HTTPException
 from typing_extensions import TypedDict
 
+from server.api import config as api_config
 from server.api.auth.noop import UnauthenticatedUser
-from server.api.encryption.middleware import encrypt_request
-from server.api.encryption.shared import (
-    using_custom_encryption,
-)
-from server.api.event_streaming.constants import EVENT_STREAMING_V2_CONFIG_KEY
 from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
 from server.api.graph import (
     GRAPHS,
@@ -35,10 +31,15 @@ from server.api.schema import (
     RunCommand,
     StreamMode,
 )
+from server.api.tracing_session import (
+    resolve_tracing_session_name,
+    tracer_destination,
+)
 from server.api.utils import AsyncConnectionProto, get_auth_ctx, get_user_id
 from server.api.utils.headers import get_configurable_headers
 from server.api.utils.uuids import uuid7
-from server.api.webhook import validate_webhook_url_or_raise
+from server.api.validation import strip_reserved
+from server.api.webhook import validate_or_drop_webhook
 
 if IS_POSTGRES_OR_GRPC_BACKEND:
     from server.api.grpc.ops import Runs
@@ -56,6 +57,7 @@ class LangSmithTracer(TypedDict, total=False):
 
     example_id: str | None
     project_name: str | None
+    address: Mapping[str, str] | None
 
 
 class RunCreateDict(TypedDict):
@@ -113,7 +115,7 @@ class RunCreateDict(TypedDict):
     stream_subgraphs: bool | None
     """Stream output from subgraphs. By default, streams only the top graph."""
     stream_resumable: bool | None
-    """Whether to persist the stream chunks in order to resume the stream later."""
+    """Whether to keep the run's stream events so a client can rejoin the run. Deployments keep every run's events for `RESUMABLE_STREAM_TTL_SECONDS` (2 minutes by default) regardless of this field. The in-memory runtime (`langgraph dev`) keeps them only when it is true."""
     feedback_keys: list[str] | None
     """Pass one or more feedback_keys if you want to request short-lived signed URLs
     for submitting feedback to LangSmith with this key for this run."""
@@ -193,6 +195,7 @@ async def create_valid_run(
     run_id: UUID | None = None,
     request_start_time: float | None = None,
     temporary: bool = False,
+    cron_id: str | None = None,
 ) -> Run:
     request_id = headers.get("x-request-id")  # Will be null in the crons scheduler.
     (
@@ -233,27 +236,10 @@ async def create_valid_run(
             detail="Cannot specify both configurable and context. Prefer setting context alone. Context was introduced in LangGraph 0.6.0 and is the long term planned replacement for configurable.",
         )
 
-    # ``tools`` and ``lifecycle`` are emitted only by the protocol v2
-    # streaming pipeline (``stream_v2.py`` / ``StreamMessagesHandlerV2``
-    # plus the registered stream transformers). Accepting them on legacy
-    # streaming routes would either no-op (``lifecycle``, never emitted
-    # without a transformer) or leak v2-shaped events into v1 consumers
-    # (``tools``). Reject up front so callers get a clear 422 instead of
-    # a silently empty stream.
-    if not configurable.get(EVENT_STREAMING_V2_CONFIG_KEY):
-        v2_only = {"tools", "lifecycle"}.intersection(stream_mode)
-        if v2_only:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"stream_mode entries {sorted(v2_only)!r} are only "
-                    "supported on the v2 event streaming endpoints."
-                ),
-            )
-
-    # Keep config and context in sync for user provided params
+    # Mark context-provided runs so stream.py can filter their mirrored configurable values safely.
     if context:
         configurable = context.copy()
+        configurable["__context_provided__"] = True
         config["configurable"] = configurable
     else:
         context = configurable.copy()
@@ -261,15 +247,25 @@ async def create_valid_run(
     if checkpoint_id:
         configurable["checkpoint_id"] = str(checkpoint_id)
     if checkpoint := payload.get("checkpoint"):
+        # Cron payloads stored before requests had checkpoint stripped can still carry server-owned keys.
+        strip_reserved(
+            checkpoint,
+            "checkpoint",
+            message="Stripped reserved keys from stored checkpoint",
+        )
         configurable.update(checkpoint)
     configurable.update(get_configurable_headers(headers))
+    # cron_id is server-owned: drop any value merged from the request, then stamp the scheduler's.
+    configurable.pop("cron_id", None)
+    if cron_id is not None:
+        configurable["cron_id"] = cron_id
     inject_current_trace_context(configurable)
     inject_current_dd_trace_context(configurable)
     ctx = get_auth_ctx()
     if ctx:
         user = cast("BaseUser | None", ctx.user)
         user_id = get_user_id(user)
-        # Store user as-is; encryption middleware will serialize if needed.
+        # Store user as-is; persistence serializes it if needed.
         # UnauthenticatedUser is stored as None for consistency.
         configurable["langgraph_auth_user"] = (
             None if isinstance(user, UnauthenticatedUser) else user
@@ -281,14 +277,17 @@ async def create_valid_run(
     if not configurable.get("langgraph_request_id"):
         configurable["langgraph_request_id"] = request_id
     if ls_tracing := payload.get("langsmith_tracer"):
-        configurable["__langsmith_project__"] = ls_tracing.get("project_name")
+        try:
+            ls_project, ls_address = tracer_destination(payload) or (None, None)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        configurable["__langsmith_project__"] = ls_project
+        configurable["__langsmith_address__"] = ls_address
         configurable["__langsmith_example_id__"] = ls_tracing.get("example_id")
     if request_start_time:
         configurable["__request_start_time_ms__"] = request_start_time
     after_seconds = cast("int", payload.get("after_seconds", 0))
     configurable["__after_seconds__"] = after_seconds
-    # Note: encryption context is injected by encrypt_request → encrypt_json_if_needed
-    # as the __encryption_context__ marker. Worker reads it before decryption.
     put_time_start = time.time()
     if_not_exists = payload.get("if_not_exists", "reject")
 
@@ -297,35 +296,18 @@ async def create_valid_run(
         checkpoint_during = payload.get("checkpoint_during")
         durability = "async" if checkpoint_during in (None, True) else "exit"
 
-    if webhook := payload.get("webhook"):
-        await validate_webhook_url_or_raise(str(webhook))
+    await validate_or_drop_webhook(payload)
 
-    # We can't pass payload directly because config and context have
-    # been modified above (with auth context, checkpoint info, etc.)
-    fields_to_encrypt = {
-        "metadata": payload.get("metadata"),
-        "input": payload.get("input"),
-        "config": config,
-        "context": context,
-        "command": payload.get("command"),
-    }
-    if IS_POSTGRES_OR_GRPC_BACKEND and using_custom_encryption():
-        encrypted = fields_to_encrypt  # Go layer handles encryption at rest
-    else:
-        encrypted = await encrypt_request(
-            fields_to_encrypt,
-            "run",
-            ["metadata", "input", "config", "context", "command"],
-        )
+    langsmith_session_name = resolve_tracing_session_name(payload) if api_config.TRACING else None
 
     run_coro = Runs.put(
         conn,
         assistant_id,
         {
-            "input": encrypted.get("input"),
-            "command": encrypted.get("command"),
-            "config": encrypted.get("config"),
-            "context": encrypted.get("context"),
+            "input": payload.get("input"),
+            "command": payload.get("command"),
+            "config": config,
+            "context": context,
             "stream_mode": stream_mode,
             "interrupt_before": payload.get("interrupt_before"),
             "interrupt_after": payload.get("interrupt_after"),
@@ -336,8 +318,9 @@ async def create_valid_run(
             "resumable": stream_resumable,
             "checkpoint_during": payload.get("checkpoint_during", True),
             "durability": durability,
+            **({"strict_resume": True} if payload.get("strict_resume") else {}),
         },
-        metadata=encrypted.get("metadata"),
+        metadata=payload.get("metadata"),
         status="pending",
         user_id=user_id,
         thread_id=thread_id_,
@@ -346,6 +329,7 @@ async def create_valid_run(
         prevent_insert_if_inflight=prevent_insert_if_inflight,
         after_seconds=after_seconds,
         if_not_exists=if_not_exists,
+        langsmith_session_name=langsmith_session_name,
     )
     run_ = await run_coro
 
@@ -390,6 +374,7 @@ async def create_valid_run(
                     [run["run_id"] for run in inflight_runs],
                     thread_id=thread_id_,
                     action=multitask_strategy,
+                    reason=f"superseded by run {first['run_id']} (multitask_strategy={multitask_strategy})",
                 )
         return first
     elif multitask_strategy == "reject":
