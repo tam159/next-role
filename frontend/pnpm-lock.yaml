@@ -12,11 +12,11 @@ importers:
         specifier: ^1.5.1
         version: 1.5.1
       '@langchain/langgraph-sdk':
-        specifier: 1.12.9
-        version: 1.12.9(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: 1.17.0
+        version: 1.17.0(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@langchain/react':
-        specifier: ^1.2.9
-        version: 1.2.9(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: ^1.3.0
+        version: 1.3.0(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@radix-ui/react-dialog':
         specifier: ^1.3.1
         version: 1.3.1(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -696,10 +696,10 @@ packages:
     resolution: {integrity: sha512-vPtTZGYxzpJBDJ4BHkPJZpC4+ceAFl+Fs1YCXy2VQiUsPRvNEJmXIE/sJLza5MroKRltPLMfJ/qIsSPHqUBr1w==}
     engines: {node: '>=20'}
 
-  '@langchain/langgraph-sdk@1.12.9':
-    resolution: {integrity: sha512-A1LkLPVu00dj+9aErXPBLhmFURHtnnRO9KRFST+xAwurqQTa+LxC9ixxF7p+ZMo5P70qMFoaP8Ud2wuZmYD4xw==}
+  '@langchain/langgraph-sdk@1.17.0':
+    resolution: {integrity: sha512-m6fAzU7N5yXyG+9QY3A/92tXiT8KXj2hz2wa0XpC7h6DLg0ynNjaVHeyZPxyAd5ioEw9ylUabreSdE7HrZt5Ag==}
     peerDependencies:
-      '@langchain/core': ^1.2.18
+      '@langchain/core': ^1.3.2
       react: ^18 || ^19
       react-dom: ^18 || ^19
     peerDependenciesMeta:
@@ -708,11 +708,11 @@ packages:
       react-dom:
         optional: true
 
-  '@langchain/protocol@0.0.20':
-    resolution: {integrity: sha512-sxlkDG2/HGyjDFLTJ8B/o3oglRjOv8iLCFgrV0550/Vym3V6RZ0SUjAQFe8jrLQw8ZXjERy3swJp5OODBSrUYA==}
+  '@langchain/protocol@0.0.21':
+    resolution: {integrity: sha512-HJS8Cd5GJ437MIrCnbrPHx0FJcluyOk5HdZzD081ap4SBzfWpAj/6AtI7fqpNSMo6VZEoEdaN9fIts8R0XR1AQ==}
 
-  '@langchain/react@1.2.9':
-    resolution: {integrity: sha512-A4sMInudZv7lZtUYpN2ep7zcfsTK+rnY9lFai97OTydoj4yp8uYC4rNfBu0ja+Uali+m9+HFN7TnK1Q2DChLNg==}
+  '@langchain/react@1.3.0':
+    resolution: {integrity: sha512-b5nI4xYeZQ9Ip5U4bEkz+7nu3v5HIbdwEtDR9mzRxF9tiB2GdPY0c1DB2M9tcsKOXjf7e8eY/8N5hErjHA7TyQ==}
     peerDependencies:
       '@langchain/core': ^1.1.48
       react: ^18 || ^19
@@ -3756,10 +3756,10 @@ snapshots:
       - openai
       - ws
 
-  '@langchain/langgraph-sdk@1.12.9(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@langchain/langgraph-sdk@1.17.0(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@langchain/core': 1.5.1
-      '@langchain/protocol': 0.0.20
+      '@langchain/protocol': 0.0.21
       '@types/json-schema': 7.0.15
       p-queue: 9.3.0
       p-retry: 7.1.1
@@ -3767,12 +3767,12 @@ snapshots:
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
 
-  '@langchain/protocol@0.0.20': {}
+  '@langchain/protocol@0.0.21': {}
 
-  '@langchain/react@1.2.9(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@langchain/react@1.3.0(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@langchain/core': 1.5.1
-      '@langchain/langgraph-sdk': 1.12.9(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@langchain/langgraph-sdk': 1.17.0(@langchain/core@1.5.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react: 19.3.1
     transitivePeerDependencies:
       - react-dom
