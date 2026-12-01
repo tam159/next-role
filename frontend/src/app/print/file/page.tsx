@@ -120,7 +120,7 @@ function PrintBody({ payload }: { payload: PrintPayload }): React.JSX.Element {
   if (payload.kind === "docx") {
     return (
       <div
-        className="prose prose-sm max-w-none text-black"
+        className="docx-preview prose prose-sm max-w-none text-black"
         // Untrusted: the .docx may come from a third party. The preview already
         // sanitized this HTML, but sessionStorage does not guarantee that, so
         // sanitize it again here.
