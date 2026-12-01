@@ -47,7 +47,9 @@ def test_ok_endpoint_reports_healthy() -> None:
     response = httpx.get(f"{_base_url()}/ok", timeout=10)
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True}
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["services"]["core_api"] == "healthy"
 
 
 def test_info_reports_server_version() -> None:
