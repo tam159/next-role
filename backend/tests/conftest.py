@@ -2,10 +2,13 @@
 
 import importlib
 import os
-from collections.abc import Callable, Iterator
-from types import ModuleType
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from types import ModuleType
 
 
 @pytest.fixture

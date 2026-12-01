@@ -9,7 +9,7 @@ import sys
 import tempfile
 import textwrap
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from backend.agents.career_agent import web_providers
@@ -19,9 +19,11 @@ from backend.agents.career_agent.render_scratch import (
     RenderScratchError,
 )
 from backend.agents.career_agent.shell_backend import default_shell_env
-from deepagents.backends import CompositeBackend
 from deepagents.backends.protocol import SandboxBackendProtocol
 from langchain_core.tools import BaseTool, tool
+
+if TYPE_CHECKING:
+    from deepagents.backends import CompositeBackend
 
 CAREER_AGENT_DIR: Path = Path(__file__).parent
 

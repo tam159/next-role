@@ -12,7 +12,7 @@ at import time, and nothing here imports it.
 """
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from backend.agents.analytics_agent import prompts as _prompts
 from backend.agents.analytics_agent.metadata import SnapshotCache
@@ -33,9 +33,11 @@ from deepagents.backends import CompositeBackend, StoreBackend
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION, FilesystemMiddleware
 from deepagents.middleware.memory import MemoryMiddleware
 from langchain.agents.middleware import AgentMiddleware, TodoListMiddleware
-from langchain_core.language_models import BaseChatModel
-from langgraph.graph.state import CompiledStateGraph
-from langgraph.store.base import BaseStore
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
+    from langgraph.graph.state import CompiledStateGraph
+    from langgraph.store.base import BaseStore
 
 #: Same bake-time default as the career agent, so the frontend's model picker
 #: (`configurable.main_agent_model`, read by ModelOverrideMiddleware) behaves

@@ -18,7 +18,7 @@ class _FakeModel:
         self.name = name
         self.disable_streaming = disable_streaming
 
-    def model_copy(self, *, update: dict) -> "_FakeModel":
+    def model_copy(self, *, update: dict) -> _FakeModel:
         copy = _FakeModel(self.name, disable_streaming=self.disable_streaming)
         for key, value in update.items():
             setattr(copy, key, value)
