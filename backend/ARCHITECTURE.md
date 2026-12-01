@@ -24,22 +24,24 @@ other, and what to know before touching any of it.
 
 ## 1. TL;DR & topology
 
-One image (`backend/Dockerfile`, `python:3.13-slim` + uv), two compose services:
+One image (`backend/Dockerfile`, `python:3.14-slim` + uv), two compose services:
 
 - **`backend`** — `uvicorn server.api.server:app` on container **:8000** (host
   `${LANGGRAPH_LOCAL_PORT}`). HTTP + SSE + WebSocket API, auth (noop by default; custom
   JWT auth when `LANGGRAPH_AUTH` is set — see §8), validation,
   **and graph execution**: an embedded worker pool (`N_JOBS_PER_WORKER`, default 10) claims
-  queued runs and executes `career_agent` in-process. Stateless.
+  queued runs and executes the agents in-process. Stateless, and **holds no database or
+  Redis connection for the agent server** — every read and write goes through core-server.
 - **`core-server`** — `python -m server.core_server`, gRPC on **:50052** (internal only, no host
-  port). The **data plane**: owner of all `assistant` / `thread` / `run` / `cron` SQL, the
-  atomic run-queue claim, and the Redis pub/sub fan-out. The backend refuses to finish boot
-  until this is reachable (`server/runtime_postgres/lifespan.py` gathers
-  `wait_until_grpc_ready()`).
+  port). The **data plane and sole owner of persistence**: it applies the schema migrations
+  at boot and serves assistants / threads / runs / crons, **checkpoints**, the KV **store**,
+  the run queue, and the replayable event streams. The backend refuses to finish boot until
+  this is reachable (`server/api/runtime/lifespan.py` awaits `wait_until_grpc_ready()`).
 - **`postgres`** (pgvector/pg18) — durable system of record: assistants, threads, runs,
   checkpoints, the KV `store` (DeepAgents' StoreBackend), crons.
-- **`redis`** — queue doorbell, streaming bus, control signals, caches/locks. Holds **no
-  durable truth**: wiping it loses in-flight streams, never data.
+- **`redis`** — run-queue tickets, streaming bus + replay logs, control signals, heartbeats,
+  locks. Holds **no durable truth**: wiping it loses in-flight streams and replay history,
+  never data (pending runs are re-ticketed from Postgres by the sweeper, §4).
 - **`object-store`** (SeaweedFS, S3 API on :8333 / host `${OBJECT_STORE_LOCAL_PORT}`) — binary
   artifacts (uploads + rendered PDFs) under deterministic keys
   (`users/default/career_agent/<area>/<relpath>`). The backend serves them over HTTP via a
@@ -55,14 +57,13 @@ graph TB
         CS["core-server<br/>python -m server.core_server :50052<br/>gRPC data plane"]
     end
     PG[("postgres (pgvector/pg18)<br/>system of record")]
-    RD[("redis<br/>doorbell · pub/sub · locks")]
+    RD[("redis<br/>queue tickets · streams · locks")]
     OS[("object-store (SeaweedFS)<br/>S3 API · binary artifacts")]
     FE -->|"HTTP/SSE/WS + /files/* :${LANGGRAPH_LOCAL_PORT}"| BE
-    BE -->|gRPC| CS
-    BE -. "checkpoints · store · state/history<br/>(direct psycopg)" .-> PG
-    CS -->|SQL| PG
+    BE -->|"gRPC: metadata · checkpoints · store<br/>queue · streams"| CS
+    CS -->|"SQL + migrations"| PG
     CS --> RD
-    BE -. "queue doorbell · stream subscribe" .-> RD
+    BE -. "usage ledger only<br/>(agents/usage.py)" .-> PG
     BE -. "obstore S3 client<br/>(agent backend + files API)" .-> OS
 ```
 
@@ -78,14 +79,14 @@ edits under `backend/` (agents and server packages alike) restart the server.
 
 | Package | LOC (approx) | Role |
 |---|---|---|
-| `server/api/` | 36k | The ASGI server: routes (assistants/threads/runs/store/crons/mcp/a2a), auth, streaming, graph loading, worker, gRPC client |
-| `server/runtime/` | 85 | Edition router — `__init__.py` reads `LANGGRAPH_RUNTIME_EDITION` and aliases `runtime.*` submodules to the chosen backend in `sys.modules` (`postgres` → local `runtime_postgres`; `inmem` → the PyPI `langgraph-runtime-inmem` package) |
-| `server/runtime_postgres/` | 3.5k | Postgres backend: pool + migrations, checkpoint ingestion, queue loop, store, lifespan |
-| `server/grpc_common/` | 5.6k | Generated protobuf/gRPC stubs (`proto/`, **do not edit or lint** — see §11) + proto↔python conversion |
-| `server/core_server/` | 2.5k | The gRPC data plane; imports only `grpc_common` |
+| `server/api/` | 48k | The ASGI server: routes (assistants/threads/runs/store/crons/mcp/a2a), auth, streaming, graph loading, worker, the gRPC client + ops layer (`grpc/`), and the shared runtime modules (`runtime/`: lifespan, queue loop, retry, metrics, store/checkpoint clients) |
+| `server/runtime/` | 120 | Edition router — `__init__.py` reads `LANGGRAPH_RUNTIME_EDITION` and aliases `server.runtime.*` submodules in `sys.modules` to `server.runtime_<edition>`, falling back to `server.api.runtime` for lifespan / retry / metrics. Only `postgres` is supported |
+| `server/runtime_postgres/` | 110 | The Postgres edition: five thin modules (`checkpoint`, `database`, `encryption`, `routes`, `store`) that re-export the core-backed implementations. No pool, no SQL |
+| `server/grpc_common/` | 7k | Generated protobuf/gRPC stubs (`proto/`, **do not edit or lint** — see §11) + proto↔python conversion + the `GrpcCheckpointer` / `GrpcStore` clients |
+| `server/core_server/` | 4.5k | The gRPC data plane: migrations, SQL, run queue, streams, checkpoints, store, sweepers; imports only `grpc_common` |
 
-Plus `storage/migrations/` (a single consolidated schema migration, `000001_init.up.sql`;
-future changes go in new files numbered `000002+`) at the backend root, and — inside `server/` — `logging.json` (uvicorn log config; references
+Plus `storage/migrations/` (the consolidated baseline `000001_init.up.sql` and numbered
+follow-ups) at the backend root, and — inside `server/` — `logging.json` (uvicorn log config; references
 `server.api.logging.Formatter`) and `openapi.json`, which is **read at import time** from the
 directory containing `api/`, i.e. `backend/server/`
 (`server/api/validation.py`, `Path(__file__).parent.parent / "openapi.json"`). Moving either
@@ -98,119 +99,188 @@ packages resolved via `PYTHONPATH=/deps/next-role/backend`, never published to P
 Environment variables keep their `LANGGRAPH_*` / `LANGSERVE_*` names for compatibility with
 the LangGraph SDK ecosystem.
 
-The server carries **no license machinery** — NextRole is open source; `server/api/metadata.py` pins
-`PLAN = "enterprise"` so every feature tier is always on.
+The server carries **no license machinery** — NextRole is open source;
+`server/api/metadata.py`'s `current_plan()` returns `"enterprise"` so every feature tier is
+always on. It also sends **no usage telemetry**: the periodic metadata loop and the
+self-hosted log/metric exporters are no-ops (`metadata.py`, `self_hosted_logs.py`,
+`self_hosted_metrics.py`). Opt-in exporters you configure yourself (OTLP traces, Prometheus
+scrape at `/metrics`) are untouched.
 
 ## 3. The two-plane design
 
 Everything pivots on `server/api/feature_flags.py`: `LANGGRAPH_RUNTIME_EDITION=postgres`
 makes `IS_POSTGRES_OR_GRPC_BACKEND` true, and every HTTP handler then imports its ops layer
-from `server.api.grpc.ops` (thin gRPC clients) instead of in-process ops. core-server is
-the only component issuing SQL against the metadata tables.
+from `server.api.grpc.ops` (thin gRPC clients) instead of in-process ops.
 
-The split is deliberately **partial** — two data classes bypass gRPC and hit Postgres
-directly from the backend process (`server/runtime_postgres/database.py`,
-`connect(supports_core_api=...)`):
+The split is **total**: core-server is the only process that opens a Postgres or Redis
+connection for the agent server. Two flags pin that, and both are the only supported
+values (compose sets them explicitly):
 
-1. **Checkpoints** (graph state snapshots) — written on the hot path of every superstep;
-   the extra gRPC hop would double serialization on the highest-volume writes.
-2. **The KV store** (`/store/*`, DeepAgents memory) and **thread state/history reads**.
+- `PREFER_GRPC_CHECKPOINTER=true` — checkpoints go through `GrpcCheckpointer`
+  (`server/grpc_common/checkpointer.py`) to the core's `Checkpointer` service, and the KV
+  store through `GrpcStore` to its `Store` service. There is no direct-to-Postgres
+  checkpointer in this server; asking for one raises (`server/runtime_postgres/checkpoint.py`).
+- `DB_MIGRATION_BY_CORE_API=true` — the core applies the migrations (§6) and the backend
+  needs no `REDIS_URI`.
 
-Auth note: because core-server is the sole owner of the metadata-table SQL, it is also
-where per-user authorization is *enforced* (translating the auth handlers' filters into SQL
-WHERE clauses — §8). The backend-side ops layer only *computes* those filters. The KV store
-and thread state/history bypass, though, means their isolation is not a servicer filter but a
-namespace/ownership property the store handler and the `Threads.get` gate provide (§8).
+Checkpoint values are serialized by the backend and travel as opaque `(type, bytes)` pairs;
+the core never needs the agents' classes. It only inspects the msgpack type byte to decide
+whether a channel value is an inline primitive (kept in the `checkpoints` row) or a blob
+(`checkpoint_blobs`, written once per channel version and shared by every checkpoint that
+still points at it).
+
+**Delta channels.** DeepAgents keeps `messages` and `files` on `DeltaChannel`s: most
+checkpoints store only the writes that changed the value, and every ~50th a full snapshot.
+Rebuilding the value at a checkpoint therefore needs the nearest ancestor snapshot plus
+every write since — on **every** state read. The core serves that natively
+(`Checkpointer.GetDeltaChannelHistory`, `server/core_server/checkpoint.py`) in two queries:
+a paged, metadata-only walk from the target down, then one targeted fetch of the chain
+writes and seed blobs. Without it the client would fall back to one `GetTuple` round trip
+per ancestor checkpoint. The walk's state machine is `langgraph-checkpoint-postgres`'s
+private stage-1 helpers — see §11 for the contract that pins.
+
+Auth note: because core-server is the sole owner of the SQL, it is also where per-user
+authorization is *enforced* (translating the auth handlers' filters into SQL WHERE clauses —
+§8). The backend-side ops layer only *computes* those filters. Checkpointer and Store RPCs
+carry no filters: thread state/history is gated by the filtered `Threads.Get` the API issues
+first, and store isolation is a namespace property the `@auth.on.store` handler provides (§8).
 
 Why a separate data plane at all: bounded Postgres connections (N backend replicas share a
 few core-server pools instead of N pools), and one owner for correctness-critical logic —
-the atomic `FOR NO KEY UPDATE SKIP LOCKED` run claim, assistant versioning, joint
-run+thread status transitions.
+the atomic run claim, assistant versioning, joint run+thread status transitions.
+
+The one exception to "backend holds no DB connection" is product code, not the server:
+`backend/agents/usage.py` (usage ledger + quotas) connects with `POSTGRES_URI` when a
+`QUOTA_*` limit is set.
 
 ## 4. The run queue
 
-**"Queue of record in Postgres, doorbell in Redis."** A run is a row in `run` with
-`status='pending'` — created in the same transaction that flips the thread to `busy`.
+**"Runs of record in Postgres, one ticket per thread in Redis."** A run is a row in `run`
+with `status='pending'` — created in the same transaction that flips the thread to `busy`.
+The queue itself is a Redis sorted set, `run:queue:threads`, holding **one ticket per
+thread** that has a due run (`server/core_server/queue.py`):
+
+- A ticket's score encodes priority and due time (`level × 10¹³ + due_ms`, `level` from −5
+  most urgent to 5), so a range scan per priority band yields due threads in priority, then
+  FIFO order. Runs scheduled for later (`after_seconds`) sit in a separate "future" range
+  and are promoted when due.
+- `Runs.Create` files the ticket and pushes one wake-up onto the `run:queue` list.
+
 Workers never poll in a tight loop:
 
-1. The backend's queue loop (`server/runtime_postgres/queue.py`) waits for a free
-   concurrency slot, then calls `Runs.Next(wait=True, limit=free_slots)` over gRPC.
-2. core-server tries an immediate claim: `UPDATE run SET status='running' ... WHERE status =
-   'pending' ... FOR NO KEY UPDATE SKIP LOCKED` against a **partial index of pending rows
-   only** — an index-only scan of a nearly-empty index.
-3. Nothing pending → it parks on `BLPOP run:queue` (Redis) for up to 5 s. `Runs.Create`
-   rings the doorbell with `LPUSH` — one parked worker wakes instantly.
+1. The backend's queue loop (`server/api/runtime/queue.py`) waits for a free concurrency
+   slot, then calls `Runs.Next(wait=True, limit=free_slots)` over gRPC.
+2. core-server pops due tickets and, per thread, claims the oldest due pending run in
+   Postgres — `UPDATE run SET status='running', attempts = attempts + 1 ...` under
+   `FOR UPDATE SKIP LOCKED`, and only if the thread has no running run. That claim is what
+   enforces "one running run per thread".
+3. Nothing due → it parks on `BLPOP run:queue` for up to 5 s.
 
-Durability comes from Postgres (a `pending` row survives any crash), fairness and
-exactly-one-claimer from `SKIP LOCKED`, latency from the Redis doorbell. Losing Redis
-degrades queue latency to the 5 s timeout; no runs are lost.
+While a run executes, the worker holds a `Runs.Enter` stream open: the core heartbeats on
+its behalf (`run_heartbeat` row + a `run:{id}:running` key) and relays cancel signals back.
 
-Retries: a retriable failure re-pends the run; attempts count in Redis
-(`BG_JOB_MAX_RETRIES`, default 3). Per-run wall clock: `BG_JOB_TIMEOUT_SECS` (default 24 h).
-Graceful drain on SIGTERM: `BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS` (default 180).
+**Sweeper.** A background job in core-server (`server/core_server/background.py`, every
+120 s under a Redis lock) re-files tickets for pending runs and **re-queues abandoned
+runs**: a run that is `running` with no fresh heartbeat (worker OOM/SIGKILL) goes back to
+`pending`. Durability therefore comes from Postgres alone — flushing Redis only delays
+pending runs until the next sweep.
+
+Retries and limits: `run.attempts` counts claims and `run.drains` counts graceful
+hand-backs (`Runs.Requeue` at shutdown); the worker gives up after `BG_JOB_MAX_RETRIES`
+(default 3) attempts or `BG_JOB_MAX_DRAINS` (default 50) drains. Per-run wall clock:
+`BG_JOB_TIMEOUT_SECS` (default 24 h). Graceful drain on SIGTERM:
+`BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS` (default 180).
+
+Cancellation records intent on the row (`run.cancel_action` / `cancel_reason`) and signals
+the worker over the control channel; a run whose cancellation was requested ends
+`interrupted` even if it raced to completion. Pending runs are settled directly.
+
+Thread status is **derived**, never set directly: `busy` while the thread has a pending or
+running run, else `error` / `interrupted` / `idle` from `thread.failed` and
+`thread.has_next`, which each finished run records (`Threads.SetJointStatus`).
 
 ## 5. Streaming
 
 The process that produces tokens (a worker that claimed the run) is not necessarily the
-process holding the client's connection — so events rendezvous through Redis pub/sub on
-per-run channels (`thread:{tid}:run:{rid}:stream`), fronted by core-server:
+process holding the client's connection — so events rendezvous through Redis, fronted by
+core-server:
 
-worker → gRPC `Runs.Publish` → core-server → Redis `PUBLISH` → core-server (subscriber
-stream) → backend → SSE/WebSocket to the browser.
+worker → gRPC `Runs.Publish` → core-server → Redis → core-server (subscriber stream) →
+backend → SSE/WebSocket to the browser.
+
+Every published event is written by **one Lua script** (`server/core_server/streamer.py`),
+so the copies below are atomic and share one stream id:
+
+| Copy | Key | Holds | Lifetime |
+|---|---|---|---|
+| Live | `PUBLISH thread:{t}:run:{r}:stream` | every event | none (only if someone is subscribed) |
+| Replay cache | Stream `thread:{t}:cache` | every event, message chunks included | `RESUMABLE_STREAM_TTL_SECONDS` (default 120 s) |
+| Structural log | Stream `thread:{t}:events:v2` | everything **except** chunked message streams | ~8192 entries, 7 days |
+
+A reader subscribes first and replays second, then drops live events whose id is already
+covered — exactly-once across the seam by monotonic id comparison. The id doubles as the
+wire `event_id` / `Last-Event-ID`, and publishes are idempotent per publisher sequence
+number, so a retried publish is not stored twice.
+
+`Runs.Stream` (one run) replays from the cache. `Threads.Stream` (a whole thread — what
+the UI holds open) replays the **structural log merged with the cache**, log first: a
+reader resumes live delivery after the newest replayed id, so anything published during
+replay must be in the last read, and only the cache holds every event.
+
+Why two replay stores: the cache is enough to resume a dropped connection, but the SDK
+**rotates** its shared SSE whenever a subagent pane mounts mid-run, and a thread reopened
+later rebuilds subagent activity from replayed `tools` / `values` / `lifecycle` events —
+both long after 120 s. Keeping *everything* that long does not work: measured on a real
+multi-subagent run, chunked message events (`messages`, `messages/partial|<ns>`) were ~99%
+of entries and 95% of 66 MB, flooding a capped log until the earliest subagents' tool
+events were trimmed. So the long-lived log is structural-only (a two-subagent run is ~85
+entries / ~65 KB); message prose hydrates from thread state. Beyond its bounds, history
+panes degrade to the input/output summary held in thread state.
 
 The frontend uses the **v2 event-streaming protocol** (`@langchain/react` `useStream`):
 `POST|WebSocket /threads/{thread_id}/stream/events` + `POST /threads/{thread_id}/commands`,
 mounted in `server/api/api/event_streaming.py` behind `FF_V2_EVENT_STREAMING` (default
-`"true"`). The wire format is `langchain-protocol` (pinned `>=0.0.18` to match the frontend
-SDK's bundled version — it is pre-1.0; keep the two in lockstep). Cancellation travels the
-same bus on a `:control` channel with a 60 s `SET` to cover the subscribe race.
+`"true"`). The wire format is `langchain-protocol` (pre-1.0, shared with the frontend SDK's
+bundled copy — keep the two in lockstep).
 
-Alongside the live channels, core-server keeps a **per-thread durable event log** (Redis
-Stream `thread:{tid}:events`, written by `Runs.Publish`/`MarkDone`). `Threads.Stream`
-serves subscribers in two phases: replay the structural log from `last_event_id`, then
-tail the live pub/sub channels — which carry everything, including the chunked message
-events that drive token-by-token text and tool-argument streaming (chunks must NOT be
-served from the log; an XREAD-only version silently reduced live streaming to structural
-events). Published structural events carry their log entry id (`stream_id`), so the
-replay→live seam dedups exactly by monotonic id comparison; the id doubles as the wire
-`event_id` for client-side dedup.
-This is what the SDK's contract requires — it **rotates** its shared SSE whenever a
-subagent pane mounts mid-run and expects the fresh stream to replay history — and it is
-also what hydrates subagent activity when reopening a historical thread. The log stores
-**structural events only** (`tools`, `values`, `lifecycle`, `control`): chunked message
-streams are live-only, because measured on a real multi-subagent run they were ~99% of
-entries and 95% of 66 MB, flooding the cap until the earliest subagents' tool events were
-trimmed. Bounds: ~8192 entries (approximate trim) and a 7-day TTL
-(`server/core_server/redis_db.py`) — beyond them, history panes degrade to the
-input/output summary held in thread state.
+Cancellation travels a `:control` channel next to each run's stream, backed by a 300 s
+`SET` so a worker that enters late still sees the signal.
 
-Meta endpoints: `/ok` (LB health; also pings core-server gRPC health), `/info` (version +
-flags), `/metrics` (Prometheus), `/docs` + `/openapi.json`, plus `/mcp` and
-`/a2a/{assistant_id}`.
+Meta endpoints: `/ok` (LB health: `{"ok": true, "services": {"core_api": "healthy"}}` —
+it pings core-server), `/info` (version + flags), `/metrics` (Prometheus), `/docs` +
+`/openapi.json`, plus `/mcp` and `/a2a/{assistant_id}`.
 
 ## 6. Schema & migrations
 
-12 tables; the important ones: `assistant`(+`assistant_versions`), `thread` (latest
-materialized `values` for fast reads), `run` (**also the queue**), `checkpoints` /
-`checkpoint_blobs` / `checkpoint_writes` (state snapshots with `parent_checkpoint_id`
-lineage → time travel), `store` (cross-thread KV — DeepAgents memory), `cron`,
-`thread_ttl`, `checkpoint_delete_queue`, `schema_migrations`.
+13 tables; the important ones: `assistant`(+`assistant_versions`), `thread` (latest
+materialized `values` for fast reads, plus the `has_next` / `failed` inputs of its derived
+status), `run` (status, priority, `attempts` / `drains`, cancel state), `run_heartbeat`,
+`checkpoints` / `checkpoint_blobs` / `checkpoint_writes` (state snapshots with
+`parent_checkpoint_id` lineage → time travel), `store` (cross-thread KV — DeepAgents
+memory), `cron`, `thread_ttl`, `checkpoint_delete_queue`, `schema_migrations`.
 
-**Migrations are owned by this repo** (`backend/storage/migrations/`) and applied by the
-**backend at boot** under a Redis lock (`server/runtime_postgres/database.py` —
-`CREATE TABLE IF NOT EXISTS schema_migrations`, skip every `version <= MAX(version)`, apply
-the rest, one `schema_migrations` row per version). A database already at or beyond the
-shipped max is a clean no-op, so restarts and rolling deploys are safe. core-server never
-migrates; it assumes the schema.
+**Migrations are owned by this repo** (`backend/storage/migrations/`) and applied by
+**core-server at boot** under a Redis lock (`server/core_server/migrations.py`, enabled by
+`DB_MIGRATION_BY_CORE_API`): `CREATE TABLE IF NOT EXISTS schema_migrations`, skip every
+`version <= MAX(version)`, apply the rest statement by statement in autocommit mode (so
+`CREATE INDEX CONCURRENTLY` works), one `schema_migrations` row per file. A database already
+at the shipped max is a clean no-op, so restarts and rolling deploys are safe. The backend
+never migrates; it assumes the schema.
 
-The whole schema ships as **one consolidated migration** (`000001_init.up.sql` — extensions,
-all 12 tables, every index/constraint, verified equivalent to the schema the incremental
-history produced). Add future changes as new files numbered `000002+`; never edit 000001
-after it has been applied anywhere. `backend/init.sql` only enables the pgvector extension
-on first volume creation (the migration also creates it defensively).
+- `000001_init.up.sql` — the consolidated baseline: extensions, the original 12 tables,
+  every index/constraint.
+- `000002_run_lifecycle_and_priority.up.sql` — run cancel/priority/attempt columns, the
+  `run_heartbeat` table, `thread.has_next` / `failed` / priority settings,
+  `checkpoint_writes.task_path`, exact store TTLs. Purely additive and idempotent.
 
-Most foreign keys are deliberately dropped by the later migrations (write-path lock
-avoidance, independent GC); referential integrity is app-enforced by core-server.
+Add future changes as new files numbered `000003+` — **contiguous** numbers, since the
+runner keys on `MAX(version)` — and keep them additive and idempotent (`IF NOT EXISTS`);
+`tests/server/test_migrations_layout.py` enforces both. Never edit a file after it has been
+applied anywhere. `backend/init.sql` only enables the pgvector extension on first volume
+creation (the baseline also creates it defensively).
+
+Most foreign keys are deliberately absent (write-path lock avoidance, independent GC);
+referential integrity is app-enforced by core-server.
 
 ## 7. Configuration knobs
 
@@ -219,10 +289,10 @@ All read in `server/api/config/__init__.py` unless noted. The compose file sets 
 | Env var | Default | Meaning |
 |---|---|---|
 | `LANGGRAPH_RUNTIME_EDITION` ★ | — (**required**; router raises) | `postgres` selects the gRPC-backed runtime (`server/runtime/__init__.py`) |
-| `DATABASE_URI` / `POSTGRES_URI` ★ | — (**required**) | `DATABASE_URI` wins, falls back to `POSTGRES_URI`; plain `postgresql://` DSN |
-| `REDIS_URI` ★ | — (**required at import**) | importing `server.api.config` fails without it (also true for pytest importing server modules) |
-| `LSD_GRPC_SERVER_ADDRESS` ★ | `localhost:50052` | where the backend dials core-server |
-| `MIGRATIONS_PATH` ★ | `/storage/migrations` | must point at `backend/storage/migrations` |
+| `PREFER_GRPC_CHECKPOINTER` ★ | `true` | checkpoints + store through core-server; the only supported value (§3) |
+| `DB_MIGRATION_BY_CORE_API` ★ | `true` | core-server applies migrations and the backend needs no `REDIS_URI`; the only supported value. Set on both services |
+| `POSTGRES_URI` ★ | — | **not used by the agent server** on the backend; it is the DSN for the usage ledger (`agents/usage.py`). Plain `postgresql://` |
+| `LSD_GRPC_SERVER_ADDRESS` ★ | `localhost:50051` | where the backend dials core-server (compose: `core-server:50052`) |
 | `LANGSERVE_GRAPHS` ★ | — | JSON `{graph_id: "path.py:variable"}`; any source containing `/` is loaded as a file path (`server/api/graph.py`) |
 | `LANGGRAPH_HTTP` ★ | — | JSON `{"app": "path.py:app"}` — mounts a user Starlette/FastAPI app into the server (`load_custom_app`). Used for the artifact **files API** (`backend/agents/files_api.py`); add `"enable_custom_route_auth": true` (compose does) to put its routes behind the server's auth middleware in multi-user mode |
 | `OBJECT_STORE_*` ★ | — | S3-compatible artifact storage: endpoint/bucket/region/creds/path-style. Local = SeaweedFS; cloud = S3 / GCS / Azure. Deliberately separate from `AWS_*` (Bedrock creds) |
@@ -240,10 +310,21 @@ All read in `server/api/config/__init__.py` unless noted. The compose file sets 
 | `REQUIRE_AUTH` | `false` | boot guard: `true` + no `LANGGRAPH_AUTH` → the server refuses to start (cloud safety net) |
 | `AUTH_JWKS_URL` | — | JWKS endpoint the `@auth.authenticate` handler verifies bearer JWTs against (the frontend's `/api/auth/jwks`). Required when `LANGGRAPH_AUTH` is set |
 | `AUTH_JWT_ISSUER` / `AUTH_JWT_AUDIENCE` | — | expected `iss` / `aud` claims (the frontend origin); checked when present |
-| `CORE_SERVER_BIND` ★ | `0.0.0.0:50052` | core-server listen address (`server/core_server/settings.py`) |
-| `CORE_SERVER_GO_FALLBACK` ★ | `localhost:50051` | **must be `""`** — non-empty forwards unimplemented RPCs to an external gRPC server that doesn't exist here |
-| `CORE_SERVER_POSTGRES_URI` / `CORE_SERVER_REDIS_URI` ★ | derived | core-server's own connections |
-| `BG_JOB_MAX_RETRIES` / `BG_JOB_TIMEOUT_SECS` / `BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS` | 3 / 86400 / 180 | run retry/timeout/drain budget |
+| `BG_JOB_MAX_RETRIES` / `BG_JOB_MAX_DRAINS` / `BG_JOB_TIMEOUT_SECS` / `BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS` | 3 / 50 / 86400 / 180 | run retry/drain/timeout budget |
+
+core-server reads its own settings in `server/core_server/config.py`:
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `CORE_SERVER_BIND` ★ | `0.0.0.0:50052` | listen address |
+| `CORE_SERVER_POSTGRES_URI` / `CORE_SERVER_REDIS_URI` ★ | fall back to `DATABASE_URI` / `POSTGRES_URI` and `REDIS_URI` | the only Postgres and Redis connections of the agent server |
+| `MIGRATIONS_PATH` ★ | `backend/storage/migrations` | where the migration files live |
+| `DB_MIGRATION_BY_CORE_API` ★ | `true` | apply migrations at boot |
+| `ENABLE_ADMIN_APIS` ★ | `true` | `Admin.Truncate` wipes every table; compose sets `false` |
+| `POSTGRES_POOL_MAX_SIZE` / `CORE_SERVER_POOL_MIN` | 50 / 2 | Postgres pool bounds |
+| `RESUMABLE_STREAM_TTL_SECONDS` | 120 | replay-cache lifetime (§5) |
+| `THREAD_EVENTS_MAXLEN` / `THREAD_EVENTS_TTL_SECONDS` | 8192 / 604800 | structural event log bounds (§5) |
+| `BG_JOB_HEARTBEAT` | 120 | seconds without a heartbeat before the sweeper re-queues a running run |
 
 ## 8. Authentication & multi-user
 
@@ -287,21 +368,25 @@ browser ──session cookie──▶ frontend (Better Auth: mints short-lived E
      (assistants are shared system config); `@auth.on.store` rewrites each namespace so its first
      segment is the identity; a global default-deny `@auth.on` fails closed.
 
-2. **Enforcement** happens in core-server. Upstream, the ops layer *computes* auth filters and
-   ships them on request protos, but the native servicers historically **ignored them** — so the
-   filters were a no-op. `server/core_server/_filters.py` closes that: it translates the
+2. **Enforcement** happens in core-server. The ops layer *computes* auth filters and ships
+   them on request protos; `auth_filter_sql` (`server/core_server/convert.py`) translates the
    `AuthFilter` protos (`$eq` / `$contains` / `$and` / `$or`) into **parameterized** JSONB
-   predicates (values always bound via `Jsonb`, never interpolated; the `owner` equality hits the
-   `thread_owner_updated_idx` partial index), wired into every read/write of
+   predicates — keys and values always bound, never interpolated; values arrive as JSON
+   text and are decoded before binding; the `owner` equality hits the
+   `thread_owner_updated_idx` partial index. It is wired into every read/write of
    `threads` / `runs` / `crons` / `assistants`. Ownership is invisible-not-forbidden:
-   a resource the caller doesn't own returns **`NOT_FOUND`**, never a 403 existence oracle. Two
-   non-obvious sites carry the highest blast radius:
-   - **`ThreadsServicerImpl.Stream`** gates ownership *before* subscribing to the pub/sub
-     channels — without it any authenticated caller could stream another user's live,
-     token-by-token events by thread id (both the v1 `/stream` and the v2 `/stream/events`
-     transport reach this method).
-   - **`RunsServicerImpl.Create`** enforces `thread_filters` / `assistant_filters`, blocking a
-     run injected into a thread the caller doesn't own.
+   a resource the caller doesn't own returns **`NOT_FOUND`**, never a 403 existence oracle.
+   The API relies on the core for several of these checks, so the non-obvious sites carry
+   the highest blast radius (each is pinned by `tests/server/test_core_ownership_gates.py`):
+   - **`Threads.Stream`** gates ownership *before* subscribing — without it any
+     authenticated caller could stream another user's live, token-by-token events by
+     thread id. The v1 `/threads/{id}/stream` route has no check of its own.
+   - **`Runs.Stream`** applies the join's filters before delivering anything; the API skips
+     its own read check when resuming with `Last-Event-ID`.
+   - **`Threads.Storage`** and **`Threads.Create`** (`if_exists=do_nothing` on someone
+     else's thread id is a conflict, never silent adoption of its contents).
+   - **`Runs.Create`** enforces `thread_filters` / `assistant_filters`, blocking a run
+     injected into a thread the caller doesn't own.
 
 ### Per-user storage scoping
 
@@ -339,22 +424,24 @@ rows the agent writes.
 
 Real properties of this codebase, listed so nobody is surprised later:
 
-1. **Event replay is bounded, not archival.** The per-thread event log (§5) makes
+1. **Event replay is bounded, not archival.** The structural event log (§5) makes
    reconnects, SDK stream rotations, and history views lossless within its bounds
-   (~8192 structural entries, 7-day TTL). Beyond them — or for chunked message streams,
-   which are live-only — replay degrades gracefully: final state always rehydrates from
-   Postgres, but per-tool subagent activity older than the log is gone. Truly durable
-   pane history would have to be derived from the namespaced checkpoints.
-2. **No orphan-run sweeper.** A hard-killed worker (OOM/SIGKILL) leaves its run stuck in
-   `status='running'` forever; core-server's `Sweep` RPC is a no-op. Mitigation if it ever
-   matters: periodically re-pend runs `running` longer than a threshold.
-3. **Cron scheduling is not multi-scheduler safe** (`Crons.Next` has no `SKIP LOCKED`) —
-   run exactly one process with `FF_CRONS_ENABLED=true`. Locally that's the single
-   `backend` service.
-4. **Referential integrity is app-enforced** (FKs dropped by design); a data-plane bug can
+   (~8192 structural entries, 7-day TTL); chunked message streams replay for 120 s only.
+   Beyond that, replay degrades gracefully: final state always rehydrates from Postgres,
+   but per-tool subagent activity older than the log is gone. Truly durable pane history
+   would have to be derived from the namespaced checkpoints.
+2. **core-server implements the subset of the data plane this deployment uses.** Not
+   implemented: store vector search / indexing (`Store.Batch` covers get/put/search by
+   prefix/list namespaces), at-rest encryption (`LANGGRAPH_AES_KEY`, custom encryption
+   callbacks), and the multi-process `Orchestrator` dispatch. Enabling any of them in
+   config will fail at the first call rather than silently degrade.
+3. **Thread TTL `keep_latest` is unsafe with delta channels.** Pruning every checkpoint but
+   the newest deletes the snapshots and writes a `DeltaChannel` value is rebuilt from (§3).
+   No TTL is configured here; use the `delete` strategy if one is ever needed.
+4. **Referential integrity is app-enforced** (FKs absent by design); a data-plane bug can
    orphan rows silently.
-5. **The backend is not Postgres-free** — checkpoints/store/state bypass gRPC, so backend
-   replicas also consume DB connections (matters only when scaling out, §10).
+5. **Only the `postgres` runtime edition is supported.** The in-memory edition needs a
+   separate core binary that this repo does not ship.
 6. **The opt-in shell is host-local in `local` mode.** The default `SANDBOX_PROVIDER=none` gives
    the agents no `execute` tool at all. Multi-user mode (§8) isolates *data*, but with
    `SANDBOX_PROVIDER=local` `VirtualPathShellBackend` runs `execute` commands via `subprocess`
@@ -375,8 +462,10 @@ commands/env):
   scale on pending-run backlog (runs are LLM-I/O-bound — push K up before adding pods).
 - **cron** — one replica.
 - **core-server** — 2–3 replicas behind a headless service with client-side gRPC LB; its
-  ceiling is Postgres connections, not RPS. Put PgBouncer (transaction mode) in front of
-  Postgres and budget: `core_replicas×pool + worker_replicas×ckpt_pool + web_replicas×state_pool`.
+  ceiling is Postgres connections, not RPS. It is the only Postgres client of the agent
+  server, so the budget is simply `core_replicas × POSTGRES_POOL_MAX_SIZE` (default 50)
+  plus the frontend's auth pool — size it against Postgres `max_connections`. Migrations
+  and the sweepers take Redis locks, so several replicas are safe.
 - Set worker `terminationGracePeriodSeconds ≥ BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS`.
 
 Serverless containers (Cloud Run / Fargate / Container Apps) fit this workload with no code
@@ -415,19 +504,31 @@ restored by the worker, so storage scoping (§8) holds on `api-worker` pods exac
   `[tool.ruff.lint]` exclude would silently not cover `ruff format`), the pre-commit ruff
   hooks' `exclude:` regex (pre-commit passes filenames explicitly, which bypasses ruff's own
   exclude), and `.gitattributes` `linguist-generated`. Regenerate only with
-  `grpcio-tools==1.80.0` (dev group) — the runtime `grpcio>=1.80,<1.81` band must match the
-  `GRPC_GENERATED_VERSION` baked into the stubs. The stubs import `google.protobuf`
+  `grpcio-tools==1.81.1` (dev group) — it must equal the `GRPC_GENERATED_VERSION` baked
+  into the stubs, and the runtime `grpcio>=1.85,<1.86` must be at least that. The stubs import `google.protobuf`
   well-known types purely for their descriptor-pool registration side effects; stripping
   "unused" imports there breaks every server import.
-- **Dependency ceilings are compat pins, not staleness:** `grpcio<1.81` (stubs),
-  `protobuf<7`, `sse-starlette<3.4`, `jsonschema-rs<0.45`, `structlog<26`, `langgraph<2`,
+- **Dependency ceilings are compat pins, not staleness:** `grpcio<1.86` and
+  `grpcio-health-checking<1.82` (stubs), `protobuf<7`, `sse-starlette<3.4`,
+  `jsonschema-rs<0.45`, `structlog<26`, `langgraph<2`, `mcp<3` (the `/mcp` endpoint's SDK;
+  the band is repeated in `server/api/api/mcp/_sdk.py` and a test keeps the two equal),
   `langchain-protocol<0.1` (wire format shared with the frontend SDK — bump both sides
   together).
-- **`langgraph-checkpoint-postgres>=3.1.2` is a contract floor, not staleness:**
-  `runtime_postgres/checkpoint.py` re-implements the delta-channel WALK on top of that
-  package's private stage-1 helpers (`_ingest_stage1_page` / `_try_advance_walks`) and
-  mirrors their SQL column contract (`ver_i`/`hb_i`/`inline_i`). Both changed in 3.1.2;
-  `tests/server/test_delta_walk_contract.py` trips when they drift again.
+- **`langgraph-checkpoint-postgres>=3.2.1` is a contract floor, not staleness:**
+  `core_server/checkpoint.py` drives that package's private stage-1 walk helpers
+  (`_ingest_stage1_page` / `_try_advance_walks`) for delta-channel history (§3) and mirrors
+  their SQL column contract (`ver_i`/`hb_i`/`inline_i`). Both changed shape in 3.1.2 and
+  500'd every state read while the unit suite stayed green;
+  `tests/server/test_delta_history_core.py` trips when they drift again. After bumping this
+  package, also load a real thread's state on the running stack.
+- **Upgrading the server packages** replaces `api`, `runtime`, `grpc_common` wholesale and
+  renames **import paths only** (wire/data names such as the `langgraph_api_version` run
+  metadata key stay). A handful of deliberate local differences are then re-applied; each
+  is pinned by `tests/server/test_server_adaptations.py` so a missed one fails at
+  `uv run pytest`: the `server.runtime_<edition>` router, the `REQUIRE_AUTH` boot guard,
+  the OpenAPI ordering for a mounted custom app, no license machinery, no usage telemetry,
+  and the in-place `/mcp` SDK requirement. `core_server` and `runtime_postgres` are
+  repo-owned and are not replaced.
 - **Quality gates:** the server packages run under a scoped `per-file-ignores` entry in
   `backend/pyproject.toml` (noisy stylistic families off; `F`/`E`/`W`/`B`/`I`/`DTZ`/`RUF`
   stay on and are clean) and are excluded from `ty` (`[tool.ty.src]`). `agents/` and
@@ -435,7 +536,12 @@ restored by the worker, so storage scoping (§8) holds on `api-worker` pods exac
   by-design — S608 SQL built from trusted internal templates (the data plane owns its
   schema), S104 servers binding 0.0.0.0 inside containers, S311 `random` for retry jitter,
   S110/S112 best-effort cleanup paths. Nothing user-input-reachable.
-- **Tests:** the server packages carry no mirrored unit tests (see `backend/AGENTS.md`) —
-  importing server modules requires env scaffolding (`REDIS_URI` at import), and the
+- **Tests:** `server/api` carries no mirrored unit tests (see `backend/AGENTS.md`) — its
   correctness bar is the e2e contract: `backend/tests/server/test_smoke.py`
-  (integration-marked) plus the frontend round-trip.
+  (integration-marked) plus the frontend round-trip. The repo-owned data plane is
+  unit-tested where a regression would be silent or security-relevant
+  (`backend/tests/server/`): auth-filter SQL, ownership gates, delta-channel history,
+  decoding of checkpoint rows written before the core owned them, the event-log retention
+  rules, queue scoring, and the migration layout. Importing `server.api.*` needs
+  `LANGGRAPH_RUNTIME_EDITION` set; the `run_server_python` fixture runs such checks in a
+  fresh interpreter because the server reads its configuration at import time.

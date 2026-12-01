@@ -16,7 +16,7 @@
 
 <!-- Row 1 · project -->
 
-![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
 ![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 [![Website](https://img.shields.io/badge/website-next--role.dev-0e9f6e)](https://next-role.dev)
@@ -185,7 +185,7 @@ NextRole runs **two agents in its own self-hosted agent server** on LangGraph + 
 
 ![NextRole architecture — career and analytics agents, self-hosted server, gRPC core-server, PostgreSQL, Redis, object storage, and ClickHouse](docs/images/next-role-architecture.png)
 
-The backend executes the agents; `core-server` owns metadata and the durable run queue in PostgreSQL. Checkpoints and memory use direct PostgreSQL access, while Redis carries queue signals and live events. Uploads, PDFs, and charts persist in S3-compatible object storage. See the [backend architecture](backend/ARCHITECTURE.md) and [analytics guide](analytics/README.md) for the detailed flows.
+The backend executes the agents; `core-server` owns all persistence — metadata, checkpoints, memory, and schema migrations in PostgreSQL, plus the run queue and replayable event streams in Redis — and the backend reaches it only over gRPC. Uploads, PDFs, and charts persist in S3-compatible object storage. See the [backend architecture](backend/ARCHITECTURE.md) and [analytics guide](analytics/README.md) for the detailed flows.
 
 ## How It Works
 
@@ -332,7 +332,7 @@ NextRole runs **zero-login single-user by default** — `docker compose up` and 
 
 | Layer | Stack |
 | --- | --- |
-| **Backend** | Python 3.13 · LangChain v1 · LangGraph 1.x · DeepAgents · `uv` · served by NextRole's own self-hosted agent server ([`backend/ARCHITECTURE.md`](backend/ARCHITECTURE.md)) |
+| **Backend** | Python 3.14 · LangChain v1 · LangGraph 1.x · DeepAgents · `uv` · served by NextRole's own self-hosted agent server ([`backend/ARCHITECTURE.md`](backend/ARCHITECTURE.md)) |
 | **Agent I/O** | Tavily / TinyFish (web search) · LlamaParse / LlamaCloud (document parsing) · `rendercv` (resume → PDF) · WeasyPrint (battlecard → PDF) |
 | **Frontend** | Next.js 16 · React 19 · TypeScript · Tailwind · `pnpm` · `@langchain/react` (v2 `useStream`) |
 | **Data** | PostgreSQL 18 + pgvector · Redis 8 · S3-compatible object storage (SeaweedFS locally; S3 / GCS / Azure in the cloud) |
