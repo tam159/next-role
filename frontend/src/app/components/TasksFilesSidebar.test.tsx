@@ -119,23 +119,21 @@ describe("TasksFilesSidebar", () => {
       expect(screen.getByTitle(path)).toBeInTheDocument();
     }
 
+    // Assert the inline value: jsdom resolves var() in computed styles, and globals.css
+    // (which defines the tokens) is not loaded here.
     const resumeCard = screen.getByTitle(PATH_RESUME);
     expect(within(resumeCard).getByText("resume")).toBeInTheDocument();
     expect(within(resumeCard).getByText("tailored_resume/acme/")).toBeInTheDocument();
-    expect(within(resumeCard).getByText("MD")).toHaveStyle({ color: "var(--color-primary)" });
+    expect(within(resumeCard).getByText("MD").style.color).toBe("var(--color-primary)");
 
     const researchCard = screen.getByTitle(PATH_RESEARCH);
-    expect(within(researchCard).getByText("MD")).toHaveStyle({
-      color: "var(--color-category-slate)",
-    });
+    expect(within(researchCard).getByText("MD").style.color).toBe("var(--color-category-slate)");
 
     const uploadCard = screen.getByTitle(PATH_UPLOAD);
-    expect(within(uploadCard).getByText("PDF")).toHaveStyle({
-      color: "var(--color-category-rose)",
-    });
+    expect(within(uploadCard).getByText("PDF").style.color).toBe("var(--color-category-rose)");
 
     const looseCard = screen.getByTitle(PATH_LOOSE);
-    expect(within(looseCard).getByText("TXT")).toHaveStyle({ color: "var(--text-secondary)" });
+    expect(within(looseCard).getByText("TXT").style.color).toBe("var(--text-secondary)");
   });
 
   it("auto-expands the files panel when files first appear", () => {
