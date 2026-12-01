@@ -3,6 +3,8 @@ import functools
 import importlib
 import importlib.util
 import os
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
 import structlog
 from starlette.applications import Starlette
@@ -26,10 +28,14 @@ from server.api.api.threads import threads_routes
 from server.api.api.ui import ui_routes
 from server.api.auth.middleware import auth_middleware
 from server.api.config import (
+    A2A_ENABLED,
     FF_PYSPY_PROFILING_ENABLED,
     HTTP_CONFIG,
     LANGGRAPH_ENCRYPTION,
+    MCP_ENABLED,
     MIGRATIONS_PATH,
+    RUNS_ENABLED,
+    THREADS_ENABLED,
 )
 from server.api.feature_flags import (
     FF_V2_EVENT_STREAMING,
@@ -40,7 +46,14 @@ from server.api.grpc.client import get_shared_client
 from server.api.js.base import is_js_path
 from server.api.timing import profiled_import
 from server.api.validation import render_docs_html
+from server.runtime import database as runtime_database
 from server.runtime.database import healthcheck
+from server.runtime.retry import OVERLOADED_EXCEPTIONS
+
+HEALTHCHECK_TIMEOUT_SECONDS = 3.0
+
+if TYPE_CHECKING:
+    from server.api.schema import ServiceHealth
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -61,6 +74,19 @@ async def grpc_healthcheck():
         ) from exc
 
 
+def _data_dependency_checks() -> dict[str, Callable[[], Awaitable[None]]]:
+    """Per-dependency probes, or the combined `healthcheck` as a fallback.
+
+    Both in-repo runtimes provide `dependency_checks`. `langgraph_runtime`
+    resolves its backend from LANGGRAPH_RUNTIME_EDITION at import time, and an
+    out-of-tree edition (`community`) is not pinned here, so it may not.
+    """
+    checks = getattr(runtime_database, "dependency_checks", None)
+    if checks is None:
+        return {"database": healthcheck}
+    return checks()
+
+
 async def ok(request: Request, *, disabled: bool = False):
     if disabled:
         # We still expose an /ok endpoint even if disable_meta is set so that
@@ -68,23 +94,46 @@ async def ok(request: Request, *, disabled: bool = False):
         return JSONResponse({"ok": True})
     check_db = int(request.query_params.get("check_db", "0"))  # must be "0" or "1"
 
-    healthcheck_coroutines = []
+    checks: dict[str, Callable[[], Awaitable[None]]] = {}
+    services: dict[str, ServiceHealth] = {}
 
+    data_checks = _data_dependency_checks()
     if check_db:
-        healthcheck_coroutines.append(healthcheck())
+        checks.update(data_checks)
+    else:
+        services.update(dict.fromkeys(data_checks, "skipped"))
 
     if js_bg_tasks:
         from server.api.js.remote import js_healthcheck  # noqa: PLC0415
 
-        healthcheck_coroutines.append(js_healthcheck())
+        checks["js_runtime"] = js_healthcheck
 
     # Check `core-api` server health
     if IS_POSTGRES_OR_GRPC_BACKEND:
-        healthcheck_coroutines.append(grpc_healthcheck())
+        checks["core_api"] = grpc_healthcheck
 
-    await asyncio.gather(*healthcheck_coroutines)
+    results = await asyncio.gather(
+        *(
+            asyncio.wait_for(check(), timeout=HEALTHCHECK_TIMEOUT_SECONDS)
+            for check in checks.values()
+        ),
+        return_exceptions=True,
+    )
 
-    return JSONResponse({"ok": True})
+    failed = False
+    for name, result in zip(checks, results, strict=True):
+        if isinstance(result, BaseException):
+            failed = True
+            services[name] = "unhealthy"
+            logger.warning("Healthcheck failed", service=name, exc_info=result)
+        else:
+            services[name] = "healthy"
+
+    overloaded = any(isinstance(result, OVERLOADED_EXCEPTIONS) for result in results)
+    return JSONResponse(
+        {"ok": not failed, "services": services},
+        status_code=503 if overloaded else 500 if failed else 200,
+    )
 
 
 async def openapi(request: Request):
@@ -112,7 +161,7 @@ middleware_for_protected_routes = [auth_middleware]
 
 # Add encryption context middleware if encryption is configured
 if LANGGRAPH_ENCRYPTION:
-    from server.api.encryption.middleware import EncryptionContextMiddleware
+    from server.api.encryption.context import EncryptionContextMiddleware
 
     middleware_for_protected_routes.append(Middleware(EncryptionContextMiddleware))
 
@@ -121,9 +170,9 @@ protected_routes: list[BaseRoute] = []
 if HTTP_CONFIG:
     if not HTTP_CONFIG.get("disable_assistants"):
         protected_routes.extend(assistants_routes)
-    if not HTTP_CONFIG.get("disable_runs"):
+    if RUNS_ENABLED:
         protected_routes.extend(runs_routes)
-    if not HTTP_CONFIG.get("disable_threads"):
+    if THREADS_ENABLED:
         protected_routes.extend(threads_routes)
     if not HTTP_CONFIG.get("disable_store"):
         protected_routes.extend(store_routes)
@@ -131,23 +180,14 @@ if HTTP_CONFIG:
         protected_routes.extend(profile_routes)
     if not HTTP_CONFIG.get("disable_ui"):
         protected_routes.extend(ui_routes)
-    if not HTTP_CONFIG.get("disable_mcp"):
+    if MCP_ENABLED:
         protected_routes.extend(mcp_routes)
-    if not HTTP_CONFIG.get("disable_a2a"):
+    if A2A_ENABLED:
         protected_routes.extend(a2a_routes)
-    # ``disable_runs`` also gates event streaming because the v2 transport
-    # exposes run-creating commands (``run.start`` / ``run.cancel`` /
-    # ``run.attach`` over the WS, plus the ``/runs/{run_id}/protocol``
-    # attach route). If an operator hardens a deployment with
-    # ``disable_runs=true``, leaving event streaming open would be a
-    # backdoor that lets clients create runs anyway. ``disable_event_streaming``
-    # is the narrow knob (turn off just v2); ``disable_runs`` is the broad
-    # knob (no run-related functionality at all).
-    if (
-        FF_V2_EVENT_STREAMING
-        and not HTTP_CONFIG.get("disable_runs")
-        and not HTTP_CONFIG.get("disable_event_streaming")
-    ):
+    # disable_runs also unmounts event streaming: its WebSocket and the
+    # /runs/{run_id}/protocol route can start, cancel and attach runs, so leaving
+    # them mounted would let clients create runs on a deployment that disabled runs.
+    if FF_V2_EVENT_STREAMING and RUNS_ENABLED and not HTTP_CONFIG.get("disable_event_streaming"):
         protected_routes.extend(event_streaming_routes)
 else:
     protected_routes.extend(assistants_routes)
@@ -183,7 +223,7 @@ def load_custom_app(app_import: str) -> Starlette | None:
     path, name = app_import.rsplit(":", 1)
 
     # skip loading custom app if it's a js path
-    # we are handling this in `api.js.remote.JSCustomHTTPProxyMiddleware`
+    # we are handling this in `server.api.js.remote.JSCustomHTTPProxyMiddleware`
     if is_js_path(path):
         return None
 
@@ -240,9 +280,12 @@ if HTTP_CONFIG:
                 user_router.router.lifespan_context,
             )
 
+# Keep the reference to user router's lifespan in case it gets combined with other lifespans.
+custom_app_lifespan = None if user_router is None else user_router.router.lifespan_context
+
 
 if "__inmem" in MIGRATIONS_PATH:
-    from langgraph_runtime_inmem.routes import get_internal_routes
+    from server.runtime.routes import get_internal_routes
 
     if get_internal_routes is not None:
         for route in get_internal_routes():

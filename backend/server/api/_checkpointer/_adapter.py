@@ -23,6 +23,14 @@ from langgraph.pregel import Pregel
 from server.api import config, timing
 from server.api.asyncio import as_asynccontextmanager
 from server.api.grpc.client import get_shared_client
+
+# Used as the per-instance serializer for ``GrpcCheckpointer`` below so
+# checkpoint payloads honour the same ``USE_PICKLE_FALLBACK`` /
+# encryption / ``allowed_json_modules`` policy as the in-process Python
+# ``Checkpointer``. Scoped to checkpointer RPCs only (via the contextvar
+# in ``server.grpc_common.serde``) so non-checkpointer gRPC ops keep
+# using the safer ``JsonPlusSerializer`` default.
+from server.api.serde import Serializer as _ApiSerializer
 from server.api.timing import profiled_import
 from server.api.utils.config import run_in_executor
 from server.grpc_common.checkpointer import GrpcCheckpointer
@@ -257,6 +265,17 @@ class _CustomCheckpointerAdapter(BaseCheckpointSaver):
         return f"{next_v:032}.{next_h:.16f}"
 
 
+def _encryption_context_provider() -> Callable[[], dict[str, Any]] | None:
+    """Supply request-scoped encryption context to the gRPC checkpointer."""
+    if not config.LANGGRAPH_ENCRYPTION:
+        return None
+    from server.api.encryption.context import (  # noqa: PLC0415
+        get_encryption_context,
+    )
+
+    return get_encryption_context
+
+
 async def get_checkpointer(
     *,
     conn: Any | None = None,
@@ -321,7 +340,28 @@ async def get_checkpointer(
     if config.CHECKPOINTER_CONFIG and config.CHECKPOINTER_CONFIG.get("backend") == "mongo":
         return cast(
             "FullCheckpointerProtocol",
-            GrpcCheckpointer(get_stub=_get_shared_checkpointer_stub),
+            GrpcCheckpointer(
+                get_stub=_get_shared_checkpointer_stub,
+                serializer=_ApiSerializer(),
+                encryption_context_provider=_encryption_context_provider(),
+            ),
+        )
+
+    from server.api.feature_flags import (  # noqa: PLC0415
+        INMEM_USES_CORE,
+        IS_POSTGRES_BACKEND,
+        PREFER_GRPC_CHECKPOINTER,
+    )
+
+    # Inmem on Go core has no Python checkpointer.
+    if INMEM_USES_CORE or (IS_POSTGRES_BACKEND and PREFER_GRPC_CHECKPOINTER):
+        return cast(
+            "FullCheckpointerProtocol",
+            GrpcCheckpointer(
+                get_stub=_get_shared_checkpointer_stub,
+                serializer=_ApiSerializer(),
+                encryption_context_provider=_encryption_context_provider(),
+            ),
         )
 
     from server.runtime.checkpoint import Checkpointer  # noqa: PLC0415

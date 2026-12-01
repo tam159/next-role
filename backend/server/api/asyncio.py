@@ -1,11 +1,23 @@
 import asyncio
 import concurrent.futures
-from collections.abc import AsyncIterator, Coroutine
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+import sys
+from collections.abc import AsyncIterator, Coroutine, Generator
+from contextlib import (
+    AbstractAsyncContextManager,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from functools import partial
 from typing import Any, Generic, TypeVar
 
 import structlog
+import uvicorn
+
+if sys.platform == "win32":
+    _MAIN_LOOP_FACTORY = None
+else:
+    from uvloop import new_event_loop as _MAIN_LOOP_FACTORY
 
 T = TypeVar("T")
 
@@ -42,6 +54,11 @@ def get_event_loop() -> asyncio.AbstractEventLoop:
     if _MAIN_LOOP is None:
         raise RuntimeError("No event loop set")
     return _MAIN_LOOP
+
+
+def run_main_loop(main: Coroutine[object, object, T]) -> T:
+    with asyncio.Runner(loop_factory=_MAIN_LOOP_FACTORY) as runner:
+        return runner.run(main)
 
 
 async def sleep_if_not_done(delay: float, done: asyncio.Event) -> None:
@@ -85,11 +102,17 @@ async def wait_if_not_done(coro: Coroutine[Any, Any, T], done: ValueEvent) -> T:
     try:
         async with asyncio.TaskGroup() as tg:
             coro_task = tg.create_task(coro)
-            done_task = tg.create_task(done.wait())
-            coro_task.add_done_callback(
-                lambda _: done_task.cancel("Coro task completed"),
-            )
-            done_task.add_done_callback(lambda _: coro_task.cancel(done._value))
+            if done.is_set():
+                # Cancel before its first step: anext() on a stream with output
+                # waiting returns without suspending, so a stream that never runs
+                # dry would otherwise never see the cancel.
+                coro_task.cancel(done._value)
+            else:
+                done_task = tg.create_task(done.wait())
+                coro_task.add_done_callback(
+                    lambda _: done_task.cancel("Coro task completed"),
+                )
+                done_task.add_done_callback(lambda _: coro_task.cancel(done._value))
             try:
                 return await coro_task
             except asyncio.CancelledError as e:
@@ -103,6 +126,8 @@ async def wait_if_not_done(coro: Coroutine[Any, Any, T], done: ValueEvent) -> T:
                     await logger.ainfo("Done awaiting.", task=str(fut))
                 if e.args and isinstance(e.args[0], Exception):
                     raise e.args[0] from None
+                if isinstance(done._value, Exception):
+                    raise done._value from None
                 raise
     except ExceptionGroup as e:
         raise e.exceptions[0] from None
@@ -150,18 +175,41 @@ def run_coroutine_threadsafe(
 
 
 def call_soon_in_main_loop(coro: Coroutine[Any, Any, T]) -> asyncio.Future[T]:
-    """Run a coroutine in the main event loop."""
+    """Run a coroutine in the main event loop.
+
+    The main-loop Task is created on the main loop thread (via
+    ``call_soon_threadsafe``), not from the caller's thread. Creating the
+    Task off-loop races with cancel: ``Future.cancel()`` from another thread
+    is a no-op, and chaining cancel before the Task exists can drop it.
+    """
     from server.api.utils import future as lg_future  # noqa: PLC0415
 
     if _MAIN_LOOP is None:
         raise RuntimeError("No event loop set")
-    main_loop_fut = asyncio.ensure_future(coro, loop=_MAIN_LOOP)
     this_loop_fut = asyncio.get_running_loop().create_future()
-    _MAIN_LOOP.call_soon_threadsafe(
-        lg_future.chain_future,
-        main_loop_fut,
-        this_loop_fut,
-    )
+
+    def _start() -> None:
+        # Must run on _MAIN_LOOP: ensure_future binds the Task to this thread.
+        task = asyncio.ensure_future(coro)
+        try:
+            # Avoid chaining to an already-cancelled cross-loop future.
+            # Cancel can still race during chain_future (raises under asyncio
+            # debug); swallow only then so call_soon doesn't log
+            # "Exception in callback" for a normal disconnect cancel.
+            if not this_loop_fut.cancelled():
+                lg_future.chain_future(task, this_loop_fut)
+        except Exception as exc:
+            if not this_loop_fut.cancelled():
+                raise
+            logger.debug(
+                "Ignored chain_future error after caller cancel",
+                exc_info=exc,
+            )
+        finally:
+            if this_loop_fut.cancelled():
+                task.cancel()
+
+    _MAIN_LOOP.call_soon_threadsafe(_start)
     return this_loop_fut
 
 
@@ -321,3 +369,24 @@ class AsyncQueue(Generic[T], asyncio.Queue[T]):
                     # the call.  Wake up the next in line.
                     self._wakeup_next(self._getters)
                 raise
+
+
+class NoSignalServer(uvicorn.Server):
+    """uvicorn server that leaves the process signal handlers alone.
+
+    uvicorn's own SIGTERM handler exits on the first signal, which would
+    short-circuit the queue's graceful shutdown. This server runs until the
+    task awaiting ``serve()`` is cancelled.
+    """
+
+    @contextmanager
+    def capture_signals(self) -> Generator[None, None, None]:
+        yield
+
+    async def serve(self, sockets: list | None = None) -> None:
+        try:
+            await super().serve(sockets)
+        except asyncio.CancelledError:
+            if self.started:
+                await self.shutdown(sockets)
+            raise

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
-from datetime import UTC
+from contextlib import AsyncExitStack, aclosing
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
@@ -25,7 +25,6 @@ from server.api import _checkpointer as api_checkpointer
 from server.api import store as api_store
 from server.api.command import map_cmd
 from server.api.config import THREAD_TTL, USE_CUSTOM_CHECKPOINTER
-from server.api.encryption.shared import get_encryption
 from server.api.graph import get_graph
 from server.api.grpc.client import get_shared_client
 from server.api.grpc.ops import (
@@ -38,11 +37,17 @@ from server.api.grpc.ops import (
     map_if_exists,
     transform_grpc_error_event,
 )
-from server.api.grpc.ops.runs import Runs
+from server.api.grpc.ops.runs import Runs, forget_deleted_thread
 from server.api.schema import ThreadUpdateResponse
-from server.api.serde import json_dumpb, json_dumpb_optional, json_loads
-from server.api.state import patch_interrupt, state_snapshot_to_thread_state
+from server.api.serde import Fragment, json_dumpb, json_dumpb_optional, json_loads
+from server.api.state import (
+    patch_interrupt,
+    read_state,
+    read_state_history,
+    state_snapshot_to_thread_state,
+)
 from server.api.utils import fetchone
+from server.api.utils.uuids import uuid7
 from server.grpc_common.proto import checkpointer_pb2
 from server.grpc_common.proto import core_api_pb2 as pb
 from server.grpc_common.proto import enum_thread_status_pb2 as enum_thread_status
@@ -68,6 +73,10 @@ logger = structlog.stdlib.get_logger(__name__)
 # the large "values" column. Used by state get/update/bulk/history which
 # only need graph_id (from metadata) and the thread config.
 THREAD_METADATA_READ_MASK_PATHS: list[str] = ["metadata", "config"]
+
+# Read-mask preset for an auth/existence check that discards the thread body;
+# Go's ``repos.ThreadExistenceCheckMask``.
+THREAD_EXISTENCE_CHECK_READ_MASK_PATHS: list[str] = []
 
 
 THREAD_STATUS_TO_PB = {
@@ -185,6 +194,17 @@ def fragment_to_value(fragment: pb.Fragment | None) -> Any:
         return None
 
 
+def _fragment_passthrough(fragment: pb.Fragment) -> Fragment | None:
+    """The fragment's JSON, undecoded, for a response to relay as-is.
+
+    Empty values read as None, as in ``fragment_to_value``. The core encodes
+    values with ``json.Marshal``, so the bytes are valid JSON.
+    """
+    if not fragment.value or fragment.value == b"{}":
+        return None
+    return Fragment(fragment.value)
+
+
 def _proto_interrupts_to_dict(
     interrupts_map: dict[str, pb.Interrupts],
 ) -> dict[str, list[dict[str, Any]]]:
@@ -202,13 +222,20 @@ def _proto_interrupts_to_dict(
                 entry["resumable"] = interrupt.resumable
             if interrupt.ns:
                 entry["ns"] = list(interrupt.ns)
+            if interrupt.response_schema:
+                entry["response_schema"] = json_loads(interrupt.response_schema)
             entries.append(entry)
         out[key] = entries
     return out
 
 
-def proto_to_thread(proto_thread: pb.Thread) -> Thread:
-    """Convert protobuf Thread to API dictionary format."""
+def proto_to_thread(proto_thread: pb.Thread, *, raw_values: bool = False) -> Thread:
+    """Convert protobuf Thread to API dictionary format.
+
+    With ``raw_values``, ``values`` stays the core's JSON bytes (a ``Fragment``)
+    instead of Python objects. Decoding a large thread's values and encoding
+    them again for the response costs several times their size in memory.
+    """
     thread_id = UUID(proto_thread.thread_id.value) if proto_thread.HasField("thread_id") else None
     if thread_id is None:
         raise HTTPException(
@@ -242,8 +269,16 @@ def proto_to_thread(proto_thread: pb.Thread) -> Thread:
         "config": fragment_to_value(proto_thread.config) or {},
         "error": fragment_to_value(proto_thread.error),
         "status": status,
-        "values": fragment_to_value(proto_thread.values),
+        "values": (
+            _fragment_passthrough(proto_thread.values)
+            if raw_values
+            else fragment_to_value(proto_thread.values)
+        ),
         "interrupts": _proto_interrupts_to_dict(dict(proto_thread.interrupts)),
+        "run_priority": (proto_thread.priority if proto_thread.HasField("priority") else None),
+        "fairness_group": (
+            proto_thread.fairness_group if proto_thread.HasField("fairness_group") else None
+        ),
     }
 
     if proto_thread.extracted_json:
@@ -265,6 +300,11 @@ def proto_to_thread(proto_thread: pb.Thread) -> Thread:
     return result
 
 
+# Thread select fields whose core column has another name: a thread's run_priority is its
+# priority column.
+_CORE_SELECT_NAMES = {"run_priority": "priority"}
+
+
 def _filter_thread_fields(
     thread: Thread,
     select: list[ThreadSelectField] | None,
@@ -281,46 +321,12 @@ def _normalize_uuid(value: UUID | str) -> str:
     return str(value) if isinstance(value, UUID) else str(UUID(str(value)))
 
 
-def _serialize_for_encryption(
-    data: BaseException | dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    """Serialize data to JSON-compatible form before encryption.
-
-    This converts non-JSON-serializable types (like bytes) to JSON-safe forms
-    (like base64 strings) using the existing serde machinery.
-    """
-    if data is None:
-        return None
-
-    return json_loads(json_dumpb(data))
-
-
-async def _encrypt_thread_field(
-    data: BaseException | dict[str, Any] | None,
-    field_name: str,
-) -> dict[str, Any] | None:
-    """Apply encryption to a thread field (AES mode only)
-
-    Encryption is handled by the gRPC server for custom encryption,
-    but not for AES encryption."""
-    from server.api.encryption.middleware import (  # noqa: PLC0415
-        encrypt_json_if_needed,
-    )
-    from server.api.encryption.shared import using_custom_encryption  # noqa: PLC0415
-
-    if isinstance(data, BaseException):
-        data = {"error": type(data).__name__, "message": str(data)}
-    if using_custom_encryption() or data is None:
-        return data
-    if not (enc := get_encryption()):
-        return data
-
-    return await encrypt_json_if_needed(
-        _serialize_for_encryption(data),
-        enc,
-        "thread",
-        field=field_name,
-    )
+def _serialize_exception(
+    exception: BaseException | dict[str, Any],
+) -> dict[str, Any]:
+    if isinstance(exception, BaseException):
+        return {"error": type(exception).__name__, "message": str(exception)}
+    return exception
 
 
 async def _thread_status_checkpoint_to_proto(
@@ -338,15 +344,10 @@ async def _thread_status_checkpoint_to_proto(
         for t in checkpoint.get("tasks", [])
         if t.get("interrupts")
     }
-    encrypted_interrupts, encrypted_values = await asyncio.gather(
-        _encrypt_thread_field(interrupts, "interrupts"),
-        _encrypt_thread_field(values, "values"),
-    )
-
     return pb.ThreadStatusCheckpoint(
-        values_json=json_dumpb(encrypted_values),
+        values_json=json_dumpb(values),
         next=list(checkpoint.get("next", [])),
-        interrupts_json=json_dumpb(encrypted_interrupts),
+        interrupts_json=json_dumpb(interrupts),
     )
 
 
@@ -370,8 +371,15 @@ class Threads(Authenticated):
         sort_order: str | None = None,
         select: list[ThreadSelectField] | None = None,
         extract: dict[str, str] | None = None,
+        exclude_metadata: list[dict[str, Any]] | None = None,
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        state_updated_after: datetime | None = None,
+        state_updated_before: datetime | None = None,
+        raw_values: bool = False,
         ctx: Any = None,
     ) -> tuple[AsyncIterator[Thread], int | None]:
+        """Search threads. ``raw_values`` returns each thread's values undecoded."""
         metadata = metadata or {}
         values = values or {}
 
@@ -391,11 +399,17 @@ class Threads(Authenticated):
             "filters": auth_filters,
             "metadata_json": json_dumpb_optional(metadata),
             "values_json": json_dumpb_optional(values),
+            "created_after": created_after,
+            "created_before": created_before,
+            "state_updated_after": state_updated_after,
+            "state_updated_before": state_updated_before,
             "limit": limit,
             "offset": offset,
             "sort_by": _map_threads_sort_by(sort_by),
             "sort_order": _map_sort_order(sort_order),
         }
+        if exclude_metadata:
+            request_kwargs["exclude_metadata_json"] = json_dumpb(exclude_metadata)
 
         if status:
             mapped_status = _map_thread_status(status)
@@ -407,7 +421,7 @@ class Threads(Authenticated):
             request_kwargs["status"] = mapped_status
 
         if select:
-            request_kwargs["select"] = select
+            request_kwargs["select"] = [_CORE_SELECT_NAMES.get(field, field) for field in select]
 
         if ids:
             request_kwargs["ids"] = [pb.UUID(value=_normalize_uuid(thread_id)) for thread_id in ids]
@@ -420,7 +434,7 @@ class Threads(Authenticated):
             pb.SearchThreadsRequest(**request_kwargs),
         )
 
-        threads = [proto_to_thread(thread) for thread in response.threads]
+        threads = [proto_to_thread(thread, raw_values=raw_values) for thread in response.threads]
         cursor = offset + limit if len(threads) == limit else None
 
         async def generate_results():
@@ -436,6 +450,11 @@ class Threads(Authenticated):
         metadata: MetadataInput,
         values: MetadataInput,
         status: ThreadStatus | None,
+        exclude_metadata: list[dict[str, Any]] | None = None,
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        state_updated_after: datetime | None = None,
+        state_updated_before: datetime | None = None,
         ctx: Any = None,
     ) -> int:
         metadata = metadata or {}
@@ -455,7 +474,13 @@ class Threads(Authenticated):
             "filters": auth_filters,
             "metadata_json": json_dumpb_optional(metadata),
             "values_json": json_dumpb_optional(values),
+            "created_after": created_after,
+            "created_before": created_before,
+            "state_updated_after": state_updated_after,
+            "state_updated_before": state_updated_before,
         }
+        if exclude_metadata:
+            request_kwargs["exclude_metadata_json"] = json_dumpb(exclude_metadata)
         if status:
             mapped_status = _map_thread_status(status)
             if mapped_status is None:
@@ -478,6 +503,7 @@ class Threads(Authenticated):
         filters: Auth.types.FilterType | list[pb.AuthFilter] | None = None,
         include_ttl: bool = False,
         read_mask_paths: list[str] | None = None,
+        raw_values: bool = False,
     ) -> AsyncIterator[Thread]:
         """Get a thread by ID.
 
@@ -494,6 +520,8 @@ class Threads(Authenticated):
                 (plus always-included identity/status columns) are queried.
                 Use ["metadata", "config"] to skip the large "values" column, or
                 [] for an auth/existence check that discards the thread body.
+            raw_values: When True, return the values as undecoded JSON, for a
+                caller that relays them without reading them.
         """
         auth_filters = await Threads.handle_event(
             ctx,
@@ -522,7 +550,7 @@ class Threads(Authenticated):
         client = await get_shared_client()
         response = await client.threads.Get(request)
 
-        thread = proto_to_thread(response)
+        thread = proto_to_thread(response, raw_values=raw_values)
 
         async def generate_result():
             yield thread
@@ -622,6 +650,8 @@ class Threads(Authenticated):
         conn,  # Not used
         thread_id: UUID | str,
         ctx: Any = None,
+        *,
+        sync_checkpoint_delete: bool = False,
     ) -> AsyncIterator[UUID]:
         auth_filters = await Threads.handle_event(
             ctx,
@@ -634,12 +664,14 @@ class Threads(Authenticated):
         request = pb.DeleteThreadRequest(
             thread_id=pb.UUID(value=_normalize_uuid(thread_id)),
             filters=auth_filters,
+            sync_checkpoint_delete=sync_checkpoint_delete,
         )
 
         client = await get_shared_client()
         response = await client.threads.Delete(request)
 
         deleted_id = UUID(response.value)
+        await forget_deleted_thread(str(deleted_id))
 
         # The Go layer deletes its own checkpoint tables, but custom
         # checkpointers store data elsewhere (e.g. Redis). Clean that up too.
@@ -658,6 +690,8 @@ class Threads(Authenticated):
         strategy: Literal["delete", "keep_latest"] = "delete",
         batch_size: int = 100,
         ctx: Any = None,
+        *,
+        sync_checkpoint_delete: bool = False,
     ) -> int:
         """Prune threads via gRPC.
 
@@ -666,6 +700,8 @@ class Threads(Authenticated):
             strategy: "delete" to remove entirely, "keep_latest" to prune checkpoints
             batch_size: Batch size for operations
             ctx: Auth context for permission checks
+            sync_checkpoint_delete: Delete checkpoints before returning instead
+                of deferring to the background deletion queue
 
         Returns:
             Number of threads successfully pruned
@@ -710,11 +746,13 @@ class Threads(Authenticated):
                         pb.DeleteThreadRequest(
                             thread_id=pb.UUID(value=_normalize_uuid(tid)),
                             filters=auth_filters,
+                            sync_checkpoint_delete=sync_checkpoint_delete,
                         ),
                     )
                 except Exception:
                     await logger.aexception("Failed to delete thread.", thread_id=tid)
                     return False
+                await forget_deleted_thread(_normalize_uuid(tid))
                 if checkpointer is not None:
                     try:
                         await checkpointer.adelete_thread(tid)
@@ -739,6 +777,7 @@ class Threads(Authenticated):
                     request = checkpointer_pb2.PruneRequest(
                         thread_ids=batch,
                         strategy=checkpointer_pb2.PruneRequest.PruneStrategy.KEEP_LATEST,
+                        sync_checkpoint_delete=sync_checkpoint_delete,
                     )
                     await stub.Prune(request)
                     processed += len(batch)
@@ -819,9 +858,10 @@ class Threads(Authenticated):
             request_kwargs["checkpoint"] = checkpoint_proto
 
         # Map exception to JSON bytes (with optional encryption)
-        encrypted_exception = await _encrypt_thread_field(exception, "error")
-        if encrypted_exception:
-            request_kwargs["exception_json"] = json_dumpb(encrypted_exception)
+        if exception:
+            request_kwargs["exception_json"] = json_dumpb(
+                _serialize_exception(exception),
+            )
 
         # Map expected_status to enum values
         if expected_status:
@@ -851,6 +891,8 @@ class Threads(Authenticated):
         graph_id: str,
         checkpoint: dict[str, Any] | None = None,
         exception: BaseException | dict[str, Any] | None = None,
+        *,
+        refused_resume: bool = False,
     ) -> None:
         """Set thread and run status atomically via gRPC.
 
@@ -867,12 +909,15 @@ class Threads(Authenticated):
             graph_id: Graph ID to store in thread metadata
             checkpoint: Checkpoint payload containing values, next, tasks, etc.
             exception: Exception to store on thread (BaseException or serialized dict)
+            refused_resume: Strict resume refused the run's answer before anything
+                ran, so the thread keeps its error, or lack of one, as it was.
         """
         request_kwargs: dict[str, Any] = {
             "thread_id": pb.UUID(value=_normalize_uuid(thread_id)),
             "run_id": pb.UUID(value=_normalize_uuid(run_id)),
             "run_status": run_status,
             "graph_id": graph_id,
+            "refused_resume": refused_resume,
         }
 
         # Map checkpoint to proto if provided (reuses same helper as set_status)
@@ -881,9 +926,10 @@ class Threads(Authenticated):
             request_kwargs["checkpoint"] = checkpoint_proto
 
         # Map exception to JSON bytes
-        encrypted_exception = await _encrypt_thread_field(exception, "error")
-        if encrypted_exception:
-            request_kwargs["exception_json"] = json_dumpb(encrypted_exception)
+        if exception:
+            request_kwargs["exception_json"] = json_dumpb(
+                _serialize_exception(exception),
+            )
 
         enc_ctx = build_encryption_context("thread")
         if enc_ctx is not None:
@@ -908,6 +954,52 @@ class Threads(Authenticated):
 
         return response.graph_id if response.graph_id else None
 
+    @staticmethod
+    async def storage(
+        conn,  # Not used
+        thread_id: UUID | str,
+        ctx: Auth.types.BaseAuthContext | None = None,
+    ) -> dict[str, Any]:
+        """Get the bytes a thread's checkpoints occupy, per table and per channel.
+
+        Postgres only: the inmem runtime's ``Threads.storage`` counts its own
+        in-memory checkpointer and never calls this. Go runs the same access
+        check as ``get``, so a missing or hidden thread raises 404.
+        """
+        auth_filters = await Threads.handle_event(
+            ctx,
+            "read",
+            {"thread_id": str(thread_id)},
+        )
+        request = pb.GetThreadStorageRequest(
+            thread_id=pb.UUID(value=_normalize_uuid(thread_id)),
+            filters=auth_filters,
+        )
+
+        client = await get_shared_client()
+        response = await client.threads.Storage(request)
+
+        channel_values = response.channel_values
+        return {
+            "total_bytes": response.total_bytes,
+            "checkpoints": {
+                "count": response.checkpoints.count,
+                "bytes": response.checkpoints.bytes,
+            },
+            "channel_values": {
+                "count": channel_values.count,
+                "bytes": channel_values.bytes,
+                "by_channel": {
+                    entry.channel: {"versions": entry.versions, "bytes": entry.bytes}
+                    for entry in channel_values.by_channel
+                },
+            },
+            "pending_writes": {
+                "count": response.pending_writes.count,
+                "bytes": response.pending_writes.bytes,
+            },
+        }
+
     class Stream(Authenticated):
         """Stream operations for threads."""
 
@@ -931,18 +1023,21 @@ class Threads(Authenticated):
             Yields:
                 Tuples of (event_bytes, message_bytes, stream_id_bytes|None)
             """
-            async for (
-                event_bytes,
-                message_bytes,
-                stream_id_bytes,
-                _run_id,
-            ) in Threads.Stream.join_event_streaming(
-                thread_id,
-                stream_modes=stream_modes,
-                last_event_id=last_event_id,
-                ctx=ctx,
-            ):
-                yield (event_bytes, message_bytes, stream_id_bytes)
+            async with aclosing(
+                Threads.Stream.join_event_streaming(
+                    thread_id,
+                    stream_modes=stream_modes,
+                    last_event_id=last_event_id,
+                    ctx=ctx,
+                ),
+            ) as events:
+                async for (
+                    event_bytes,
+                    message_bytes,
+                    stream_id_bytes,
+                    _run_id,
+                ) in events:
+                    yield (event_bytes, message_bytes, stream_id_bytes)
 
         @staticmethod
         async def join_event_streaming(
@@ -951,13 +1046,20 @@ class Threads(Authenticated):
             stream_modes: list[str] | None = None,
             last_event_id: str | None = None,
             ctx: Any = None,
+            auth_filters: list[pb.AuthFilter] | None = None,
         ):
-            """Stream thread events with their run id for protocol demux."""
-            auth_filters = await Threads.Stream.handle_event(
-                ctx,
-                "read",
-                Auth.types.ThreadsRead(thread_id=UUID(str(thread_id))),
-            )
+            """Stream thread events with their run id for protocol demux.
+
+            ``auth_filters`` comes from a ``check_thread_stream_auth`` the
+            caller already ran, so the read handler doesn't run twice. With
+            ``None``, the handler runs here.
+            """
+            if auth_filters is None:
+                auth_filters = await Threads.Stream.handle_event(
+                    ctx,
+                    "read",
+                    Auth.types.ThreadsRead(thread_id=UUID(str(thread_id))),
+                )
 
             stream_modes_pb = _map_thread_stream_modes(stream_modes)
 
@@ -970,9 +1072,9 @@ class Threads(Authenticated):
                 request.last_event_id = last_event_id
 
             client = await get_shared_client()
-
+            call = client.threads.Stream(request)
             try:
-                async for event in client.threads.Stream(request):
+                async for event in call:
                     # Convert protobuf StreamEvent to tuple format
                     event_bytes = event.event_type.encode("utf-8")
                     message_bytes = event.message
@@ -990,6 +1092,45 @@ class Threads(Authenticated):
                 if isinstance(e, AioRpcError):
                     _handle_grpc_error(e)
                 raise
+            finally:
+                call.cancel()
+
+        @staticmethod
+        async def check_thread_stream_auth(
+            thread_id: UUID,
+            ctx: Any = None,
+        ) -> list[pb.AuthFilter]:
+            """Raise 403/404 before a thread stream's response starts.
+
+            Same check as the Go ``Stream`` RPC: the thread is looked up only
+            when custom auth returns filters. Without filters, a thread that
+            doesn't exist yet must stay streamable, because the Python SDK
+            opens its lifecycle stream on ``async with client.threads.stream()``,
+            before the ``run.start`` that creates the thread.
+
+            Returns the auth filters for ``join_event_streaming``.
+            """
+            auth_filters = await Threads.Stream.handle_event(
+                ctx,
+                "read",
+                Auth.types.ThreadsRead(thread_id=thread_id),
+            )
+            if not auth_filters:
+                return auth_filters
+            client = await get_shared_client()
+            try:
+                await client.threads.Get(
+                    pb.GetThreadRequest(
+                        thread_id=pb.UUID(value=_normalize_uuid(thread_id)),
+                        filters=auth_filters,
+                        read_mask=field_mask_pb2.FieldMask(
+                            paths=THREAD_EXISTENCE_CHECK_READ_MASK_PATHS,
+                        ),
+                    ),
+                )
+            except AioRpcError as e:
+                _handle_grpc_error(e)
+            return auth_filters
 
     class State(Authenticated):
         # treat this like threads resource
@@ -1001,8 +1142,15 @@ class Threads(Authenticated):
             config: dict[str, Any],
             subgraphs: bool,
             ctx: Any = None,
+            channels: Sequence[str] | None = None,
         ) -> StateSnapshot:
-            """Get state snapshot for a thread (*internal only*, no auth)."""
+            """Get state snapshot for a thread (*internal only*, no auth).
+
+            ``channels`` names the state keys the caller needs; the rest of
+            the checkpoint's stored state is left unread when the checkpointer
+            supports it. None loads everything, as do reads with ``subgraphs``,
+            since subgraph states are read with the same checkpointer.
+            """
             checkpointer = await api_checkpointer.get_checkpointer(
                 conn=conn,
                 unpack_hook=_msgpack_ext_hook_to_json,
@@ -1044,7 +1192,9 @@ class Threads(Authenticated):
                     store=(await api_store.get_store()),
                     access_context="threads.read",
                 ) as graph:
-                    return await graph.aget_state(config, subgraphs=subgraphs)
+                    if subgraphs:
+                        return await graph.aget_state(config, subgraphs=True)
+                    return await read_state(graph, config, channels)
             else:
                 _kwargs: dict[str, Any] = {
                     "values": {},
@@ -1151,6 +1301,8 @@ class Threads(Authenticated):
                         json_dumpb(event_data),
                         thread_id=thread_id,
                         resumable=True,
+                        publisher_id=uuid7().hex,
+                        seq=0,
                     )
 
                     return {
@@ -1259,6 +1411,8 @@ class Threads(Authenticated):
                         json_dumpb(event_data),
                         thread_id=thread_id,
                         resumable=True,
+                        publisher_id=uuid7().hex,
+                        seq=0,
                     )
 
                     return ThreadUpdateResponse(checkpoint=next_config["configurable"])
@@ -1270,7 +1424,7 @@ class Threads(Authenticated):
                 )
 
         @staticmethod
-        async def list(
+        async def iterate(
             conn,  # Still needed for checkpointer
             *,
             config: dict[str, Any],
@@ -1278,8 +1432,17 @@ class Threads(Authenticated):
             before: Any = None,
             metadata: Any = None,
             ctx: Any = None,
-        ) -> list[StateSnapshot]:
-            """Get the history of a thread."""
+            incremental: bool = False,
+            channels: Sequence[str] | None = None,
+        ) -> AsyncIterator[StateSnapshot]:
+            """Yield the history of a thread.
+
+            With ``incremental``, checkpoints load in growing pages, so a
+            caller that stops early does not load the rest of ``limit``.
+            ``channels`` names the state keys the caller needs; the rest of
+            each checkpoint's stored state is left unread when the
+            checkpointer supports it. None loads everything.
+            """
             async with conn.pipeline():
                 thread, graph_id = await asyncio.gather(
                     Threads.get(
@@ -1303,65 +1466,32 @@ class Threads(Authenticated):
             graph_id = graph_id or thread_metadata.get("graph_id")
 
             if graph_id:
-                before_config = (
-                    {"configurable": {"checkpoint_id": before}}
-                    if isinstance(before, str)
-                    else before
-                )
-                checkpointer = await api_checkpointer.get_checkpointer(
-                    conn=conn,
-                    unpack_hook=_msgpack_ext_hook_to_json,
-                )
-                try:
-                    async with get_graph(
-                        graph_id,
-                        thread_config,
-                        checkpointer=checkpointer,
-                        store=(await api_store.get_store()),
-                        access_context="threads.read",
-                    ) as graph:
-                        return [
-                            c
-                            async for c in graph.aget_state_history(
-                                config,
-                                limit=limit,
-                                filter=metadata,
-                                before=before_config,
-                            )
-                        ]
-                except ValueError:
-                    # `aget_state_history` resolves a non-root checkpoint_ns by
-                    # recasting it against the graph's DECLARED subgraphs and
-                    # raises "Subgraph <x> not found" for namespaces minted
-                    # dynamically per task (parallel Send dispatch — e.g. the
-                    # `tools:<task-id>` namespaces deepagents' task tool
-                    # creates for subagents). Those checkpoints are real and
-                    # durable, just not addressable through the graph: read
-                    # them straight from the checkpointer instead. This is the
-                    # server half of the JS SDK's `fetchSubagentHistory`
-                    # contract, which restores subagent conversations from
-                    # `getHistory(thread, {checkpoint: {checkpoint_ns}})` after
-                    # a reload. Consumers of namespaced history read `values`;
-                    # tasks/next need graph structure and stay empty.
-                    if not config.get("configurable", {}).get("checkpoint_ns"):
-                        raise
-                    return [
-                        StateSnapshot(
-                            values=t.checkpoint.get("channel_values", {}),
-                            next=(),
-                            config=t.config,
-                            metadata=t.metadata,
-                            created_at=t.checkpoint.get("ts"),
-                            parent_config=t.parent_config,
-                            tasks=(),
-                            interrupts=(),
-                        )
-                        async for t in checkpointer.alist(
-                            config,
-                            limit=limit,
-                            filter=metadata,
-                            before=before_config,
-                        )
-                    ]
-            else:
-                return []
+                async with get_graph(
+                    graph_id,
+                    thread_config,
+                    checkpointer=await api_checkpointer.get_checkpointer(
+                        conn=conn,
+                        unpack_hook=_msgpack_ext_hook_to_json,
+                    ),
+                    store=(await api_store.get_store()),
+                    access_context="threads.read",
+                ) as graph:
+                    before_config = (
+                        {"configurable": {"checkpoint_id": before}}
+                        if isinstance(before, str)
+                        else before
+                    )
+                    history = read_state_history(
+                        graph,
+                        config,
+                        channels,
+                        limit=limit,
+                        filter=metadata,
+                        before=before_config,
+                        incremental=incremental,
+                    )
+                    async with aclosing(history) as states:
+                        async for c in states:
+                            yield c
+                            # Drop the entry before the next page loads.
+                            del c

@@ -18,7 +18,15 @@ LOG_LEVEL = log_env("LOG_LEVEL", cast=str, default="INFO")
 
 logger = logging.getLogger()
 logging.getLogger().setLevel(LOG_LEVEL.upper())
-logging.getLogger("psycopg").setLevel(logging.WARNING)
+WARNING_ONLY_LOGGERS = (
+    "psycopg",
+    "mcp.server.streamable_http",
+    "mcp.server.streamable_http_manager",
+    # Logs every file write under the reload dirs, including core.sqlite.
+    "watchfiles.main",
+)
+for library_logger in WARNING_ONLY_LOGGERS:
+    logging.getLogger(library_logger).setLevel(logging.WARNING)
 
 
 class _GrpcCallbackFilter(logging.Filter):
@@ -99,7 +107,7 @@ class AddStaticMetadata:
         try:
             from server.api import __version__  # noqa: PLC0415
 
-            event_dict["api_version"] = __version__
+            event_dict["langgraph_api_version"] = __version__
         except ImportError:
             pass
         if self._has_deepagents:

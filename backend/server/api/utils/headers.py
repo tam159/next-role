@@ -6,6 +6,11 @@ import urllib.parse
 from collections.abc import Mapping
 
 import orjson
+import structlog
+
+from server.api.validation import RESERVED_CONFIGURABLE_KEYS
+
+logger = structlog.stdlib.get_logger(__name__)
 
 LANGSMITH_METADATA = "langsmith-metadata"
 LANGSMITH_TAGS = "langsmith-tags"
@@ -38,6 +43,8 @@ def get_configurable_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
     This function handles special cases like langsmith-trace and baggage headers,
     while respecting the configurable header patterns.
+    Optional tracing metadata must be a JSON object; invalid values are skipped
+    with a warning so they cannot prevent run creation.
     """
     configurable = {}
     if not headers:
@@ -53,9 +60,16 @@ def get_configurable_headers(headers: Mapping[str, str]) -> dict[str, str]:
                         continue
                     baggage_key, baggage_value = item.split("=", 1)
                     if baggage_key == LANGSMITH_METADATA and baggage_key not in configurable:
-                        configurable[baggage_key] = orjson.loads(
-                            urllib.parse.unquote(baggage_value),
-                        )
+                        try:
+                            metadata = orjson.loads(urllib.parse.unquote(baggage_value))
+                        except orjson.JSONDecodeError:
+                            metadata = None
+                        if not isinstance(metadata, dict):
+                            logger.warning(
+                                "Ignoring malformed langsmith-metadata in tracing baggage",
+                            )
+                            continue
+                        configurable[baggage_key] = metadata
                     elif baggage_key == LANGSMITH_TAGS:
                         configurable[baggage_key] = urllib.parse.unquote(
                             baggage_value,
@@ -130,6 +144,9 @@ def should_include_header(key: str) -> bool:
         or key == "x-tenant-id"
         or key == "authorization"
     ):
+        return False
+    # Server-owned configurable keys are never taken from a request header.
+    if key in RESERVED_CONFIGURABLE_KEYS:
         return False
 
     include_patterns, exclude_patterns = get_header_patterns("configurable_headers")

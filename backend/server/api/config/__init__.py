@@ -1,10 +1,14 @@
 import os
+from collections.abc import Sequence
+from enum import StrEnum
 from os import environ, getenv
 from typing import TYPE_CHECKING, Annotated, Literal, TypeVar, cast
+from urllib.parse import urlsplit
 
 import structlog
+from langgraph.version import __version__ as langgraph_version
 from pydantic.functional_validators import AfterValidator
-from starlette.config import Config, undefined
+from starlette.config import Config
 from starlette.datastructures import CommaSeparatedStrings
 
 from server.api import traceblock
@@ -15,6 +19,7 @@ from server.api.config.schemas import (
     CorsConfig,
     EncryptionConfig,
     HttpConfig,
+    PriorityConfig,
     SerdeConfig,
     StoreConfig,
     ThreadTTLConfig,
@@ -22,13 +27,15 @@ from server.api.config.schemas import (
     WebhooksConfig,
     webhooks_validator,
 )
+from server.api.feature_flags import (
+    DRAIN_RESUME_SUPPORT,
+    IS_POSTGRES_BACKEND,
+    OMIT_PENDING_SENDS,
+    PREFER_GRPC_CHECKPOINTER,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-from dotenv import load_dotenv
-
-load_dotenv()
 
 # env
 
@@ -45,7 +52,39 @@ STATS_INTERVAL_SECS = env("STATS_INTERVAL_SECS", cast=int, default=60)
 # storage
 
 # Not in public docs: infrastructure, set by platform
-DATABASE_URI = env("DATABASE_URI", cast=str, default=getenv("POSTGRES_URI", undefined))
+# Optional: persistence can go through the Go core over gRPC, so the Python
+# runtime can start without a direct DB connection string. When unset, the
+# Postgres runtime skips creating a psycopg pool (see database._startup_needs /
+# database.start_pool). Callers that still require a direct connection fail
+# loudly via connect()'s "Postgres pool not initialized" guard.
+DATABASE_URI: str | None = env(
+    "DATABASE_URI",
+    cast=str,
+    default=getenv("POSTGRES_URI", None),
+)
+
+
+def _validate_langgraph_without_database(
+    *,
+    langgraph_supported: bool,
+    is_postgres: bool,
+) -> None:
+    """Reject langgraph < 0.5 when the Postgres runtime has no DATABASE_URI."""
+    # langgraph < 0.5 always uses the Python checkpointer, which needs a direct
+    # connection (see feature_flags.PREFER_GRPC_CHECKPOINTER).
+    if is_postgres and not langgraph_supported and not DATABASE_URI:
+        raise ValueError("langgraph >= 0.5 is required when core-api owns the database")
+
+
+_validate_langgraph_without_database(
+    langgraph_supported=OMIT_PENDING_SENDS,
+    is_postgres=IS_POSTGRES_BACKEND,
+)
+AGENT_POSTGRES_IAM_AUTH_PROVIDER = env(
+    "AGENT_POSTGRES_IAM_AUTH_PROVIDER",
+    cast=str,
+    default="",
+)
 # Not in public docs: infrastructure, set by platform
 MIGRATIONS_PATH = env("MIGRATIONS_PATH", cast=str, default="/storage/migrations")
 POSTGRES_POOL_MAX_SIZE = env("LANGGRAPH_POSTGRES_POOL_MAX_SIZE", cast=int, default=150)
@@ -72,10 +111,9 @@ CHECKPOINT_MAX_BATCH_SIZE: int | None = env(
 )
 CHECKPOINT_BATCH_DELAY: float = env("CHECKPOINT_BATCH_DELAY", cast=float, default=0.0)
 
-RESUMABLE_STREAM_TTL_SECONDS = env(
-    "RESUMABLE_STREAM_TTL_SECONDS",
-    cast=int,
-    default=120,  # 2 minutes
+# The Go core also reads 0 as the default.
+RESUMABLE_STREAM_TTL_SECONDS = (
+    env("RESUMABLE_STREAM_TTL_SECONDS", cast=int, default=120) or 120  # 2 minutes
 )
 
 
@@ -105,10 +143,11 @@ LANGGRAPH_AES_KEY = env("LANGGRAPH_AES_KEY", default=None, cast=_parse_aes_key)
 AES_JSON_DISALLOWED_KEYS = frozenset(
     {
         "langgraph_version",
-        "api_version",
+        "langgraph_api_version",
         "langgraph_plan",
         "langgraph_host",
-        "api_url",
+        "langgraph_api_url",
+        "langgraph_graph_load_ms",
         "langgraph_request_id",
         "langgraph_auth_user_id",
         "langgraph_auth_permissions",
@@ -152,10 +191,50 @@ LANGGRAPH_AES_JSON_KEYS: frozenset[str] | None = env(
     cast=_get_aes_json_keys,
 )
 
+
+def _validate_aes_rotation(
+    prefer_grpc_checkpointer: bool,
+    *,
+    is_postgres: bool,
+) -> None:
+    """Reject AES key rotation when Python owns checkpoints, as core-server does."""
+    # Uses the derived PREFER_GRPC_CHECKPOINTER (false on langgraph < 0.5), while
+    # core-server checks the raw env var. A missing LANGGRAPH_AES_KEY is left to
+    # core-server, which reports it first.
+    rotation_keys = getenv("LANGGRAPH_AES_LEGACY_KEY") or getenv(
+        "LANGGRAPH_AES_FALLBACK_KEYS",
+    )
+    if is_postgres and not prefer_grpc_checkpointer and rotation_keys and LANGGRAPH_AES_KEY:
+        raise ValueError("AES key rotation requires PREFER_GRPC_CHECKPOINTER=true")
+
+
+_validate_aes_rotation(PREFER_GRPC_CHECKPOINTER, is_postgres=IS_POSTGRES_BACKEND)
+
+LANGGRAPH_CLOUD_LICENSE_KEY = env("LANGGRAPH_CLOUD_LICENSE_KEY", cast=str, default="")
+
+# When true, the Go core-server owns Postgres schema setup (DB migrations +
+# vector index)
+DB_MIGRATION_BY_CORE_API = env("DB_MIGRATION_BY_CORE_API", cast=bool, default=True)
+# Bounds core-server startup, including migrations, and how long Python waits
+# for it. Core-server reads the same env var. Keep under the startup probe.
+# Not in public docs: infrastructure, set by platform
+STARTUP_TIMEOUT_SECONDS = env("STARTUP_TIMEOUT_SECONDS", cast=float, default=270.0)
+if STARTUP_TIMEOUT_SECONDS <= 0:
+    STARTUP_TIMEOUT_SECONDS = 270.0
+
 # redis
 # Not in public docs: infrastructure, set by platform
-REDIS_URI = env("REDIS_URI_CUSTOM", cast=str, default="") or env("REDIS_URI", cast=str)
+REDIS_URI = env("REDIS_URI_CUSTOM", cast=str, default="") or (
+    env("REDIS_URI", cast=str, default="")
+    if DB_MIGRATION_BY_CORE_API and not LANGGRAPH_CLOUD_LICENSE_KEY
+    else env("REDIS_URI", cast=str)
+)
 REDIS_CLUSTER = env("REDIS_CLUSTER", cast=bool, default=False)
+AGENT_REDIS_IAM_AUTH_PROVIDER = env(
+    "AGENT_REDIS_IAM_AUTH_PROVIDER",
+    cast=str,
+    default="",
+)
 REDIS_MAX_CONNECTIONS = env("REDIS_MAX_CONNECTIONS", cast=int, default=2000)
 REDIS_CONNECT_TIMEOUT = env("REDIS_CONNECT_TIMEOUT", cast=float, default=10.0)
 REDIS_HEALTH_CHECK_INTERVAL = env(
@@ -196,6 +275,25 @@ HTTP_MAX_REQUEST_BODY_BYTES = env(
     default=300 * 1024 * 1024,
 )
 
+
+def _validate_thread_history_budget(budget: int) -> int:
+    if budget < 0:
+        raise ValueError(
+            "LANGGRAPH_THREAD_HISTORY_MAX_STATE_BYTES must be 0 (disabled) or a "
+            f"positive number of bytes, got {budget}.",
+        )
+    return budget
+
+
+# Byte budget for one history response, counted as the serialized size of its
+# entries; every entry carries the full thread state. History stops before the
+# entry that would cross it but always returns the newest. An entry counts at
+# the size of the state loaded for it, which `select` narrows when supported.
+# 0 disables it.
+THREAD_HISTORY_MAX_STATE_BYTES = _validate_thread_history_budget(
+    env("LANGGRAPH_THREAD_HISTORY_MAX_STATE_BYTES", cast=int, default=0),
+)
+
 # gRPC message size limits (300MB default)
 # Not in public docs: infrastructure, set by platform
 LSD_GRPC_SERVER_MAX_RECV_MSG_BYTES = env(
@@ -210,6 +308,11 @@ LSD_GRPC_SERVER_MAX_SEND_MSG_BYTES = env(
     default=300 * 1024 * 1024,
 )
 LSD_PUBLISH_QUEUE_SIZE = env("LSD_PUBLISH_QUEUE_SIZE", cast=int, default=512)
+LSD_CACHE_PACKAGES_DISTRIBUTIONS = env(
+    "LSD_CACHE_PACKAGES_DISTRIBUTIONS",
+    cast=bool,
+    default=True,
+)
 # Per-run protocol v2 event buffer size. Each ``EventStreamingSession``
 # retains at most this many normalized protocol events for
 # reconnecting clients to replay via the body ``since`` cursor.
@@ -218,7 +321,7 @@ LSD_PUBLISH_QUEUE_SIZE = env("LSD_PUBLISH_QUEUE_SIZE", cast=int, default=512)
 # error. Operators running graphs that emit >10k events per run can
 # bump this to avoid gaps on flaky networks, at the cost of memory
 # (roughly ``size * avg_event_bytes`` per active run). See
-# ``api.event_streaming.constants.DEFAULT_MAX_BUFFER_SIZE``.
+# ``server.api.event_streaming.constants.DEFAULT_MAX_BUFFER_SIZE``.
 _DEFAULT_PROTOCOL_V2_BUFFER_SIZE = 10_000
 LSD_PROTOCOL_V2_BUFFER_SIZE = env(
     "LSD_PROTOCOL_V2_BUFFER_SIZE",
@@ -245,7 +348,7 @@ GRPC_CLIENT_HTTP2_INITIAL_WINDOW_SIZE = env(
 LSD_GRPC_SERVER_ADDRESS = env(
     "LSD_GRPC_SERVER_ADDRESS",
     cast=str,
-    default="localhost:50052",
+    default="localhost:50051",
 )
 
 # Python gRPC server settings (for encryption/checkpointer services called by Go)
@@ -254,14 +357,38 @@ LSD_GRPC_SERVER_ADDRESS = env(
 PYTHON_GRPC_SERVER_PORT = 50071
 PYTHON_GRPC_BIND_HOST = env("PYTHON_GRPC_BIND_HOST", cast=str, default="127.0.0.1")
 
-# Minimum payload size to use the dedicated thread pool for JSON parsing.
-# (Otherwise, the payload is parsed directly in the event loop.)
+# Minimum payload size to parse JSON or compress a response in a worker thread.
+# (Otherwise, the work runs directly in the event loop.)
 JSON_THREAD_POOL_MINIMUM_SIZE_BYTES = 100 * 1024  # 100 KB
 
 # Not in public docs: populated by langgraph.json config, not set as env var directly
 HTTP_CONFIG = env("LANGGRAPH_HTTP", cast=_parse.parse_schema(HttpConfig), default=None)
 MCP_ENABLED = HTTP_CONFIG is None or not HTTP_CONFIG.get("disable_mcp")
 A2A_ENABLED = HTTP_CONFIG is None or not HTTP_CONFIG.get("disable_a2a")
+THREADS_ENABLED = HTTP_CONFIG is None or not HTTP_CONFIG.get("disable_threads")
+RUNS_ENABLED = HTTP_CONFIG is None or not HTTP_CONFIG.get("disable_runs")
+
+
+def _parse_names(value: str) -> frozenset[str]:
+    return frozenset(name.strip() for name in value.split(",") if name.strip())
+
+
+A2A_ALLOWED_TOOL_CALL_RESULTS = env(
+    "A2A_ALLOWED_TOOL_CALL_RESULTS",
+    cast=_parse_names,
+    default=None,
+)
+A2A_ALLOWED_DATA_MIME_TYPES = env(
+    "A2A_ALLOWED_DATA_MIME_TYPES",
+    cast=_parse_names,
+    default="",
+)
+A2A_A2UI_ENABLED = env("A2A_A2UI_ENABLED", cast=bool, default=False)
+A2A_A2UI_TOOL_CALL_RESULTS = env(
+    "A2A_A2UI_TOOL_CALL_RESULTS",
+    cast=_parse_names,
+    default="",
+)
 WEBHOOKS_ENABLED = HTTP_CONFIG and HTTP_CONFIG.get("disable_webhooks")
 # Not in public docs: populated by langgraph.json config, not set as env var directly
 STORE_CONFIG = env(
@@ -293,7 +420,12 @@ MOUNT_PREFIX: str | None = _validate_mount_prefix(
     or (HTTP_CONFIG.get("mount_prefix") if HTTP_CONFIG else None),
 )
 
-CORS_ALLOW_ORIGINS = env("CORS_ALLOW_ORIGINS", cast=CommaSeparatedStrings, default="*")
+ANY_ORIGIN = "*"
+CORS_ALLOW_ORIGINS = env(
+    "CORS_ALLOW_ORIGINS",
+    cast=CommaSeparatedStrings,
+    default=ANY_ORIGIN,
+)
 CORS_CONFIG = env(
     "CORS_CONFIG",
     cast=_parse.parse_schema(CorsConfig),
@@ -338,18 +470,43 @@ CORS_CONFIG = env(
     }
 }
 """
-if (
-    CORS_CONFIG is not None
-    and CORS_ALLOW_ORIGINS != "*"
-    and CORS_CONFIG.get("allow_origins") is None
-):
-    CORS_CONFIG["allow_origins"] = CORS_ALLOW_ORIGINS
+
+
+def _cors_settings(
+    cors_config: CorsConfig | None,
+    allow_origins: Sequence[str],
+) -> CorsConfig:
+    origins = list(allow_origins)
+    if cors_config is None:
+        return {
+            "allow_origins": origins,
+            "allow_credentials": ANY_ORIGIN not in origins,
+            "allow_methods": ["*"],
+            "allow_headers": ["*"],
+            "expose_headers": [
+                "x-pagination-total",
+                "x-pagination-next",
+                "content-location",
+                "location",
+            ],
+        }
+    keeps_its_own_origins = cors_config.get("allow_origins") is not None
+    wildcard_would_widen_regex = cors_config.get(
+        "allow_origin_regex",
+    ) is not None and origins == [ANY_ORIGIN]
+    if keeps_its_own_origins or wildcard_would_widen_regex:
+        return cors_config
+    return {**cors_config, "allow_origins": origins}
+
+
+CORS_SETTINGS = _cors_settings(CORS_CONFIG, CORS_ALLOW_ORIGINS)
 
 # queue
 
 BG_JOB_HEARTBEAT = 120  # seconds
-BG_JOB_INTERVAL = 30  # seconds
 BG_JOB_MAX_RETRIES = env("BG_JOB_MAX_RETRIES", cast=int, default=3)
+# Stops graphs that drain forever. The retry limit only applies to failures.
+BG_JOB_MAX_DRAINS = env("BG_JOB_MAX_DRAINS", cast=int, default=50)
 BG_JOB_ISOLATED_LOOPS = env("BG_JOB_ISOLATED_LOOPS", cast=bool, default=False)
 BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS = env(
     "BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS",
@@ -394,6 +551,35 @@ if THREAD_TTL is None and CHECKPOINTER_CONFIG is not None:
     THREAD_TTL = CHECKPOINTER_CONFIG.get("ttl")
 
 N_JOBS_PER_WORKER = env("N_JOBS_PER_WORKER", cast=int, default=10)
+
+
+class DispatchMode(StrEnum):
+    """How background runs are dispatched.
+
+    single-process: Python queue loop in the API process (default).
+    multi-process: Go executor manager claims runs and dispatches to Python executors.
+    """
+
+    SINGLE_PROCESS = "single-process"
+    MULTI_PROCESS = "multi-process"
+
+
+def _parse_dispatch_mode(value: str) -> DispatchMode:
+    try:
+        return DispatchMode(value)
+    except ValueError:
+        allowed = ", ".join(repr(mode.value) for mode in DispatchMode)
+        raise ValueError(
+            f"Invalid DISPATCH_MODE={value!r}; expected one of: {allowed}",
+        ) from None
+
+
+# Not in public docs: infrastructure dispatch mode
+DISPATCH_MODE: DispatchMode = env(
+    "DISPATCH_MODE",
+    cast=_parse_dispatch_mode,
+    default=DispatchMode.SINGLE_PROCESS,
+)
 BG_JOB_TIMEOUT_SECS = env("BG_JOB_TIMEOUT_SECS", cast=float, default=86400)
 STREAM_PUBLISH_RETRY_MAX_DURATION_SECS = env(
     "LSD_STREAM_PUBLISH_RETRY_MAX_DURATION_SECS",
@@ -423,14 +609,46 @@ STREAM_PUBLISH_RETRY_JITTER = env(
 
 FF_ASYNC_PUBLISH_QUEUE = env("FF_ASYNC_PUBLISH_QUEUE", cast=bool, default=False)
 FF_CRONS_ENABLED = env("FF_CRONS_ENABLED", cast=bool, default=True)
-FF_LOG_DROPPED_EVENTS = env("FF_LOG_DROPPED_EVENTS", cast=bool, default=False)
 FF_LOG_QUERY_AND_PARAMS = env("FF_LOG_QUERY_AND_PARAMS", cast=bool, default=False)
-# Not in public docs: internal feature flag
-FF_USE_REDIS_QUEUE = env("FF_USE_REDIS_QUEUE", cast=bool, default=True)
+# Opt-in handling of drained runs: the server's control signalling to the
+# graph and its handling of drained runs, together. On, a Postgres-backed
+# replica that is shutting down also drains its in-flight runs.
+# Off: no control is created or seeded, and GraphDrained lands in the
+# catch-all error branch.
+FF_RESUME_DRAINED_RUNS = env("FF_RESUME_DRAINED_RUNS", cast=bool, default=False)
+
+
+def _resolve_resume_drained_runs(
+    enabled: bool,
+    *,
+    is_postgres: bool,
+    langgraph_supported: bool,
+) -> bool:
+    # Only the Postgres runtime re-queues drained runs: on the in-memory
+    # runtime a drain still ends the run as an error, flag or not.
+    if not (enabled and is_postgres):
+        return False
+    if not langgraph_supported:
+        logger.warning(
+            "Ignoring FF_RESUME_DRAINED_RUNS=true: resuming drained runs "
+            "requires langgraph>=1.2.15, so drained runs end as errors.",
+            langgraph_version=langgraph_version,
+        )
+        return False
+    return True
+
+
+RESUME_DRAINED_RUNS = _resolve_resume_drained_runs(
+    FF_RESUME_DRAINED_RUNS,
+    is_postgres=IS_POSTGRES_BACKEND,
+    langgraph_supported=DRAIN_RESUME_SUPPORT,
+)
 
 
 # Internal flag intended for testing only
 CRON_SCHEDULER_SLEEP_TIME = env("CRON_SCHEDULER_SLEEP_TIME", cast=int, default=5)
+# Not in public docs: max due crons each scheduler claims per poll; <= 0 means no limit
+CRON_SCHEDULER_BATCH_SIZE = env("CRON_SCHEDULER_BATCH_SIZE", cast=int, default=-1)
 
 
 # auth
@@ -471,8 +689,19 @@ LANGGRAPH_ENCRYPTION = env(
     cast=_parse.parse_schema(EncryptionConfig),
     default=None,
 )
+# Not in public docs: populated by langgraph.json config, not set as env var directly
+LANGGRAPH_PRIORITY = env(
+    "LANGGRAPH_PRIORITY",
+    cast=_parse.parse_schema(PriorityConfig),
+    default=None,
+)
+# Whether the deployment has a priority callback, the one source of run priority levels.
+# Per-level queue stats and metric labels are reported only then, so a deployment without
+# one keeps its metrics as they were.
+PRIORITY_CALLBACK_CONFIGURED = bool(LANGGRAPH_PRIORITY)
 # Not in public docs: set by SaaS control plane, not user-configurable
 LANGSMITH_TENANT_ID = env("LANGSMITH_TENANT_ID", cast=str, default=None)
+LANGSMITH_HOST_PROJECT_ID = env("LANGSMITH_HOST_PROJECT_ID", cast=str, default=None)
 LANGSMITH_AUTH_VERIFY_TENANT_ID = env(
     "LANGSMITH_AUTH_VERIFY_TENANT_ID",
     cast=bool,
@@ -498,6 +727,13 @@ else:
         ),
     )
 
+
+def langsmith_api_url(path: str) -> str:
+    """Return the LangSmith API URL for a /v1 path, since self-hosted endpoints already end in /api/v1."""
+    base = (LANGSMITH_AUTH_ENDPOINT or "").rstrip("/")
+    return base + ("" if urlsplit(base).path.endswith("/api/v1") else "/v1") + path
+
+
 # Webhooks
 
 
@@ -513,8 +749,6 @@ WEBHOOKS_CONFIG = env(
 )
 
 # license
-
-LANGGRAPH_CLOUD_LICENSE_KEY = env("LANGGRAPH_CLOUD_LICENSE_KEY", cast=str, default="")
 
 # Products that are built on top of langgraph-api can be configured
 # to check for additional claims in the LangSmith license key. By default,
@@ -543,6 +777,28 @@ LANGSMITH_CONTROL_PLANE_API_KEY = env(
     "LANGSMITH_CONTROL_PLANE_API_KEY",
     cast=str,
     default=LANGSMITH_API_KEY,
+)
+# IAM role assumed through the AWS SDK's web identity variables; the API key must be bound to an agent.
+LANGSMITH_AWS_ROLE_ARN = env("LANGSMITH_AWS_ROLE_ARN", cast=str, default=None)
+# Entra app or managed identity reached through azure-identity's workload identity variables; both must be set.
+LANGSMITH_AZURE_CLIENT_ID = env("LANGSMITH_AZURE_CLIENT_ID", cast=str, default=None)
+LANGSMITH_AZURE_TENANT_ID = env("LANGSMITH_AZURE_TENANT_ID", cast=str, default=None)
+# Google workload identity provider (//iam.googleapis.com/... resource name), and an optional service account to impersonate.
+LANGSMITH_GCP_WORKLOAD_IDENTITY_PROVIDER = env(
+    "LANGSMITH_GCP_WORKLOAD_IDENTITY_PROVIDER",
+    cast=str,
+    default=None,
+)
+LANGSMITH_GCP_SERVICE_ACCOUNT = env(
+    "LANGSMITH_GCP_SERVICE_ACCOUNT",
+    cast=str,
+    default=None,
+)
+# Not in public docs: set by the SaaS control plane on deployments that prove their agent identity with a pod token.
+LANGSMITH_AGENT_AUTH_POD_TOKEN_PATH = env(
+    "LANGSMITH_AGENT_AUTH_POD_TOKEN_PATH",
+    cast=str,
+    default=None,
 )
 
 
@@ -631,6 +887,25 @@ METRIC_MAX_EMITTING_TIER = env(
     default=_METRIC_MAX_EMITTING_TIER_DEFAULT,
 )
 DATADOG_METRICS_ENABLED = bool(LSD_DD_API_KEY)
+# When true, the Prometheus scrape (/metrics) exposes ALL metrics, not just the
+# lsd_web_metric (Deployment-UI) set. Record-time tier filtering
+# (METRIC_MAX_EMITTING_TIER) still applies, so internal metrics must be within the
+# max emitting tier to be recorded at all.
+EXPOSE_INTERNAL_METRICS_PROMETHEUS = env(
+    "EXPOSE_INTERNAL_METRICS_PROMETHEUS",
+    cast=bool,
+    default=False,
+)
+
+# These are only set for internal agents (polly/insights/engine/etc..) deployed in byoc so we can fetch logs (see api/langgraph_api/self_hosted_logs.py)
+DATA_PLANE_ID: str | None = env("DATA_PLANE_ID", cast=str, default=None)
+DATA_PLANE_NAME: str | None = env("DATA_PLANE_NAME", cast=str, default=None)
+DATA_PLANE_ORG_ID: str | None = env("DATA_PLANE_ORG_ID", cast=str, default=None)
+DATA_PLANE_ORG_NAME: str | None = env("DATA_PLANE_ORG_NAME", cast=str, default=None)
+DATA_PLANE_JWT_SECRET: str | None = env("DATA_PLANE_JWT_SECRET", cast=str, default=None)
+BYOC_HOST = env("BYOC_HOST", cast=str, default="byoc")
+BYOC_ENV = env("BYOC_ENV", cast=str, default="byoc")
+
 LANGGRAPH_LOGS_ENDPOINT = env("LANGGRAPH_LOGS_ENDPOINT", cast=str, default=None)
 LANGGRAPH_LOGS_ENABLED = env("LANGGRAPH_LOGS_ENABLED", cast=bool, default=False)
 
@@ -652,7 +927,11 @@ FF_PROFILE_IMPORTS = env("FF_PROFILE_IMPORTS", cast=bool, default=False)
 
 JS_READY_TIMEOUT_SECS = env("LANGGRAPH_JS_READY_TIMEOUT_SECS", cast=int, default=120)
 
-SELF_HOSTED_OBSERVABILITY_SERVICE_NAME = "LGP_Self_Hosted"
+SELF_HOSTED_OBSERVABILITY_SERVICE_NAME = env(
+    "SELF_HOSTED_OBSERVABILITY_SERVICE_NAME",
+    cast=str,
+    default="LGP_Self_Hosted",
+)
 
 IS_QUEUE_ENTRYPOINT = False
 IS_EXECUTOR_ENTRYPOINT = False
@@ -673,13 +952,16 @@ traceblock.patch_requests()
 __all__ = [
     "AES_JSON_DISALLOWED_KEYS",
     "ALLOW_PRIVATE_NETWORK",
+    "ANY_ORIGIN",
     "API_VARIANT",
     "BG_JOB_HEARTBEAT",
-    "BG_JOB_INTERVAL",
     "BG_JOB_ISOLATED_LOOPS",
+    "BG_JOB_MAX_DRAINS",
     "BG_JOB_MAX_RETRIES",
     "BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS",
     "BG_JOB_TIMEOUT_SECS",
+    "BYOC_ENV",
+    "BYOC_HOST",
     "CHECKPOINTER_CONFIG",
     "CHECKPOINTER_POSTGRES_POOL_MIN_SIZE",
     "CHECKPOINTER_POSTGRES_POOL_TIMEOUT_SECONDS",
@@ -687,15 +969,24 @@ __all__ = [
     "CHECKPOINT_MAX_BATCH_SIZE",
     "CORS_ALLOW_ORIGINS",
     "CORS_CONFIG",
+    "CORS_SETTINGS",
+    "CRON_SCHEDULER_BATCH_SIZE",
     "CRON_SCHEDULER_SLEEP_TIME",
     "DATABASE_URI",
     "DATADOG_METRICS_ENABLED",
+    "DATA_PLANE_ID",
+    "DATA_PLANE_JWT_SECRET",
+    "DATA_PLANE_NAME",
+    "DATA_PLANE_ORG_ID",
+    "DATA_PLANE_ORG_NAME",
+    "DB_MIGRATION_BY_CORE_API",
+    "DISPATCH_MODE",
+    "EXPOSE_INTERNAL_METRICS_PROMETHEUS",
     "FF_CRONS_ENABLED",
-    "FF_LOG_DROPPED_EVENTS",
     "FF_LOG_QUERY_AND_PARAMS",
     "FF_PYSPY_PROFILING_ENABLED",
     "FF_PYSPY_PROFILING_MAX_DURATION_SECS",
-    "FF_USE_REDIS_QUEUE",
+    "FF_RESUME_DRAINED_RUNS",
     "GRPC_CLIENT_HTTP2_INITIAL_WINDOW_SIZE",
     "GRPC_CLIENT_MAX_RECV_MSG_BYTES",
     "GRPC_CLIENT_MAX_SEND_MSG_BYTES",
@@ -717,10 +1008,16 @@ __all__ = [
     "LANGGRAPH_METRICS_ENDPOINT",
     "LANGGRAPH_METRICS_EXPORT_INTERVAL_MS",
     "LANGGRAPH_POSTGRES_EXTENSIONS",
+    "LANGGRAPH_PRIORITY",
     "LANGSMITH_API_KEY",
     "LANGSMITH_AUTH_ENDPOINT",
     "LANGSMITH_AUTH_VERIFY_TENANT_ID",
+    "LANGSMITH_AWS_ROLE_ARN",
+    "LANGSMITH_AZURE_CLIENT_ID",
+    "LANGSMITH_AZURE_TENANT_ID",
     "LANGSMITH_CONTROL_PLANE_API_KEY",
+    "LANGSMITH_GCP_SERVICE_ACCOUNT",
+    "LANGSMITH_GCP_WORKLOAD_IDENTITY_PROVIDER",
     "LANGSMITH_TENANT_ID",
     "LSD_DD_API_KEY",
     "LSD_DD_ENDPOINT",
@@ -735,6 +1032,7 @@ __all__ = [
     "N_JOBS_PER_WORKER",
     "OTEL_ENABLED",
     "POSTGRES_POOL_MAX_SIZE",
+    "PRIORITY_CALLBACK_CONFIGURED",
     "PYTHON_GRPC_BIND_HOST",
     "PYTHON_GRPC_SERVER_ENABLED",
     "PYTHON_GRPC_SERVER_PORT",
@@ -745,6 +1043,7 @@ __all__ = [
     "REDIS_MAX_CONNECTIONS",
     "REDIS_URI",
     "RESUMABLE_STREAM_TTL_SECONDS",
+    "RESUME_DRAINED_RUNS",
     "RUN_STATS_CACHE_SECONDS",
     "SELF_HOSTED_OBSERVABILITY_SERVICE_NAME",
     "SERDE",
@@ -755,6 +1054,7 @@ __all__ = [
     "STREAM_PUBLISH_RETRY_JITTER",
     "STREAM_PUBLISH_RETRY_MAX_DURATION_SECS",
     "STREAM_PUBLISH_RETRY_MAX_INTERVAL_SECS",
+    "THREAD_HISTORY_MAX_STATE_BYTES",
     "THREAD_TTL",
     "TRACING",
     "UI_USE_BUNDLER",
@@ -767,6 +1067,7 @@ __all__ = [
     "AuthConfig",
     "CheckpointerConfig",
     "CorsConfig",
+    "DispatchMode",
     "HttpConfig",
     "SerdeConfig",
     "StoreConfig",

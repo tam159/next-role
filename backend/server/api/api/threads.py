@@ -1,25 +1,25 @@
-from typing import get_args
+import re
+from contextlib import aclosing
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, get_args
 
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 from starlette.routing import BaseRoute
 
-from server.api.encryption.middleware import (
-    decrypt_response,
-    decrypt_responses,
-    encrypt_request,
-)
+from server.api import config as lg_api_config
+from server.api.api.runs import parse_stream_mode_param
+from server.api.config import USE_CUSTOM_CHECKPOINTER
 from server.api.encryption.shared import (
-    using_aes_encryption,
-    using_custom_encryption,
+    using_encryption,
 )
-from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
+from server.api.feature_flags import (
+    IS_POSTGRES_OR_GRPC_BACKEND,
+    PREFER_GRPC_CHECKPOINTER,
+)
 from server.api.route import ApiRequest, ApiResponse, ApiRoute
-from server.api.schema import (
-    THREAD_ENCRYPTION_FIELDS,
-    THREAD_FIELDS,
-    ThreadStreamMode,
-)
+from server.api.schema import THREAD_FIELDS, THREAD_STATE_FIELDS, ThreadStreamMode
+from server.api.serde import Fragment, json_dumpb
 from server.api.sse import EventSourceResponse
 from server.api.state import state_snapshot_to_thread_state
 from server.api.utils import (
@@ -50,6 +50,11 @@ if IS_POSTGRES_OR_GRPC_BACKEND:
 else:
     from server.runtime.ops import Threads
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Mapping
+
+    from langgraph.types import StateSnapshot
+
 
 @retry_db
 async def create_thread(
@@ -60,15 +65,6 @@ async def create_thread(
     if thread_id := payload.get("thread_id"):
         validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
 
-    if IS_POSTGRES_OR_GRPC_BACKEND and using_custom_encryption():
-        effective_payload = payload
-    else:
-        effective_payload = await encrypt_request(
-            payload,
-            "thread",
-            ["metadata"],
-        )
-
     thread_id = thread_id or str(uuid7())
     supersteps = payload.get("supersteps")
 
@@ -76,17 +72,17 @@ async def create_thread(
         iter = await Threads.put(
             None,
             thread_id,
-            metadata=effective_payload.get("metadata") or {},
+            metadata=payload.get("metadata") or {},
             if_exists=payload.get("if_exists") or "raise",
             ttl=payload.get("ttl"),
         )
     else:
         # Need connection for inmem put or gRPC State.bulk
-        async with connect(supports_core_api=False) as conn:
+        async with connect(supports_core_api=PREFER_GRPC_CHECKPOINTER) as conn:
             iter = await Threads.put(
                 conn,
                 thread_id,
-                metadata=effective_payload.get("metadata") or {},
+                metadata=payload.get("metadata") or {},
                 if_exists=payload.get("if_exists") or "raise",
                 ttl=payload.get("ttl"),
             )
@@ -108,13 +104,48 @@ async def create_thread(
                     raise HTTPException(status_code=201, detail=detail) from e
 
     thread = await fetchone(iter, not_found_code=409)
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        thread = await decrypt_response(
-            thread,
-            "thread",
-            THREAD_ENCRYPTION_FIELDS,
-        )
     return ApiResponse(thread)
+
+
+def _raw_values_kwargs(raw_values: bool = True) -> dict[str, bool]:
+    """Have the gRPC ops relay thread values undecoded; in-memory ops always decode."""
+    return {"raw_values": raw_values} if IS_POSTGRES_OR_GRPC_BACKEND else {}
+
+
+def _exclude_metadata_kwargs(payload: dict) -> dict:
+    """Normalize `exclude_metadata` (object or list of objects) into ops kwargs."""
+    exclude_metadata = payload.get("exclude_metadata")
+    if exclude_metadata is None:
+        return {}
+    if isinstance(exclude_metadata, dict):
+        exclude_metadata = [exclude_metadata]
+    return {"exclude_metadata": exclude_metadata}
+
+
+_THREAD_TIME_RANGE_FIELDS = (
+    "created_after",
+    "created_before",
+    "state_updated_after",
+    "state_updated_before",
+)
+
+
+def _time_range_kwargs(payload: dict) -> dict:
+    """Parse ISO 8601 time-range bounds into ops kwargs. Naive values are UTC."""
+    kwargs = {}
+    for field in _THREAD_TIME_RANGE_FIELDS:
+        raw = payload.get(field)
+        if raw is None:
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except TypeError, ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid {field}: must be an ISO 8601 datetime",
+            ) from None
+        kwargs[field] = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return kwargs
 
 
 @retry_db
@@ -131,15 +162,11 @@ async def search_threads(
     raw_extract = payload.get("extract")
     extract = validate_extract(raw_extract) if raw_extract else None
 
-    # Encryption is handled in Python when we're NOT on the postgres/grpc
-    # backend, or when AES encryption is explicitly enabled.
-    needs_python_decryption = not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption()
-
-    # SQL-side extraction must also be skipped when custom encryption is
-    # active: the Go backend decrypts *after* the SQL query runs, so the
+    # SQL-side extraction must be skipped when encryption is active: the
+    # Go backend decrypts *after* the SQL query runs, so the
     # extraction expressions would operate on ciphertext.  We re-extract
     # in Python from the already-decrypted response instead.
-    needs_python_extract = needs_python_decryption or using_custom_encryption()
+    needs_python_extract = using_encryption()
 
     # When encryption is active and both select and extract are used, the
     # storage layer returns only the selected columns.  After decryption we
@@ -158,6 +185,7 @@ async def search_threads(
     # it would extract from ciphertext (wrong) and we'll redo it anyway.
     storage_extract = None if needs_python_extract else extract
 
+    filter_kwargs = {**_exclude_metadata_kwargs(payload), **_time_range_kwargs(payload)}
     async with connect() as conn:
         threads_iter, next_offset = await Threads.search(
             conn,
@@ -171,6 +199,9 @@ async def search_threads(
             sort_order=payload.get("sort_order"),
             select=storage_select,
             extract=storage_extract,
+            # Python-side extraction reads the values, so it needs them decoded.
+            **_raw_values_kwargs(not (extract and needs_python_extract)),
+            **filter_kwargs,
         )
     threads, response_headers = await get_pagination_headers(
         threads_iter,
@@ -178,29 +209,20 @@ async def search_threads(
         offset,
     )
 
-    if needs_python_decryption:
-        decrypted_threads = await decrypt_responses(
-            threads,
-            "thread",
-            THREAD_ENCRYPTION_FIELDS,
-        )
-    else:
-        decrypted_threads = threads
-
     # When SQL-side extraction was skipped (encryption active), extract
     # from the decrypted plaintext in Python.
     if extract and needs_python_extract:
-        for thread in decrypted_threads:
+        for thread in threads:
             thread["extracted"] = {
                 alias: extract_path_value(thread, path) for alias, path in extract.items()
             }
     # Strip columns that were added only for re-extraction.
     if extra_select_cols:
-        for thread in decrypted_threads:
+        for thread in threads:
             for col in extra_select_cols:
                 thread.pop(col, None)
 
-    return ApiResponse(decrypted_threads, headers=response_headers)
+    return ApiResponse(threads, headers=response_headers)
 
 
 @retry_db
@@ -209,12 +231,14 @@ async def count_threads(
 ):
     """Count threads."""
     payload = await request.json(ThreadCountRequest)
+    filter_kwargs = {**_exclude_metadata_kwargs(payload), **_time_range_kwargs(payload)}
     async with connect() as conn:
         count = await Threads.count(
             conn,
             status=payload.get("status"),
             values=payload.get("values"),
             metadata=payload.get("metadata"),
+            **filter_kwargs,
         )
     return ApiResponse(count)
 
@@ -227,16 +251,15 @@ async def get_thread_state(
     thread_id = request.path_params["thread_id"]
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     subgraphs = request.query_params.get("subgraphs") in ("true", "True")
-    async with connect(supports_core_api=False) as conn:
+    select = _validate_history_select(request.query_params.getlist("select"))
+    async with connect(supports_core_api=PREFER_GRPC_CHECKPOINTER) as conn:
         config = {
             "configurable": {
                 **get_configurable_headers(request.headers),
                 "thread_id": thread_id,
             },
         }
-        state = state_snapshot_to_thread_state(
-            await Threads.State.get(conn, config=config, subgraphs=subgraphs),
-        )
+        state = await _thread_state(conn, select, config=config, subgraphs=subgraphs)
     return ApiResponse(state)
 
 
@@ -248,7 +271,8 @@ async def get_thread_state_at_checkpoint(
     thread_id = request.path_params["thread_id"]
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     checkpoint_id = request.path_params["checkpoint_id"]
-    async with connect(supports_core_api=False) as conn:
+    select = _validate_history_select(request.query_params.getlist("select"))
+    async with connect(supports_core_api=PREFER_GRPC_CHECKPOINTER) as conn:
         config = {
             "configurable": {
                 **get_configurable_headers(request.headers),
@@ -256,12 +280,11 @@ async def get_thread_state_at_checkpoint(
                 "checkpoint_id": checkpoint_id,
             },
         }
-        state = state_snapshot_to_thread_state(
-            await Threads.State.get(
-                conn,
-                config=config,
-                subgraphs=request.query_params.get("subgraphs") in ("true", "True"),
-            ),
+        state = await _thread_state(
+            conn,
+            select,
+            config=config,
+            subgraphs=request.query_params.get("subgraphs") in ("true", "True"),
         )
     return ApiResponse(state)
 
@@ -274,7 +297,8 @@ async def get_thread_state_at_checkpoint_post(
     thread_id = request.path_params["thread_id"]
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     payload = await request.json(ThreadStateCheckpointRequest)
-    async with connect(supports_core_api=False) as conn:
+    select = _validate_history_select(payload.get("select"))
+    async with connect(supports_core_api=PREFER_GRPC_CHECKPOINTER) as conn:
         config = {
             "configurable": {
                 **payload["checkpoint"],
@@ -282,14 +306,25 @@ async def get_thread_state_at_checkpoint_post(
                 "thread_id": thread_id,
             },
         }
-        state = state_snapshot_to_thread_state(
-            await Threads.State.get(
-                conn,
-                config=config,
-                subgraphs=payload.get("subgraphs", False),
-            ),
+        state = await _thread_state(
+            conn,
+            select,
+            config=config,
+            subgraphs=payload.get("subgraphs", False),
         )
     return ApiResponse(state)
+
+
+async def _thread_state(
+    conn: Any,
+    select: list[str] | None,
+    **kwargs: Any,
+) -> "Mapping[str, Any]":
+    value_keys = _selected_value_keys(select)
+    if value_keys is not None:
+        kwargs["channels"] = value_keys
+    state = state_snapshot_to_thread_state(await Threads.State.get(conn, **kwargs))
+    return _project_thread_state(state, select, value_keys) if select else state
 
 
 @retry_db
@@ -312,7 +347,7 @@ async def update_thread_state(
         pass
     config["configurable"].update(get_configurable_headers(request.headers))
     config["configurable"]["thread_id"] = thread_id
-    async with connect(supports_core_api=False) as conn:
+    async with connect(supports_core_api=PREFER_GRPC_CHECKPOINTER) as conn:
         inserted = await Threads.State.post(
             conn,
             config,
@@ -335,6 +370,7 @@ async def get_thread_history(
     except ValueError:
         raise HTTPException(status_code=422, detail=f"Invalid limit {limit_}") from None
     before = request.query_params.get("before")
+    select = _validate_history_select(request.query_params.getlist("select"))
     config = {
         "configurable": {
             "thread_id": thread_id,
@@ -342,17 +378,7 @@ async def get_thread_history(
             **get_configurable_headers(request.headers),
         },
     }
-    async with connect(supports_core_api=False) as conn:
-        states = [
-            state_snapshot_to_thread_state(c)
-            for c in await Threads.State.list(
-                conn,
-                config=config,
-                limit=limit,
-                before=before,
-            )
-        ]
-    return ApiResponse(states)
+    return await _history_response(select, config=config, limit=limit, before=before)
 
 
 @retry_db
@@ -363,22 +389,143 @@ async def get_thread_history_post(
     thread_id = request.path_params["thread_id"]
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     payload = await request.json(ThreadStateSearch)
+    select = _validate_history_select(payload.get("select"))
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
     config["configurable"].update(payload.get("checkpoint", {}))
     config["configurable"].update(get_configurable_headers(request.headers))
     config["configurable"]["thread_id"] = thread_id
-    async with connect(supports_core_api=False) as conn:
-        states = [
-            state_snapshot_to_thread_state(c)
-            for c in await Threads.State.list(
+    return await _history_response(
+        select,
+        config=config,
+        limit=int(payload.get("limit") or 1),
+        before=payload.get("before"),
+        metadata=payload.get("metadata"),
+    )
+
+
+async def _history_response(select: list[str] | None, **kwargs: Any) -> ApiResponse:
+    budget = lg_api_config.THREAD_HISTORY_MAX_STATE_BYTES
+    async with connect(supports_core_api=PREFER_GRPC_CHECKPOINTER) as conn:
+        entries = await _serialize_history(
+            _history_states(
                 conn,
-                config=config,
-                limit=int(payload.get("limit") or 1),
-                before=payload.get("before"),
-                metadata=payload.get("metadata"),
+                incremental=bool(budget),
+                channels=_selected_value_keys(select),
+                **kwargs,
+            ),
+            budget=budget,
+            select=select,
+        )
+    return ApiResponse(entries)
+
+
+def _history_states(
+    conn: Any,
+    *,
+    incremental: bool,
+    channels: list[str] | None = None,
+    **kwargs: Any,
+) -> "AsyncIterator[StateSnapshot]":
+    if hasattr(Threads.State, "iterate"):
+        return Threads.State.iterate(
+            conn,
+            incremental=incremental,
+            channels=channels,
+            **kwargs,
+        )
+    # langgraph-runtime-inmem releases before ``iterate`` only have ``list``.
+    return _listed_history_states(conn, **kwargs)
+
+
+async def _listed_history_states(
+    conn: Any,
+    **kwargs: Any,
+) -> "AsyncIterator[StateSnapshot]":
+    for state in await Threads.State.list(conn, **kwargs):
+        yield state
+
+
+_SELECT_VALUES_KEY = re.compile(r"values\.[A-Za-z0-9_-]+")
+
+
+def _validate_history_select(select: list[str] | None) -> list[str] | None:
+    """Accept top-level state fields, and ``values.<key>`` for one key of the values."""
+    validate_select_columns(
+        [f for f in select or () if not _SELECT_VALUES_KEY.fullmatch(f)] or None,
+        THREAD_STATE_FIELDS,
+    )
+    return select or None
+
+
+def _selected_value_keys(select: list[str] | None) -> list[str] | None:
+    """State keys a state or history read returns, or None when it returns all."""
+    if not select or "values" in select:
+        return None
+    return [f.removeprefix("values.") for f in select if f.startswith("values.")]
+
+
+def _project_thread_state(
+    thread_state: "Mapping[str, Any]",
+    select: list[str],
+    value_keys: list[str] | None,
+) -> dict[str, Any]:
+    projected = {k: v for k, v in thread_state.items() if k in select}
+    values = thread_state.get("values")
+    if value_keys and isinstance(values, dict):
+        projected["values"] = {k: values[k] for k in value_keys if k in values}
+    return projected
+
+
+async def _serialize_history(
+    states: "AsyncIterator[StateSnapshot]",
+    *,
+    budget: int,
+    select: list[str] | None = None,
+) -> list[Fragment]:
+    """Serialize history entries until they reach ``budget`` bytes (0: no limit).
+
+    The newest entry is always returned. Each later entry is returned only if
+    the entries stay within the budget, and history stops at the first one
+    that does not. ``select`` keeps only the named fields of each entry, and
+    ``values.<key>`` keeps one key of the values. The budget counts each entry
+    as loaded, before projection, so state the checkpointer skipped isn't counted.
+    """
+    value_keys = _selected_value_keys(select)
+    entries: list[Fragment] = []
+    total_bytes = 1  # the response array's opening bracket
+    async with aclosing(states):
+        async for state in states:
+            thread_state = state_snapshot_to_thread_state(state)
+            entry = json_dumpb(
+                _project_thread_state(thread_state, select, value_keys) if select else thread_state,
             )
-        ]
-    return ApiResponse(states)
+            if budget:
+                # Count the loaded entry, plus a comma or the closing bracket.
+                total_bytes += 1 + (len(json_dumpb(thread_state)) if select else len(entry))
+            # Drop the decoded entry before the next checkpoint loads.
+            del state, thread_state
+            if budget and entries and total_bytes > budget:
+                break
+            entries.append(Fragment(entry))
+            if budget and total_bytes >= budget:
+                # Nothing more can fit, so don't load another checkpoint.
+                break
+    return entries
+
+
+@retry_db
+async def get_thread_storage(request: ApiRequest):
+    """Bytes a thread's checkpoints occupy, per table and per channel."""
+    thread_id = request.path_params["thread_id"]
+    validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
+    if USE_CUSTOM_CHECKPOINTER or not hasattr(Threads, "storage"):
+        raise HTTPException(
+            status_code=501,
+            detail="Checkpoint storage is only reported for the built-in checkpointer.",
+        )
+    async with connect() as conn:
+        storage = await Threads.storage(conn, thread_id)
+    return ApiResponse({"thread_id": thread_id, **storage})
 
 
 @retry_db
@@ -395,15 +542,14 @@ async def get_thread(
     include_ttl = "ttl" in include_fields
 
     async with connect() as conn:
-        thread = await Threads.get(conn, thread_id, include_ttl=include_ttl)
+        thread = await Threads.get(
+            conn,
+            thread_id,
+            include_ttl=include_ttl,
+            **_raw_values_kwargs(),
+        )
 
     thread_data = await fetchone(thread)
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        thread_data = await decrypt_response(
-            thread_data,
-            "thread",
-            THREAD_ENCRYPTION_FIELDS,
-        )
     return ApiResponse(thread_data)
 
 
@@ -416,22 +562,13 @@ async def patch_thread(
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     payload = await request.json(ThreadPatch)
 
-    if IS_POSTGRES_OR_GRPC_BACKEND and using_custom_encryption():
-        effective_payload = payload
-    else:
-        effective_payload = await encrypt_request(
-            payload,
-            "thread",
-            ["metadata"],
-        )
-
     return_minimal = request.headers.get("Prefer") == "return=minimal"
 
     async with connect() as conn:
         thread = await Threads.patch(
             conn,
             thread_id,
-            metadata=effective_payload.get("metadata") or {},
+            metadata=payload.get("metadata") or {},
             ttl=payload.get("ttl"),
             read_mask_paths=(["thread_id"] if return_minimal else None),
         )
@@ -441,12 +578,6 @@ async def patch_thread(
         return Response(status_code=204)
 
     thread_data = await fetchone(thread)
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        thread_data = await decrypt_response(
-            thread_data,
-            "thread",
-            THREAD_ENCRYPTION_FIELDS,
-        )
     return ApiResponse(thread_data)
 
 
@@ -455,8 +586,15 @@ async def delete_thread(request: ApiRequest):
     """Delete a thread by ID."""
     thread_id = request.path_params["thread_id"]
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
+    sync_checkpoint_delete = (
+        request.query_params.get("sync_checkpoint_delete", "").lower() == "true"
+    )
     async with connect() as conn:
-        tid = await Threads.delete(conn, thread_id)
+        tid = await Threads.delete(
+            conn,
+            thread_id,
+            sync_checkpoint_delete=sync_checkpoint_delete,
+        )
     await fetchone(tid)
     return Response(status_code=204)
 
@@ -486,6 +624,7 @@ async def prune_threads(request: ApiRequest):
     pruned_count = await Threads.prune(
         thread_ids=thread_ids,
         strategy=strategy,
+        sync_checkpoint_delete=payload.get("sync_checkpoint_delete", False),
     )
 
     return ApiResponse({"pruned_count": pruned_count})
@@ -498,12 +637,6 @@ async def copy_thread(request: ApiRequest):
         iter = await Threads.copy(conn, thread_id)
 
     thread_data = await fetchone(iter, not_found_code=409)
-    if not IS_POSTGRES_OR_GRPC_BACKEND or using_aes_encryption():
-        thread_data = await decrypt_response(
-            thread_data,
-            "thread",
-            THREAD_ENCRYPTION_FIELDS,
-        )
     return ApiResponse(thread_data)
 
 
@@ -512,38 +645,35 @@ async def join_thread_stream(request: ApiRequest):
     """Join a thread stream."""
     thread_id = request.path_params["thread_id"]
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
-    last_event_id = request.headers.get("last-event-id") or None
-    validate_stream_id(
-        last_event_id,
+    last_event_id = validate_stream_id(
+        request.headers.get("last-event-id") or None,
         "Invalid last-event-id: must be a valid Redis stream ID",
     )
 
-    # Parse stream_modes parameter - can be single string or comma-separated list
-    stream_modes_param = request.query_params.get("stream_modes")
-    if stream_modes_param:
-        if "," in stream_modes_param:
-            # Handle comma-separated list
-            stream_modes = [mode.strip() for mode in stream_modes_param.split(",")]
-        else:
-            # Handle single value
-            stream_modes = [stream_modes_param]
-        # Validate each mode
-        for mode in stream_modes:
-            if mode not in get_args(ThreadStreamMode):
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Invalid stream mode: {mode}",
-                )
-    else:
-        # Default to run_modes
-        stream_modes = ["run_modes"]
+    # The SDKs send ``stream_mode``: once per mode, or as one JSON array from
+    # JS SDKs before 1.12.
+    params = request.query_params
+    values = params.getlist("stream_modes") or params.getlist("stream_mode")
+    stream_modes = [
+        mode.strip()
+        for value in values
+        if value
+        for item in parse_stream_mode_param(value)
+        for mode in str(item).split(",")
+    ] or ["run_modes"]
+    for mode in stream_modes:
+        if mode not in get_args(ThreadStreamMode):
+            raise HTTPException(status_code=422, detail=f"Invalid stream mode: {mode}")
 
+    # Clients reconnect to Location as-is, so it keeps the request's query.
+    query = f"?{request.url.query}" if request.url.query else ""
     return EventSourceResponse(
         Threads.Stream.join(
             thread_id,
             last_event_id=last_event_id,
             stream_modes=stream_modes,
         ),
+        headers={"Location": f"/threads/{thread_id}/stream{query}"},
     )
 
 
@@ -556,6 +686,11 @@ threads_routes: list[BaseRoute] = [
     ApiRoute("/threads/{thread_id}", endpoint=patch_thread, methods=["PATCH"]),
     ApiRoute("/threads/{thread_id}", endpoint=delete_thread, methods=["DELETE"]),
     ApiRoute("/threads/{thread_id}/state", endpoint=get_thread_state, methods=["GET"]),
+    ApiRoute(
+        "/threads/{thread_id}/storage",
+        endpoint=get_thread_storage,
+        methods=["GET"],
+    ),
     ApiRoute(
         "/threads/{thread_id}/state",
         endpoint=update_thread_state,

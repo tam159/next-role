@@ -1,7 +1,8 @@
 """Checkpointer gRPC servicer implementation.
 
-This module implements the Checkpointer gRPC service, exposing the Python
-checkpointer implementation to the Go server.
+This permanent bridge lets Go persistence use configured custom Python
+checkpointers. It is separate from the removable built-in Python Postgres
+checkpointer.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from google.protobuf.empty_pb2 import Empty  # ty: ignore[unresolved-import]
 
 from server.api import _checkpointer as api_checkpointer
 from server.grpc_common.conversion.checkpoint import (
+    checkpoint_config_to_proto,
     checkpoint_from_proto,
     checkpoint_metadata_from_proto,
     checkpoint_tuple_to_proto,
@@ -24,7 +26,6 @@ from server.grpc_common.conversion.checkpoint import (
 from server.grpc_common.conversion.config import (
     config_from_proto,
     config_from_proto_optional,
-    config_to_proto,
 )
 from server.grpc_common.proto import checkpointer_pb2
 from server.grpc_common.proto.checkpointer_pb2_grpc import CheckpointerServicer
@@ -67,7 +68,7 @@ class CheckpointerServicerImpl(CheckpointerServicer):
                 metadata,
                 new_versions,
             )
-            next_config_pb = config_to_proto(next_config)
+            next_config_pb = checkpoint_config_to_proto(next_config)
             if next_config_pb is None:
                 return checkpointer_pb2.PutResponse()
             return checkpointer_pb2.PutResponse(next_config=next_config_pb)
@@ -250,3 +251,16 @@ class CheckpointerServicerImpl(CheckpointerServicer):
                 context.set_code(grpc.StatusCode.INTERNAL)
                 context.set_details(f"Checkpointer Prune failed: {e}")
             raise
+
+    async def GetDeltaChannelHistory(
+        self,
+        request: checkpointer_pb2.GetDeltaChannelHistoryRequest,
+        context: grpc_aio.ServicerContext,
+    ) -> checkpointer_pb2.GetDeltaChannelHistoryResponse:
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details(
+            "GetDeltaChannelHistory is not implemented by the Python checkpointer servicer",
+        )
+        raise NotImplementedError(
+            "GetDeltaChannelHistory not implemented by the Python checkpointer servicer",
+        )

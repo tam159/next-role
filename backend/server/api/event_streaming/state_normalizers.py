@@ -77,7 +77,7 @@ def _normalize_final_tool_call_args(value: Any) -> dict[str, Any]:
             return {"valid": True, "args": {}}
         try:
             return {"valid": True, "args": json.loads(value)}
-        except (json.JSONDecodeError, ValueError):
+        except json.JSONDecodeError, ValueError:
             return {"valid": False, "args": value}
     if value is None:
         return {"valid": True, "args": {}}
@@ -309,6 +309,14 @@ def _normalize_state_message(value: dict[str, Any]) -> dict[str, Any]:
         message["name"] = value["name"]
     if msg_type in ("ai", "human") and isinstance(value.get("example"), bool):
         message["example"] = value["example"]
+
+    # Preserve ``response_metadata`` when present. It is a first-class protocol
+    # message field, and HITL flows rely on it: an interrupt's card is carried
+    # on ``AIMessage.response_metadata`` (e.g. ``{"cards": ...}``) and the
+    # frontend pushes that message into state via ``respond(decision, update)``.
+    # We only forward a non-empty record to keep the common (empty) case minimal.
+    if _is_record(value.get("response_metadata")) and value["response_metadata"]:
+        message["response_metadata"] = value["response_metadata"]
 
     if msg_type == "tool":
         if isinstance(value.get("tool_call_id"), str):

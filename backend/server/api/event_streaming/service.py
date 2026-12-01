@@ -21,13 +21,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, cast, get_args
 from uuid import UUID, uuid4
 
 import orjson
 import structlog
 
+from server.api.command import INTERRUPT_ID_RE, keyed_by_interrupt_id
 from server.api.event_streaming.capabilities import (
     ProtocolV2Capabilities,
     ProtocolV2UnsupportedError,
@@ -42,8 +44,10 @@ from server.api.event_streaming.session import (
     _is_supported_channel,
 )
 from server.api.event_streaming.types import Subscription
-from server.api.feature_flags import FF_V2_EVENT_STREAMING
+from server.api.feature_flags import FF_V2_EVENT_STREAMING, PREFER_GRPC_CHECKPOINTER
 from server.api.schema import MultitaskStrategy
+from server.api.tracing_session import tracer_destination
+from server.api.validation import sanitize_reserved_keys
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -96,6 +100,26 @@ def validate_checkpoint_id_from_runnable_config(params: dict[str, Any]) -> str |
     return None
 
 
+def _langsmith_tracer_from_run_start(
+    params: dict[str, Any],
+) -> dict[str, Any] | None:
+    tracer = params.get("langsmith_tracer")
+    if tracer is None:
+        return None
+    if not _is_record(tracer):
+        raise ValueError("langsmith_tracer must be an object.")
+    unknown = tracer.keys() - {"project_name", "example_id", "address"}
+    if unknown:
+        raise ValueError(
+            f"langsmith_tracer has unsupported fields: {sorted(unknown)!r}.",
+        )
+    for key, value in tracer.items():
+        if key != "address" and not isinstance(value, str):
+            raise ValueError(f"langsmith_tracer.{key} must be a string.")
+    tracer_destination({"langsmith_tracer": tracer})
+    return dict(tracer)
+
+
 # Concurrency strategies accepted on ``run.start`` — the four values the
 # SDK's ``multitaskStrategy`` option can take, derived from the canonical
 # ``MultitaskStrategy`` literal so the two never drift.
@@ -106,22 +130,32 @@ DEFAULT_MULTITASK_STRATEGY = "enqueue"
 
 
 def _multitask_strategy_from_run_start(params: dict[str, Any]) -> str:
-    """Resolve the per-run ``multitaskStrategy`` from ``run.start`` params.
+    """Resolve the per-run multitask strategy from ``run.start`` params.
 
-    The SDK forwards the caller's ``multitaskStrategy`` on every
-    ``run.start`` (one of ``reject`` | ``rollback`` | ``interrupt`` |
-    ``enqueue``). Honor it when it is one of the recognized strategies,
-    otherwise fall back to ``DEFAULT_MULTITASK_STRATEGY`` (the legacy
-    stream-endpoint default). This mirrors the JS reference server's
+    ``multitask_strategy`` is the protocol's spelling; older JS SDKs send only
+    ``multitaskStrategy``, so that name still works. Honor one of the
+    recognized strategies (``reject`` | ``rollback`` | ``interrupt`` |
+    ``enqueue``), otherwise fall back to ``DEFAULT_MULTITASK_STRATEGY`` (the
+    legacy stream-endpoint default). This mirrors the JS reference server's
     lenient normalization so both behave identically.
     """
-    strategy = params.get("multitaskStrategy")
+    strategy = params.get("multitask_strategy", params.get("multitaskStrategy"))
     if isinstance(strategy, str) and strategy in VALID_MULTITASK_STRATEGIES:
         return strategy
     return DEFAULT_MULTITASK_STRATEGY
 
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+
+# ``set_joint_status`` commits interrupts after the stream event; gRPC can lag.
+_IN_FLIGHT_THREAD_STATUS = "busy"
+_INTERRUPT_SETTLE_TIMEOUT_SECONDS = 5.0
+_INTERRUPT_SETTLE_POLL_INTERVAL_SECONDS = 0.05
+
+
+class _AmbiguousResumeError(Exception):
+    """``run.start`` input would resume several pending interrupts at once."""
 
 
 # Protocol v2 commands this server implements. Anything outside this
@@ -148,6 +182,9 @@ class ThreadRunManager:
     One ``ThreadRunManager`` is created per connection (HTTP SSE stream or
     WebSocket). It is not shared across connections — each observer owns
     its own view of the thread's run stream.
+
+    ``replay_buffer=False`` keeps no per-run replay buffer, for connections
+    that never replay from it.
     """
 
     def __init__(
@@ -157,22 +194,28 @@ class ThreadRunManager:
         runs: Any,
         threads: Any,
         send_event: EventSink | None = None,
+        headers: Mapping[str, str] | None = None,
+        replay_buffer: bool = True,
     ) -> None:
         self._thread_id = thread_id
         self._runs = runs
         self._threads = threads
         self._send_event = send_event
+        self._headers = headers if headers is not None else {}
+        self._replay_buffer = replay_buffer
         self._session: EventStreamingSession | None = None
         self._current_run_id: str | None = None
         self._queued_events: list[dict[str, Any]] = []
         self._seq: int = 0
         self._thread_source_task: asyncio.Task[None] | None = None
         # Set by ``_consume_thread_stream`` when the background task
-        # exits — success, cancellation, or unexpected failure all
-        # transition this. Route handlers (SSE body_iter, WS watchdog)
-        # await this so a transient ``join_event_streaming`` failure can no
-        # longer leave the connection wedged with no events flowing.
+        # exits for any reason, including cancellation. Route handlers
+        # (SSE body_iter, WS watchdog) await this so a transient
+        # ``join_event_streaming`` failure can no longer leave the
+        # connection wedged with no events flowing.
         self._thread_stream_done: asyncio.Event = asyncio.Event()
+        # Set when the consumer stops for any reason other than cancellation.
+        self._thread_stream_failed: bool = False
         # WebSocket clients typically call ``subscription.subscribe``
         # before ``run.start`` — natural ordering since they want to
         # observe before firing. Buffer those subscriptions here and
@@ -197,6 +240,15 @@ class ThreadRunManager:
     @property
     def seq(self) -> int:
         return self._seq
+
+    @property
+    def thread_stream_failed(self) -> bool:
+        """Whether the thread-stream consumer stopped without being cancelled.
+
+        A thread stream has no natural end, so the consumer stopping on its
+        own, by raising or by its source finishing, means the read failed.
+        """
+        return self._thread_stream_failed
 
     async def attach_event_sink(self, send_event: EventSink) -> None:
         """Attach a live transport consumer and flush buffered events."""
@@ -234,7 +286,7 @@ class ThreadRunManager:
                 active=True,
             )
 
-    def start_thread_stream(self) -> None:
+    def start_thread_stream(self, *, auth_filters: Any = None) -> None:
         """Start consuming the thread-level stream for this connection.
 
         Always start from the beginning of the thread's event stream
@@ -249,14 +301,22 @@ class ThreadRunManager:
         produce output…". The SSE/WS sink applies the caller's ``since``
         as a seq filter on outbound events, and the SDK dedups by
         ``event_id``, so repeat observers don't see duplicates.
+
+        ``auth_filters`` is what the route's ``check_thread_stream_auth``
+        returned, passed on so the stream doesn't run the read handler again.
         """
         if self._thread_source_task is not None:
             return
         self._thread_source_task = asyncio.create_task(
-            self._consume_thread_stream(last_event_id="-"),
+            self._consume_thread_stream(last_event_id="-", auth_filters=auth_filters),
         )
 
-    async def _consume_thread_stream(self, *, last_event_id: str | None) -> None:
+    async def _consume_thread_stream(
+        self,
+        *,
+        last_event_id: str | None,
+        auth_filters: Any,
+    ) -> None:
         try:
             async for (
                 event,
@@ -267,6 +327,7 @@ class ThreadRunManager:
                 self._thread_id,
                 stream_modes=["run_modes", "lifecycle"],
                 last_event_id=last_event_id,
+                auth_filters=auth_filters,
             ):
                 if not run_id or run_id == "*":
                     continue
@@ -281,11 +342,18 @@ class ThreadRunManager:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._thread_stream_failed = True
             await logger.aexception(
                 "protocol thread stream failed",
                 thread_id=str(self._thread_id),
                 error=str(exc),
                 error_type=type(exc).__name__,
+            )
+        else:
+            self._thread_stream_failed = True
+            await logger.awarning(
+                "protocol thread stream ended unexpectedly",
+                thread_id=str(self._thread_id),
             )
         finally:
             # Wake up SSE body_iter / WS watchdog so the connection can
@@ -466,9 +534,15 @@ class ThreadRunManager:
         checkpoint_error = validate_checkpoint_id_from_runnable_config(params)
         if checkpoint_error is not None:
             return self._error(command.get("id"), "invalid_argument", checkpoint_error)
+        try:
+            _langsmith_tracer_from_run_start(params)
+        except ValueError as exc:
+            return self._error(command.get("id"), "invalid_argument", str(exc))
 
         try:
             run = await self._create_or_resume_run(assistant_id, params)
+        except _AmbiguousResumeError as exc:
+            return self._error(command.get("id"), "invalid_argument", str(exc))
         except ProtocolV2UnsupportedError as exc:
             return self._error(command.get("id"), "unsupported", str(exc))
         except Exception as exc:
@@ -508,9 +582,7 @@ class ThreadRunManager:
         optional ``namespace``) or a ``responses`` batch — a list of
         ``{interrupt_id, response, namespace?}`` objects. The batch form
         resumes several interrupts pending at the same checkpoint (e.g.
-        parallel tool-authorization prompts) in one command; sequential
-        single resumes cannot, since the first resume starts a run, leaving
-        the rest with no interrupted run to respond to. Both forms are part
+        parallel tool-authorization prompts) in one command. Both forms are part
         of the streaming protocol (``InputRespondParams`` =
         ``InputRespondOne / InputRespondMany``); the batch entries are read
         leniently to tolerate clients pinned to older bindings.
@@ -590,13 +662,11 @@ class ThreadRunManager:
         # this HTTP request (the stateless ``POST /commands`` transport) its
         # source task hasn't had a chance to emit ``input.requested`` yet —
         # ``_pending_interrupts`` is still empty. In that case, fall back to
-        # the thread-state check so we don't reject legitimate resumes with a
-        # fresh handle. The WebSocket path (long-lived session) hits the
-        # in-memory check and skips the DB round-trip.
+        # the thread-row check (``_collect_interrupt_ids_unless_busy``) so we
+        # don't reject legitimate resumes with a fresh handle.
         #
         # The thread-state fallback is fetched at most once per batch and
-        # cached in ``thread_state_ids``: a batch of N entries that all miss
-        # the session would otherwise issue N identical ``State.get`` calls.
+        # cached in ``thread_state_ids``.
         thread_state_ids: set[str] | None = None
         thread_state_fetched = False
         for interrupt_id, claimed_namespace, _ in entries:
@@ -616,26 +686,25 @@ class ThreadRunManager:
                         "Interrupt namespace does not match the pending interrupt.",
                     )
                 continue
-            # HTTP fallback: the bulk thread-state lookup only walks root
-            # tasks and surfaces interrupts by id (not namespace), so it
-            # cannot validate subgraph namespaces. Verify the interrupt
-            # exists on persisted state and trust the client-claimed
-            # namespace — the interrupt_id is a UUID, so the existence check
-            # alone is sufficient. (Without this, every HTTP ``input.respond``
-            # for a subgraph interrupt would 404.)
+            # HTTP fallback: the persisted lookup surfaces interrupts by id
+            # only, so trust the client-claimed namespace and validate by
+            # existence (the id is a namespace hash, so that's sufficient).
             if not thread_state_fetched:
-                thread_state_ids = await self._collect_thread_state_interrupt_ids()
+                thread_state_ids = await self._collect_interrupt_ids_unless_busy()
                 thread_state_fetched = True
-            if thread_state_ids is None or interrupt_id not in thread_state_ids:
+            # ``None`` means a run is in flight or the lookup failed. Then fail
+            # open for any id shaped like an interrupt id: the resume below is
+            # authoritative, so neither must masquerade as a missing interrupt.
+            if thread_state_ids is None:
+                rejected = not INTERRUPT_ID_RE.fullmatch(interrupt_id)
+            else:
+                rejected = interrupt_id not in thread_state_ids
+            if rejected:
                 return self._error(
                     command.get("id"),
                     "no_such_interrupt",
                     f"Unknown or already-consumed interrupt: {interrupt_id}",
                 )
-
-        # At this point we've confirmed every interrupt exists on the
-        # thread state (or was surfaced via the session). No need for a
-        # second ``_has_pending_interrupts`` round-trip.
 
         # Resolve the assistant from thread metadata. Run creation keeps
         # the thread's assistant_id current, avoiding a latest-run search
@@ -652,6 +721,13 @@ class ThreadRunManager:
         # map. ``_create_or_resume_run`` forwards it verbatim as
         # ``Command(resume=...)``, which resumes all targeted interrupts in
         # one run.
+        #
+        # ``update`` / ``goto`` are the optional state mutation and directed
+        # jump applied in the same superstep as the resume (HITL "push card
+        # into state + resume", or resume-and-redirect flows). They are folded
+        # into ``Command(resume, update, goto)`` by ``_create_or_resume_run``,
+        # so the resumed run produces a single checkpoint reflecting all of
+        # them. Run-level (not per-entry): one resumed run services the batch.
         resume_input = {interrupt_id: response for interrupt_id, _, response in entries}
         try:
             await self._create_or_resume_run(
@@ -659,8 +735,12 @@ class ThreadRunManager:
                 {
                     "assistant_id": assistant_id,
                     "input": resume_input,
+                    "force_resume": True,
+                    "update": params.get("update"),
+                    "goto": params.get("goto"),
                     "config": params.get("config"),
                     "metadata": params.get("metadata"),
+                    "strict_resume": params.get("strict_resume"),
                 },
             )
         except ProtocolV2UnsupportedError as exc:
@@ -705,9 +785,30 @@ class ThreadRunManager:
         if not capabilities.ok:
             raise ProtocolV2UnsupportedError(capabilities)
 
+        # Drop server-owned configurable and metadata keys before the run
+        # config is built, as the REST request parser does for its bodies.
+        sanitize_reserved_keys(params)
         config = params.get("config") if _is_record(params.get("config")) else {}
 
-        current_run = await self._fetch_current_run()
+        # The fork target arrives only via ``config.configurable.checkpoint_id``
+        # (the SDK folds its ergonomic ``forkFrom`` option into this field
+        # client-side, so there is a single way to provide it). Extract it
+        # here and map it onto the top-level ``checkpoint_id`` / ``checkpoint``
+        # fields of ``run_payload`` below: ``create_valid_run``, the shared
+        # run-creation path also used by the legacy REST run-create endpoints,
+        # reads the fork target from those fields (UUID-validating it and
+        # injecting it back into ``config.configurable``), so populating them is
+        # what makes the run replay from the requested checkpoint rather than
+        # the thread's latest state.
+        checkpoint_id = _checkpoint_id_from_run_start_config(params)
+
+        # Only a plain run.start needs the lookups below, which can wait seconds
+        # on a busy thread: ``input.respond`` checked its interrupts already and
+        # always resumes, and a fork starts a new run from its checkpoint
+        # whatever the thread's latest one waits on.
+        force_resume = params.get("force_resume")
+        infer_resume = not force_resume and checkpoint_id is None
+        current_run = await self._fetch_current_run() if infer_resume else None
 
         current_status = None
         if current_run is not None:
@@ -718,11 +819,24 @@ class ThreadRunManager:
             )
 
         has_interrupts = False
-        if params.get("input") is not None:
+        if params.get("input") is not None and infer_resume:
             has_interrupts = await self._has_pending_interrupts()
+        if has_interrupts and not keyed_by_interrupt_id(params["input"]):
+            # One answer can't say which of several pending interrupts it is
+            # for: langgraph fails the run, or picks one when they share a
+            # subgraph task. Only a paused thread's row is current, so a run in
+            # flight keeps resuming as before.
+            paused_on = await self._collect_interrupt_ids_unless_busy()
+            if paused_on is not None and len(paused_on) > 1:
+                raise _AmbiguousResumeError(
+                    f"run.start input can't say which of the {len(paused_on)} "
+                    "pending interrupts it answers; answer them with input.respond.",
+                )
 
         is_resume = params.get("input") is not None and (
-            (current_run is not None and current_status == "interrupted") or has_interrupts
+            force_resume
+            or (current_run is not None and current_status == "interrupted")
+            or has_interrupts
         )
 
         run_config: dict[str, Any] = {
@@ -734,22 +848,24 @@ class ThreadRunManager:
             },
         }
 
-        # The fork target arrives only via ``config.configurable.checkpoint_id``
-        # (the SDK folds its ergonomic ``forkFrom`` option into this field
-        # client-side, so there is a single way to provide it). Extract it
-        # here and map it onto the top-level ``checkpoint_id`` / ``checkpoint``
-        # fields of ``run_payload`` below: ``create_valid_run`` — the shared
-        # run-creation path also used by the legacy REST run-create endpoints —
-        # reads the fork target from those fields (UUID-validating it and
-        # injecting it back into ``config.configurable``), so populating them is
-        # what makes the run replay from the requested checkpoint rather than
-        # the thread's latest state.
-        checkpoint_id = _checkpoint_id_from_run_start_config(params)
-
         run_payload: dict[str, Any] = {
             "assistant_id": assistant_id,
             "input": None if is_resume else params.get("input"),
-            "command": {"resume": params["input"]} if is_resume else None,
+            # On resume, fold the optional state update / directed jump into the
+            # same ``Command`` as the resume value so the resumed run produces a
+            # single checkpoint (see ``server.api.command.map_cmd``). Only
+            # set on the ``input.respond`` path — ``run.start`` params carry no
+            # ``update`` / ``goto``, so ``.get`` returns ``None`` and the keys
+            # are omitted.
+            "command": (
+                {
+                    "resume": params["input"],
+                    **({"update": params["update"]} if params.get("update") is not None else {}),
+                    **({"goto": params["goto"]} if params.get("goto") is not None else {}),
+                }
+                if is_resume
+                else None
+            ),
             "config": run_config,
             "metadata": params.get("metadata"),
             "checkpoint_id": checkpoint_id,
@@ -772,8 +888,9 @@ class ThreadRunManager:
             # every run.start), falling back to ``enqueue`` — the legacy
             # stream-endpoint default — when omitted.
             "multitask_strategy": _multitask_strategy_from_run_start(params),
-            "langsmith_tracer": None,
+            "langsmith_tracer": _langsmith_tracer_from_run_start(params),
             "durability": None,
+            "strict_resume": params.get("strict_resume") is True,
         }
 
         run_id = make_uuid7()
@@ -783,7 +900,7 @@ class ThreadRunManager:
                     conn,
                     self._thread_id,
                     run_payload,
-                    {},
+                    self._headers,
                     run_id=run_id,
                 )
         except Exception:
@@ -826,19 +943,22 @@ class ThreadRunManager:
         session = EventStreamingSession(
             run_id=run_id,
             thread_id=thread_id,
-            initial_run=run
-            if _is_record(run)
-            else {
-                "run_id": run_id,
-                "thread_id": thread_id,
-                "assistant_id": getattr(run, "assistant_id", ""),
-                "status": getattr(run, "status", "pending"),
-                "kwargs": getattr(run, "kwargs", {}),
-            },
+            initial_run=(
+                run
+                if _is_record(run)
+                else {
+                    "run_id": run_id,
+                    "thread_id": thread_id,
+                    "assistant_id": getattr(run, "assistant_id", ""),
+                    "status": getattr(run, "status", "pending"),
+                    "kwargs": getattr(run, "kwargs", {}),
+                }
+            ),
             get_run=self._make_get_run(run_id, thread_id),
             get_thread_state=self._make_get_thread_state(thread_id),
             source=None,
             send=self._make_send(),
+            max_buffer_size=None if self._replay_buffer else 0,
         )
 
         self._session = session
@@ -919,11 +1039,11 @@ class ThreadRunManager:
         async def get_thread_state() -> dict[str, Any] | None:
             from server.runtime.database import connect  # noqa: PLC0415
 
-            # ``supports_core_api=False`` so the postgres backend yields a
-            # real connection. ``State.get`` uses the local checkpointer
-            # and needs a usable ``conn`` — the default flag yields None.
+            # When ``PREFER_GRPC_CHECKPOINTER`` is false the postgres backend
+            # yields a real connection for the Python checkpointer; when true
+            # it yields a no-op stand-in and checkpoint I/O goes through gRPC.
             try:
-                async with connect(supports_core_api=False) as conn:
+                async with connect(supports_core_api=PREFER_GRPC_CHECKPOINTER) as conn:
                     return await self._threads.State.get(
                         conn,
                         {"configurable": {"thread_id": thread_id}},
@@ -945,7 +1065,11 @@ class ThreadRunManager:
 
         try:
             async with connect() as conn:
-                result = await self._threads.get(conn, self._thread_id)
+                result = await self._threads.get(
+                    conn,
+                    self._thread_id,
+                    read_mask_paths=["metadata"],
+                )
                 thread = await anext(result) if hasattr(result, "__anext__") else result
         except Exception:
             return None
@@ -1014,56 +1138,50 @@ class ThreadRunManager:
         self,
         interrupt_id: str,
     ) -> list[str] | None:
-        """Existence check for ``interrupt_id`` in persisted thread state.
+        """Existence check for ``interrupt_id`` against persisted thread state.
 
-        Used as a fallback for ``input.respond`` on stateless HTTP
-        transports: the observer session was just attached and hasn't
-        yet processed the source event that would register the
-        interrupt in ``session._pending_interrupts``. The thread state
-        gRPC call gives the persisted view, which is authoritative once
-        the run has finished emitting.
+        Fallback for ``input.respond`` on stateless HTTP transports, where the
+        fresh session hasn't observed ``input.requested`` yet. Backed by the
+        durable thread-row map (see :meth:`_collect_persisted_interrupt_ids`).
 
-        Returns ``[]`` if the interrupt exists, or ``None`` if not.
-        Note: the return value is **not** the interrupt's actual
-        namespace — this fallback only walks root-level tasks (the
-        state shape doesn't reliably surface subgraph interrupts in
-        the ``tasks`` list), so subgraph interrupts come back as
-        ``[]`` even when their real namespace is e.g. ``["sub:1"]``.
-        Callers must not use the return value for namespace comparison;
-        treat ``[]`` as "interrupt found, namespace unknown" and trust
-        the client-claimed namespace.
+        Returns ``[]`` if the interrupt exists, else ``None``. The ``[]`` is a
+        sentinel, not a namespace — the map carries no namespace, so callers
+        must treat it as "found, namespace unknown" and trust the client claim.
         """
-        found = await self._collect_thread_state_interrupt_ids()
+        found = await self._collect_persisted_interrupt_ids()
         if found is None:
             return None
         return [] if interrupt_id in found else None
 
-    async def _collect_thread_state_interrupt_ids(self) -> set[str] | None:
-        """Fetch persisted thread state once and collect all interrupt ids.
+    async def _collect_persisted_interrupt_ids(self) -> set[str] | None:
+        """Collect interrupt ids from the durable thread-row ``interrupts`` map.
 
-        Bulk counterpart to ``_lookup_interrupt_in_thread_state`` for the
-        ``input.respond`` batch path: a single ``State.get`` round-trip is
-        shared across every entry in the batch instead of one DB call per
-        interrupt. Returns the set of interrupt ids present on the thread's
-        root tasks, or ``None`` if the state fetch failed (callers treat a
-        ``None`` result as "lookup unavailable", not "no interrupts").
+        ``Threads.set_status`` writes ``{task_id: [{id, value}, ...]}`` onto the
+        thread row atomically with the status whenever a run pauses. Reading it
+        is a plain row fetch (same ``connect()`` + ``Threads.get`` path as
+        :meth:`_get_thread_assistant_id`) — unlike ``Threads.State.get`` it does
+        not rebuild the graph, so it can't spuriously raise and reject a
+        legitimate resume, and it survives reconnects/redeploys.
 
-        Like the single lookup, this only walks root-level tasks — subgraph
-        interrupts surface by id but not by namespace.
+        Returns the set of interrupt ids (empty when none are pending), or
+        ``None`` if the fetch failed — callers treat ``None`` as "unavailable"
+        and fall open rather than fabricating ``no_such_interrupt``.
         """
+        thread = await self._fetch_thread_row()
+        return None if thread is None else self._interrupt_ids(thread)
+
+    async def _fetch_thread_row(self) -> dict[str, Any] | None:
+        """Return the row's status and interrupts, or ``None`` if the fetch failed."""
         from server.runtime.database import connect  # noqa: PLC0415
 
-        # ``supports_core_api=False`` so the postgres backend yields a
-        # real connection. The default (``True``) yields ``None`` because
-        # data ops normally go through the gRPC server — but ``State.get``
-        # uses the local checkpointer and needs a usable ``conn``.
         try:
-            async with connect(supports_core_api=False) as conn:
-                state = await self._threads.State.get(
+            async with connect() as conn:
+                result = await self._threads.get(
                     conn,
-                    {"configurable": {"thread_id": self._thread_id}},
-                    subgraphs=True,
+                    self._thread_id,
+                    read_mask_paths=["status", "interrupts"],
                 )
+                thread = await anext(result) if hasattr(result, "__anext__") else result
         except Exception as exc:
             logger.warning(
                 "interrupt_lookup_failed",
@@ -1072,64 +1190,87 @@ class ThreadRunManager:
                 error_type=type(exc).__name__,
             )
             return None
+        return thread if _is_record(thread) else {}
 
-        tasks = (state.get("tasks") if _is_record(state) else getattr(state, "tasks", None)) or ()
+    @staticmethod
+    def _interrupt_ids(thread: dict[str, Any]) -> set[str]:
+        interrupts_map = thread.get("interrupts")
+        if not _is_record(interrupts_map):
+            return set()
         found: set[str] = set()
-        for task in tasks:
-            interrupts = (
-                task.get("interrupts") if _is_record(task) else getattr(task, "interrupts", None)
-            )
-            if not isinstance(interrupts, (list, tuple)):
+        for entries in interrupts_map.values():
+            if not isinstance(entries, (list, tuple)):
                 continue
-            for entry in interrupts:
+            for entry in entries:
                 entry_id = entry.get("id") if _is_record(entry) else getattr(entry, "id", None)
                 if isinstance(entry_id, str):
                     found.add(entry_id)
         return found
 
-    async def _has_pending_interrupts(self) -> bool:
-        # Prefer the session's locally-tracked pending interrupts when
-        # one is bound: ``_emit_input_requested_events`` populates
-        # ``session._pending_interrupts`` the instant the interrupt
-        # surfaces via the event stream, so we don't have to round-trip
-        # to the Threads.State gRPC call (which can return stale data
-        # between the run completing and the state being persisted).
-        if self._session is not None and self._session._pending_interrupts:
-            return True
-
+    async def _fetch_thread_status(self) -> str | None:
+        """Return durable thread status, or ``None`` if unreadable."""
         from server.runtime.database import connect  # noqa: PLC0415
 
         try:
-            async with connect(supports_core_api=False) as conn:
-                state = await self._threads.State.get(
+            async with connect() as conn:
+                result = await self._threads.get(
                     conn,
-                    {"configurable": {"thread_id": self._thread_id}},
-                    subgraphs=True,
+                    self._thread_id,
+                    read_mask_paths=["status"],
                 )
-            # ``Threads.State.get`` returns ``langgraph.types.StateSnapshot``
-            # — a NamedTuple whose ``tasks`` is a tuple of ``PregelTask``s,
-            # each with an ``interrupts`` tuple. Treat both dicts (from
-            # JSON serialization) and NamedTuples uniformly so this works
-            # whether the caller went through REST → dict or gRPC →
-            # StateSnapshot.
-            tasks = (
-                state.get("tasks") if _is_record(state) else getattr(state, "tasks", None)
-            ) or ()
-            for t in tasks:
-                interrupts = (
-                    t.get("interrupts") if _is_record(t) else getattr(t, "interrupts", None)
-                )
-                if isinstance(interrupts, (list, tuple)) and len(interrupts) > 0:
-                    return True
-            return False
-        except Exception as exc:
-            logger.warning(
-                "has_pending_interrupts_failed",
-                thread_id=self._thread_id,
-                error=str(exc),
-                error_type=type(exc).__name__,
-            )
-            return False
+                thread = await anext(result) if hasattr(result, "__anext__") else result
+        except Exception:
+            return None
+        status = thread.get("status") if _is_record(thread) else None
+        return status if isinstance(status, str) else None
+
+    async def _collect_settled_interrupt_ids(self) -> set[str] | None:
+        """Persisted interrupt ids, polling while the thread is still ``busy``."""
+        ids = await self._collect_persisted_interrupt_ids()
+        if ids is None:
+            return None
+        if ids:
+            return ids
+        deadline = time.monotonic() + _INTERRUPT_SETTLE_TIMEOUT_SECONDS
+        while True:
+            status = await self._fetch_thread_status()
+            if status != _IN_FLIGHT_THREAD_STATUS:
+                return await self._collect_persisted_interrupt_ids()
+            if time.monotonic() >= deadline:
+                return set()
+            await asyncio.sleep(_INTERRUPT_SETTLE_POLL_INTERVAL_SECONDS)
+            ids = await self._collect_persisted_interrupt_ids()
+            if ids is None:
+                return None
+            if ids:
+                return ids
+
+    async def _collect_interrupt_ids_unless_busy(self) -> set[str] | None:
+        """Persisted interrupt ids, or ``None`` while a run is in flight.
+
+        Interrupts reach the row map only when their run ends, so while one
+        is in flight the map can't say which interrupts are pending: that run
+        may raise new ones or answer listed ones before it pauses. ``None``
+        makes ``input.respond`` fail open; the resume run queues behind the
+        in-flight one, and langgraph applies it, or ignores an id that is no
+        longer pending, once that run pauses. Status and map come from one
+        read, so a failed read can't pass for a thread that isn't busy.
+        """
+        thread = await self._fetch_thread_row()
+        if thread is None or thread.get("status") == _IN_FLIGHT_THREAD_STATUS:
+            return None
+        return self._interrupt_ids(thread)
+
+    async def _has_pending_interrupts(self) -> bool:
+        # Prefer the session's in-memory pending interrupts (populated the
+        # instant ``input.requested`` surfaces) to skip a DB round-trip;
+        # otherwise consult the durable thread-row map. A lookup failure
+        # (``None``) reads as "none pending" — ``run.start`` then falls back to
+        # the ``current_status == "interrupted"`` signal for resume-vs-start.
+        if self._session is not None and self._session._pending_interrupts:
+            return True
+        found = await self._collect_settled_interrupt_ids()
+        return bool(found)
 
     # ------------------------------------------------------------------
     # Command forwarding

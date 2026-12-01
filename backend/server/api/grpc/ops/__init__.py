@@ -18,7 +18,8 @@ from starlette.exceptions import HTTPException
 
 from server.api.auth.custom import handle_event as auth_handle_event
 from server.api.encryption.context import get_encryption_context
-from server.api.encryption.shared import using_custom_encryption
+from server.api.encryption.shared import using_encryption
+from server.api.errors import StreamCutError
 from server.api.serde import json_dumpb
 from server.api.utils import get_auth_ctx
 from server.grpc_common.proto import core_api_pb2 as pb
@@ -39,6 +40,7 @@ GRPC_STATUS_TO_HTTP_STATUS = {
     StatusCode.INVALID_ARGUMENT: HTTPStatus.UNPROCESSABLE_ENTITY,
     StatusCode.PERMISSION_DENIED: HTTPStatus.FORBIDDEN,
     StatusCode.UNAUTHENTICATED: HTTPStatus.UNAUTHORIZED,
+    StatusCode.RESOURCE_EXHAUSTED: HTTPStatus.TOO_MANY_REQUESTS,
 }
 
 
@@ -140,10 +142,9 @@ def build_encryption_context(model: str) -> enc_pb.EncryptionContext | None:
         model: The model type being operated on (e.g., "assistant", "thread", "run")
 
     Returns:
-        EncryptionContext proto message, or None if no encryption context is set
-        or if running against the inmem backend.
+        EncryptionContext proto message when encryption is configured.
     """
-    if not using_custom_encryption():
+    if not using_encryption():
         return None
 
     enc_ctx = enc_pb.EncryptionContext(model=model)
@@ -161,21 +162,24 @@ def build_encryption_context(model: str) -> enc_pb.EncryptionContext | None:
     return enc_ctx
 
 
+def encryption_context_from_proto(
+    enc_ctx: enc_pb.EncryptionContext | None,
+) -> dict[str, Any]:
+    """Decode EncryptionContext proto metadata into the dict set_encryption_context expects."""
+    encryption_context: dict[str, Any] = {}
+    if not enc_ctx or not enc_ctx.metadata:
+        return encryption_context
+    for key, value_bytes in enc_ctx.metadata.items():
+        try:
+            encryption_context[key] = orjson.loads(value_bytes)
+        except Exception:
+            encryption_context[key] = value_bytes
+    return encryption_context
+
+
 def extract_encryption_context(run_with_attempt: pb.RunWithAttempt) -> dict[str, Any]:
     """Extract the encryption context from a gRPC EncryptionContext proto message."""
-    # Extract encryption context if present
-    encryption_context = {}
-    if run_with_attempt.encryption_context and run_with_attempt.encryption_context.metadata:
-        for (
-            key,
-            value_bytes,
-        ) in run_with_attempt.encryption_context.metadata.items():
-            try:
-                encryption_context[key] = orjson.loads(value_bytes)
-            except Exception:
-                # If we can't decode, keep as bytes
-                encryption_context[key] = value_bytes
-    return encryption_context
+    return encryption_context_from_proto(run_with_attempt.encryption_context)
 
 
 def _handle_grpc_error(error: AioRpcError) -> None:
@@ -186,21 +190,35 @@ def _handle_grpc_error(error: AioRpcError) -> None:
     - A string. This we can return verbatim.
     Always return detail as a string here.
     """
+    if error.code() == StatusCode.ABORTED:
+        raise StreamCutError(error.details()) from error
     error_details = error.details()
+    retry_after_seconds = None
     if error_details is not None:
         try:
             details = orjson.loads(error_details)
-            error_details = orjson.dumps(details.get("message", "")).decode()
+            retry_after_seconds = details.get("retry_after_seconds")
+            message = details.get("message", "")
+            # A string message is the detail verbatim; only re-encode structured
+            # (non-string) messages as JSON.
+            error_details = message if isinstance(message, str) else orjson.dumps(message).decode()
         except orjson.JSONDecodeError:
             # error details is not json, so just retun it as is
             pass
 
+    status_code = GRPC_STATUS_TO_HTTP_STATUS.get(
+        error.code(),
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+    )
+    headers = None
+    if status_code == HTTPStatus.TOO_MANY_REQUESTS and retry_after_seconds:
+        # The Go core carries Retry-After as a structured integer (seconds).
+        headers = {"Retry-After": str(int(retry_after_seconds))}
+
     raise HTTPException(
-        status_code=GRPC_STATUS_TO_HTTP_STATUS.get(
-            error.code(),
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-        ),
+        status_code=status_code,
         detail=error_details,
+        headers=headers,
     )
 
 

@@ -4,6 +4,11 @@ import * as path from "node:path";
 import type { BaseStore, CompiledGraph, Graph } from "@langchain/langgraph";
 import type { BaseCheckpointSaver } from "@langchain/langgraph-checkpoint";
 import type { JSONSchema7 } from "json-schema";
+import { z } from "zod/v3";
+
+/** Supported LangGraph checkpoint persistence modes for one graph run. */
+export const DurabilitySchema = z.enum(["sync", "async", "exit"]);
+export type Durability = z.infer<typeof DurabilitySchema>;
 
 export interface GraphSchema {
   state: JSONSchema7 | undefined;
@@ -23,8 +28,22 @@ export type FactoryConfig = {
   checkpointer?: BaseCheckpointSaver<string | number>;
 };
 
+export const AccessContextSchema = z.enum([
+  "threads.create_run",
+  "threads.update",
+  "threads.read",
+  "assistants.read",
+]);
+export type AccessContext = z.infer<typeof AccessContextSchema>;
+
+export type FactoryRuntime = {
+  accessContext: AccessContext;
+  executionRuntime: { context: unknown } | null;
+};
+
 export type CompiledGraphFactory<T extends string> = (
   config: FactoryConfig,
+  runtime: FactoryRuntime,
 ) => Promise<CompiledGraph<T>>;
 
 export async function resolveGraph(
@@ -59,7 +78,10 @@ export async function resolveGraph(
   type GraphUnknown =
     | GraphLike
     | Promise<GraphLike>
-    | ((config: FactoryConfig) => GraphLike | Promise<GraphLike>)
+    | ((
+        config: FactoryConfig,
+        runtime: FactoryRuntime,
+      ) => GraphLike | Promise<GraphLike>)
     | undefined;
 
   const isGraph = (graph: GraphLike): graph is Graph<string> => {
@@ -102,8 +124,8 @@ export async function resolveGraph(
       };
 
       if (typeof graph === "function") {
-        return async (config: FactoryConfig) => {
-          const graphLike = await graph(config);
+        return async (config: FactoryConfig, runtime: FactoryRuntime) => {
+          const graphLike = await graph(config, runtime);
           return afterResolve(graphLike);
         };
       }

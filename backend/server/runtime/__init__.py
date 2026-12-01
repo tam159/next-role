@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import sys
+import types
 
 import structlog
 
@@ -22,7 +23,21 @@ except KeyError:
         " - inmem\n"
         " - postgres\n",
     ) from None
-if importlib.util.find_spec(RUNTIME_PACKAGE):
+
+from server.api.feature_flags import INMEM_USES_CORE  # noqa: E402
+
+if INMEM_USES_CORE:
+    # Go core persists everything; Python only runs graphs.
+    backend = types.SimpleNamespace(
+        checkpoint=importlib.import_module("server.api.runtime.checkpoint"),
+        database=importlib.import_module("server.api.runtime.database"),
+        encryption=importlib.import_module("server.api.runtime.encryption"),
+        ops=importlib.import_module("server.api.grpc.ops"),
+        routes=importlib.import_module("server.api.runtime.routes"),
+        store=importlib.import_module("server.api.runtime.store"),
+    )
+    logger.info("Using the in-memory runtime on Go core")
+elif importlib.util.find_spec(RUNTIME_PACKAGE):
     backend = importlib.import_module(RUNTIME_PACKAGE)
     logger.info(f"Using {RUNTIME_PACKAGE}")
 else:
@@ -43,5 +58,9 @@ for module_name in (
     "routes",
 ):
     mod = getattr(backend, module_name, None)
+    if mod is None and module_name in ("lifespan", "retry", "metrics"):
+        # The shared modules import the backend modules registered above.
+        mod = importlib.import_module("server.api.runtime." + module_name)
     if mod is not None:
+        globals()[module_name] = mod
         sys.modules["server.runtime." + module_name] = mod

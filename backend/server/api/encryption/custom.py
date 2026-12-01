@@ -9,9 +9,20 @@ from __future__ import annotations
 import functools
 import importlib.util
 import sys
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import structlog
+
+try:
+    from langgraph_sdk import DecryptResult
+except ImportError:  # minimum-deps image predates SDK re-encryption support
+
+    @dataclass
+    class DecryptResult:
+        plaintext: Any
+        replacement: Any | None = None
+
 
 from server.api import timing
 from server.api.config import LANGGRAPH_ENCRYPTION
@@ -27,10 +38,14 @@ if TYPE_CHECKING:
 
     from server.api.encryption.aes_json import AesEncryptionInstance
 
-ModelType = Literal["run", "thread", "assistant", "cron", "checkpoint"]
+ModelType = Literal["run", "thread", "assistant", "cron", "checkpoint", "store"]
 SUPPORTED_ENCRYPTION_MODELS: frozenset[str] = frozenset(get_args(ModelType))
 
 logger = structlog.stdlib.get_logger(__name__)
+
+
+def normalize_decrypt_result(result: Any) -> DecryptResult:
+    return result if isinstance(result, DecryptResult) else DecryptResult(result)
 
 
 @functools.lru_cache(maxsize=1)
@@ -232,7 +247,12 @@ class JsonEncryptionWrapper:
 
         return encryptor
 
-    def get_json_decryptor(self, model_type: ModelType) -> JsonDecryptor:
+    def get_json_decryptor(
+        self,
+        model_type: ModelType,
+        *,
+        with_replacement: bool = False,
+    ) -> JsonDecryptor:
         """Return an async decryptor that routes based on encryption type.
 
         The decryptor routes based on __encryption_context__ marker:
@@ -254,6 +274,7 @@ class JsonEncryptionWrapper:
         )
 
         custom_decryptor = self._custom.get_json_decryptor(model_type)
+        custom_encryptor = self.get_json_encryptor(model_type)
 
         async def decryptor(ctx: Any, data: dict[str, Any]) -> dict[str, Any]:
             # No marker → plaintext passthrough
@@ -270,7 +291,18 @@ class JsonEncryptionWrapper:
                         f"for {model_type}",
                     )
                 aes_decryptor = self._aes.get_json_decryptor(model_type)
-                return await aes_decryptor(ctx, data)
+                plaintext = await aes_decryptor(ctx, data)
+                if with_replacement and custom_encryptor is not None:
+                    try:
+                        replacement = await custom_encryptor(ctx, plaintext)
+                    except Exception:
+                        await logger.aexception(
+                            "Failed to create AES-to-custom replacement",
+                            model=model_type,
+                        )
+                        replacement = None
+                    return DecryptResult(plaintext, replacement)
+                return plaintext
 
             # Custom marker → use custom decryptor
             if custom_decryptor is None:
@@ -287,15 +319,20 @@ class JsonEncryptionWrapper:
 
             # Strip marker and decrypt
             data = strip_encryption_metadata(data)
-            decrypted = await custom_decryptor(ctx, data)
-            return strip_encryption_metadata(decrypted)
+            decrypted = normalize_decrypt_result(await custom_decryptor(ctx, data))
+            plaintext = strip_encryption_metadata(decrypted.plaintext)
+            replacement = decrypted.replacement
+            if replacement is not None:
+                try:
+                    replacement = dict(replacement)
+                    replacement[ENCRYPTION_CONTEXT_KEY] = context_dict
+                except TypeError, ValueError:
+                    await logger.aerror(
+                        "Ignoring invalid re-encryption replacement",
+                        model=model_type,
+                    )
+                    replacement = None
+            result = DecryptResult(plaintext, replacement)
+            return result if with_replacement else result.plaintext
 
         return decryptor
-
-    @property
-    def has_aes(self) -> bool:
-        return self._aes is not None
-
-    @property
-    def has_custom(self) -> bool:
-        return self._custom is not None

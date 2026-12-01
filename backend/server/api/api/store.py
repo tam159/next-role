@@ -5,14 +5,19 @@ from starlette.responses import Response
 from starlette.routing import BaseRoute
 
 from server.api.auth.custom import handle_event as _handle_event
-from server.api.encryption.middleware import (
-    decrypt_response,
-    decrypt_responses,
-    encrypt_request,
-)
 from server.api.route import ApiRequest, ApiResponse, ApiRoute
-from server.api.schema import STORE_ENCRYPTION_FIELDS
-from server.api.store import get_store
+from server.api.store import (
+    get_item as get_stored_item,
+)
+from server.api.store import (
+    get_store,
+)
+from server.api.store import (
+    put_item as put_stored_item,
+)
+from server.api.store import (
+    search_items as search_stored_items,
+)
 from server.api.utils import get_auth_ctx
 from server.api.validation import (
     StoreDeleteRequest,
@@ -23,23 +28,39 @@ from server.api.validation import (
 from server.runtime.retry import retry_db
 
 
-def _validate_namespace(namespace: tuple[str, ...]) -> Response | None:
+def _validate_namespace(namespace: Any) -> Response | None:
+    if not isinstance(namespace, list | tuple):
+        return _rejected_namespace("Namespace must be a list of labels")
     for label in namespace:
-        if not label or "." in label:
-            return Response(
-                status_code=422,
-                content=f"Namespace labels cannot be empty or contain periods. Received: {namespace}",
+        if not isinstance(label, str) or not label or "." in label:
+            return _rejected_namespace(
+                f"Namespace label {label!r} must be a non-empty string without periods",
             )
+    return None
+
+
+def _validate_optional_namespace(namespace: Any) -> Response | None:
+    return None if namespace is None else _validate_namespace(namespace)
+
+
+def _as_namespace(
+    namespace: list[str] | tuple[str, ...] | None,
+) -> tuple[str, ...] | None:
+    return None if namespace is None else tuple(namespace)
+
+
+def _rejected_namespace(detail: str) -> Response:
+    return Response(status_code=422, content=detail)
 
 
 async def handle_event(
     action: str,
     value: Any,
-) -> None:
+) -> Auth.types.FilterType | None:
     ctx = get_auth_ctx()
     if not ctx:
-        return
-    await _handle_event(
+        return None
+    return await _handle_event(
         Auth.types.AuthContext(
             user=ctx.user,
             permissions=ctx.permissions,
@@ -54,20 +75,25 @@ async def handle_event(
 async def put_item(request: ApiRequest):
     """Store or update an item."""
     payload = await request.json(StorePutRequest)
-    payload = await encrypt_request(payload, "store", STORE_ENCRYPTION_FIELDS)
     namespace = tuple(payload["namespace"]) if payload.get("namespace") else ()
     if err := _validate_namespace(namespace):
         return err
+    ttl = payload.get("ttl")
+    if "ttl" not in payload:
+        store = await get_store()
+        ttl = (store.ttl_config or {}).get("default_ttl")
     handler_payload: dict[str, Any] = {
         "namespace": namespace,
         "key": payload["key"],
         "value": payload["value"],
         "index": payload.get("index"),
-        "ttl": payload.get("ttl"),
+        "ttl": ttl,
     }
     await handle_event("put", handler_payload)
-    await (await get_store()).aput(
-        handler_payload["namespace"],
+    if err := _validate_namespace(handler_payload["namespace"]):
+        return err
+    await put_stored_item(
+        tuple(handler_payload["namespace"]),
         handler_payload["key"],
         handler_payload["value"],
         index=handler_payload["index"],
@@ -92,16 +118,16 @@ async def get_item(request: ApiRequest):
         "refresh_ttl": refresh_ttl_raw.lower() == "true" if refresh_ttl_raw is not None else None,
     }
     await handle_event("get", handler_payload)
-    result = await (await get_store()).aget(
-        handler_payload["namespace"],
+    if err := _validate_namespace(handler_payload["namespace"]):
+        return err
+    result = await get_stored_item(
+        tuple(handler_payload["namespace"]),
         handler_payload["key"],
         refresh_ttl=handler_payload["refresh_ttl"],
     )
     if result is None:
         return ApiResponse(None)
-    return ApiResponse(
-        await decrypt_response(result.dict(), "store", STORE_ENCRYPTION_FIELDS),
-    )
+    return ApiResponse(result)
 
 
 @retry_db
@@ -116,8 +142,10 @@ async def delete_item(request: ApiRequest):
         "key": payload["key"],
     }
     await handle_event("delete", handler_payload)
+    if err := _validate_namespace(handler_payload["namespace"]):
+        return err
     await (await get_store()).adelete(
-        handler_payload["namespace"],
+        tuple(handler_payload["namespace"]),
         handler_payload["key"],
     )
     return Response(status_code=204)
@@ -142,24 +170,24 @@ async def search_items(request: ApiRequest):
         "query": query,
         "refresh_ttl": payload.get("refresh_ttl"),
     }
-    await handle_event("search", handler_payload)
-    items = await (await get_store()).asearch(
-        handler_payload["namespace"],
+    auth_filter = await handle_event("search", handler_payload)
+    if err := _validate_namespace(handler_payload["namespace"]):
+        return err
+    if auth_filter:
+        existing = handler_payload.get("filter")
+        if existing:
+            handler_payload["filter"] = {"$and": [existing, auth_filter]}
+        else:
+            handler_payload["filter"] = auth_filter
+    items = await search_stored_items(
+        tuple(handler_payload["namespace"]),
         filter=handler_payload["filter"],
         limit=handler_payload["limit"],
         offset=handler_payload["offset"],
         query=handler_payload["query"],
         refresh_ttl=handler_payload["refresh_ttl"],
     )
-    return ApiResponse(
-        {
-            "items": await decrypt_responses(
-                [item.dict() for item in items],
-                "store",
-                STORE_ENCRYPTION_FIELDS,
-            ),
-        },
-    )
+    return ApiResponse({"items": items})
 
 
 @retry_db
@@ -168,10 +196,9 @@ async def list_namespaces(request: ApiRequest):
     payload = await request.json(StoreListNamespacesRequest)
     prefix = tuple(payload["prefix"]) if payload.get("prefix") else None
     suffix = tuple(payload["suffix"]) if payload.get("suffix") else None
-    err = None
-    if prefix and (err := _validate_namespace(prefix)):
+    if err := _validate_optional_namespace(prefix):
         return err
-    if suffix and (err := _validate_namespace(suffix)):
+    if err := _validate_optional_namespace(suffix):
         return err
     max_depth = payload.get("max_depth")
     limit = payload.get("limit", 100)
@@ -184,9 +211,12 @@ async def list_namespaces(request: ApiRequest):
         "offset": offset,
     }
     await handle_event("list_namespaces", handler_payload)
+    for candidate in (handler_payload["namespace"], handler_payload["suffix"]):
+        if err := _validate_optional_namespace(candidate):
+            return err
     result = await (await get_store()).alist_namespaces(
-        prefix=handler_payload["namespace"],
-        suffix=handler_payload["suffix"],
+        prefix=_as_namespace(handler_payload["namespace"]),
+        suffix=_as_namespace(handler_payload["suffix"]),
         max_depth=handler_payload["max_depth"],
         limit=handler_payload["limit"],
         offset=handler_payload["offset"],

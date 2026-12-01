@@ -1,7 +1,7 @@
 from typing_extensions import TypedDict
 
 from server.api import config
-from server.runtime_postgres import queue
+from server.api.runtime import queue
 
 
 class WorkerMetrics(TypedDict):

@@ -13,13 +13,14 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 import structlog
+from google.protobuf import field_mask_pb2
 from google.protobuf.empty_pb2 import Empty  # ty: ignore[unresolved-import]
 from grpc import StatusCode
 from grpc.aio import EOF, AioRpcError
 from langgraph_sdk import Auth
 from starlette.exceptions import HTTPException
 
-from server.api.asyncio import ValueEvent
+from server.api.asyncio import ValueEvent, create_task
 from server.api.auth.custom import handle_event as auth_handle_event
 from server.api.config import (
     STREAM_PUBLISH_RETRY_BACKOFF_FACTOR,
@@ -28,6 +29,7 @@ from server.api.config import (
     STREAM_PUBLISH_RETRY_MAX_DURATION_SECS,
     STREAM_PUBLISH_RETRY_MAX_INTERVAL_SECS,
 )
+from server.api.drain import GraphDrained
 from server.api.errors import UserInterrupt, UserRollback
 from server.api.graph import SYSTEM_ASSISTANT_IDS
 from server.api.grpc.client import get_shared_client
@@ -42,12 +44,17 @@ from server.api.grpc.ops import (
     grpc_error_guard,
     transform_grpc_error_event,
 )
+from server.api.priority_settings import (
+    assign_priority_settings,
+    get_priority_callback,
+)
 from server.api.serde import (
     json_dumpb,
     json_dumpb_optional,
     json_loads_optional,
 )
 from server.api.utils import get_auth_ctx
+from server.api.utils.cache import LRUCache
 from server.grpc_common.conversion.config import config_from_proto
 from server.grpc_common.proto import (
     core_api_pb2 as pb,
@@ -70,7 +77,10 @@ from server.grpc_common.proto import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
+    from datetime import datetime
 
+    from server.api.grpc.client import GrpcClient
+    from server.api.priority_settings import PriorityCallback
     from server.api.schema import (
         IfNotExists,
         MetadataInput,
@@ -78,6 +88,7 @@ if TYPE_CHECKING:
         PoolStats,
         QueueStats,
         Run,
+        RunCancelProgress,
         RunSelectField,
         RunStatus,
     )
@@ -97,6 +108,27 @@ RUN_STATUS_TO_PB = {
 }
 
 RUN_STATUS_FROM_PB = {v: k for k, v in RUN_STATUS_TO_PB.items()}
+
+# Threads this process has seen with priority settings. Settings never change once written,
+# so a run on one of these threads needs no read before its create. A deleted thread's id
+# can come back as a thread without settings: deletes in this process clear their entries,
+# and entries expire so the rest (other replicas, core's TTL sweep, a run that read the
+# thread before its delete) age out.
+_THREADS_WITH_PRIORITY_SETTINGS: LRUCache[bool] = LRUCache(max_size=10_000, ttl=5 * 60)
+
+
+async def forget_deleted_thread(thread_id: str) -> None:
+    """Clears a deleted thread, by its canonical id, from the threads with settings."""
+    # LRUCache has no delete: rewritten with a zero TTL, the entry expires at its next read.
+    # A thread this process never cached gets no entry, which would push out a live one.
+    if await _THREADS_WITH_PRIORITY_SETTINGS.get(thread_id):
+        _THREADS_WITH_PRIORITY_SETTINGS.set(thread_id, True, ttl=0)
+
+
+def forget_all_threads() -> None:
+    """Clears the threads with settings, for a delete whose thread ids core doesn't return."""
+    _THREADS_WITH_PRIORITY_SETTINGS.clear()
+
 
 CANCEL_STATUS_TO_PB = {
     "pending": pb.CancelRunStatus.CANCEL_RUN_STATUS_PENDING,
@@ -249,6 +281,8 @@ class GrpcStreamHandler:
         ignore_run_not_found: bool = False,
         cancel_on_disconnect: bool = False,
         last_event_id: str | None = None,
+        namespaces: list[str] | None = None,
+        checkpoint_id: str | None = None,
     ):
         """Send JoinRunRequest and yield events.
 
@@ -268,6 +302,10 @@ class GrpcStreamHandler:
             join_kwargs["stream_modes"] = stream_modes
         if last_event_id is not None:
             join_kwargs["last_event_id"] = last_event_id
+        if namespaces:
+            join_kwargs["namespaces"] = namespaces
+        if checkpoint_id is not None:
+            join_kwargs["checkpoint_id"] = checkpoint_id
 
         # Send JoinRunRequest
         join_msg = pb.StreamRunClientMessage(join=pb.JoinRunRequest(**join_kwargs))
@@ -314,6 +352,48 @@ class GrpcStreamHandler:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         await self.close()
+
+
+async def _cancel_dropped_join(
+    run_id: UUID,
+    thread_id: UUID,
+    ctx: Any,
+    filters: list[pb.AuthFilter] | None,
+) -> None:
+    try:
+        async with asyncio.timeout(10):
+            # Same filters and reason as the core's own cancel when a joined stream drops.
+            # No filters means the drop interrupted the stream's own read check.
+            if filters is None:
+                filters = await Runs.Stream.handle_event(
+                    ctx,
+                    "read",
+                    Auth.types.ThreadsRead(run_id=run_id, thread_id=thread_id),
+                )
+            client = await get_shared_client()
+            try:
+                await client.runs.Cancel(
+                    pb.CancelRunRequest(
+                        filters=filters,
+                        action=enum_cancel_run_action.interrupt,
+                        reason="client disconnected from the run stream (on_disconnect=cancel)",
+                        run_ids=pb.CancelRunIdsTarget(
+                            thread_id=pb.UUID(value=str(thread_id)),
+                            run_ids=[pb.UUID(value=str(run_id))],
+                        ),
+                    ),
+                )
+            except AioRpcError as e:
+                if e.code() != StatusCode.NOT_FOUND:
+                    raise
+    except TimeoutError:
+        await logger.awarning(
+            "Timed out trying to cancel run on disconnect; investigate whether the run is still running",
+            run_id=run_id,
+            thread_id=thread_id,
+            timeout_seconds=10,
+        )
+        raise
 
 
 def _map_multitask_strategy(
@@ -377,6 +457,11 @@ def proto_to_run(proto_run: pb.Run) -> Run:
         "multitask_strategy": MULTITASK_STRATEGY_FROM_PB.get(
             proto_run.multitask_strategy,
         ),
+        "langsmith_session_name": proto_run.langsmith_session_name
+        if proto_run.HasField("langsmith_session_name")
+        else None,
+        "cancel_reason": proto_run.cancel_reason if proto_run.HasField("cancel_reason") else None,
+        "priority": proto_run.priority,
     }
 
 
@@ -410,6 +495,8 @@ def _proto_kwargs_to_dict(kwargs: pb.RunKwargs) -> dict:
         else True,
         "durability": kwargs.durability if kwargs.HasField("durability") else None,
     }
+    if kwargs.HasField("strict_resume") and kwargs.strict_resume:
+        result["strict_resume"] = True
     return result
 
 
@@ -420,6 +507,102 @@ def _filter_run_fields(run: Run, select: list[RunSelectField] | None) -> dict[st
     if not select:
         return run
     return {field: run[field] for field in select if field in run}
+
+
+def _thread_metadata_after_run(
+    stored: dict | None,
+    assistant: pb.Assistant,
+    metadata: dict,
+    kwargs: dict,
+) -> dict:
+    """The thread's metadata as the run leaves it. stored is the thread's metadata, or
+    None when the run creates the thread.
+
+    This copies core's mergeThreadMetadata (core/internal/persistence/repos/runs_repo.go),
+    which builds the same map inside the create. The priority callback runs before the
+    create, so the map is built here too. Change both together: if they differ, the
+    callback sets a thread's priority from metadata the thread doesn't hold. Order
+    matters: on a new thread the config's metadata wins over the run's, and the ids win
+    over both.
+    """
+    ids = {"graph_id": assistant.graph_id, "assistant_id": assistant.assistant_id}
+    if stored is not None:
+        return {**stored, **ids}
+    config_metadata = (kwargs.get("config") or {}).get("metadata") or {}
+    return {**ids, **metadata, **config_metadata, **ids}
+
+
+async def _priority_settings_for_first_run(
+    client: GrpcClient,
+    callback: PriorityCallback,
+    *,
+    thread_id: UUID | None,
+    if_not_exists: IfNotExists,
+    assistant_id: UUID,
+    thread_filters: list[pb.AuthFilter] | None,
+    assistant_filters: list[pb.AuthFilter],
+    metadata: dict,
+    kwargs: dict,
+) -> pb.PrioritySettings | None:
+    """The priority callback's result for a run whose thread has no settings yet.
+
+    None when the thread has settings, which every later run takes, or when core will
+    reject the run because its thread or assistant doesn't exist.
+    """
+    stored_metadata = None
+    if thread_id is not None:
+        key = str(thread_id)
+        if await _THREADS_WITH_PRIORITY_SETTINGS.get(key):
+            return None
+        try:
+            thread = await client.threads.Get(
+                pb.GetThreadRequest(
+                    thread_id=pb.UUID(value=key),
+                    filters=thread_filters,
+                    read_mask=field_mask_pb2.FieldMask(paths=["metadata"]),
+                ),
+            )
+        except AioRpcError as e:
+            if e.code() != StatusCode.NOT_FOUND:
+                raise
+            if if_not_exists != "create":
+                return None
+        else:
+            if thread.HasField("priority"):
+                _THREADS_WITH_PRIORITY_SETTINGS.set(key, True)
+                return None
+            stored_metadata = json_loads_optional(thread.metadata.value) or {}
+
+    try:
+        assistant = await client.assistants.Get(
+            pb.GetAssistantRequest(
+                assistant_id=str(assistant_id),
+                filters=assistant_filters,
+            ),
+        )
+    except AioRpcError as e:
+        if e.code() != StatusCode.NOT_FOUND:
+            raise
+        return None
+    settings = await assign_priority_settings(
+        callback,
+        thread_id=str(thread_id) if thread_id is not None else None,
+        thread_metadata=_thread_metadata_after_run(
+            stored_metadata,
+            assistant,
+            metadata,
+            kwargs,
+        ),
+        assistant_id=assistant.assistant_id,
+        graph_id=assistant.graph_id,
+        assistant_metadata=json_loads_optional(assistant.metadata_json) or {},
+        run_metadata=metadata,
+        run_kwargs=kwargs,
+    )
+    return pb.PrioritySettings(
+        priority=settings["priority"],
+        fairness_group=settings["fairness_group"],
+    )
 
 
 @grpc_error_guard
@@ -507,18 +690,29 @@ class Runs(Authenticated):
         *,
         thread_id: UUID,
         ctx: Any = None,
+        read_mask_paths: list[str] | None = None,
     ) -> AsyncIterator[Run]:
-        """Get a run by ID."""
+        """Get a run by ID.
+
+        Args:
+            read_mask_paths: When set, "metadata" and "kwargs" are read only if
+                listed, and every other field always is; omitting "kwargs" skips
+                the run's input. None reads every field.
+        """
         auth_filters = await Runs.handle_event(
             ctx,
             "read",
             Auth.types.ThreadsRead(run_id=run_id, thread_id=thread_id),
         )
 
+        read_mask = (
+            field_mask_pb2.FieldMask(paths=read_mask_paths) if read_mask_paths is not None else None
+        )
         request = pb.GetRunRequest(
             run_id=pb.UUID(value=str(run_id)),
             thread_id=pb.UUID(value=str(thread_id)),
             filters=auth_filters,
+            read_mask=read_mask,
         )
 
         client = await get_shared_client()
@@ -578,6 +772,7 @@ class Runs(Authenticated):
         if_not_exists: IfNotExists = "reject",
         after_seconds: int = 0,
         ctx: Any = None,
+        langsmith_session_name: str | None = None,
     ) -> AsyncIterator[Run]:
         """Create a run."""
         metadata = metadata or {}
@@ -652,13 +847,43 @@ class Runs(Authenticated):
         if after_seconds > 0:
             request_kwargs["after_seconds"] = int(after_seconds)
 
+        if langsmith_session_name is not None:
+            request_kwargs["langsmith_session_name"] = langsmith_session_name
+
         # Build encryption context for Go layer
         enc_ctx = build_encryption_context("run")
         if enc_ctx is not None:
             request_kwargs["encryption_context"] = enc_ctx
 
         client = await get_shared_client()
+        priority_callback = get_priority_callback()
+        settings = None
+        if priority_callback is not None:
+            request_kwargs["priority_callback"] = True
+            settings = await _priority_settings_for_first_run(
+                client,
+                priority_callback,
+                thread_id=thread_id,
+                if_not_exists=if_not_exists,
+                assistant_id=assistant_id,
+                thread_filters=auth_filters,
+                assistant_filters=assistant_auth_filters,
+                metadata=metadata,
+                kwargs=kwargs,
+            )
+            if settings is not None:
+                request_kwargs["priority_settings"] = settings
+
         response = await client.runs.Create(pb.CreateRunRequest(**request_kwargs))
+        if (
+            settings is not None
+            and thread_id is not None
+            and response.runs[0].run_id.value == str(run_id)
+        ):
+            # Core created this run, so it wrote these settings on the thread, or kept a
+            # concurrent first run's. An answer with only the thread's in-flight runs
+            # comes before the write.
+            _THREADS_WITH_PRIORITY_SETTINGS.set(str(thread_id), True)
 
         async def generate_result():
             for run in response.runs:
@@ -675,12 +900,16 @@ class Runs(Authenticated):
         thread_id: UUID | None = None,
         status: Literal["pending", "running", "all"] | None = None,
         ctx: Any = None,
+        reason: str | None = None,
     ) -> None:
         """Cancel runs.
 
         Must provide either:
         1) thread_id + run_ids, or
         2) a status (pending, running, all).
+
+        `reason` is a server-generated explanation (never user input) that is
+        delivered to the worker and surfaces in the UserInterrupt message.
         """
         if status is not None:
             if thread_id is not None or run_ids is not None:
@@ -714,6 +943,8 @@ class Runs(Authenticated):
             "filters": auth_filters,
             "action": action_enum,
         }
+        if reason:
+            request_kwargs["reason"] = reason
 
         if status is not None:
             request_kwargs["status"] = pb.CancelStatusTarget(
@@ -729,12 +960,32 @@ class Runs(Authenticated):
         await client.runs.Cancel(pb.CancelRunRequest(**request_kwargs))
 
     @staticmethod
+    async def cancel_accepted_before(
+        conn,
+        accepted_before: datetime,
+        *,
+        reason: str,
+    ) -> RunCancelProgress:
+        """Applies no auth filters, so only the operator route may call it."""
+        client = await get_shared_client()
+        response = await client.runs.CancelAcceptedBefore(
+            pb.CancelAcceptedBeforeRequest(
+                accepted_before=accepted_before,
+                reason=reason,
+            ),
+        )
+        return {
+            "not_yet_reached": response.not_yet_reached,
+            "finishing": response.finishing,
+        }
+
+    @staticmethod
     async def stats(conn) -> QueueStats:
         """Get queue statistics (not exposed via API, no auth)."""
         client = await get_shared_client()
         response = await client.runs.Stats(Empty())
 
-        return {
+        stats: QueueStats = {
             "n_pending": response.n_pending,
             "n_running": response.n_running,
             "pending_runs_wait_time_max_secs": (
@@ -753,6 +1004,28 @@ class Runs(Authenticated):
                 else None
             ),
         }
+        # Core lists levels only on a deployment with a priority callback, the one source
+        # of levels; a deployment without one reports no per-level metrics.
+        if response.by_priority:
+            stats["by_priority"] = [
+                {
+                    "priority": level.priority,
+                    "n_startable": level.n_startable,
+                    "startable_runs_wait_time_max_secs": (
+                        level.startable_runs_wait_time_max_secs
+                        if level.HasField("startable_runs_wait_time_max_secs")
+                        else None
+                    ),
+                    "startable_runs_wait_time_med_secs": (
+                        level.startable_runs_wait_time_med_secs
+                        if level.HasField("startable_runs_wait_time_med_secs")
+                        else None
+                    ),
+                    "n_running": level.n_running,
+                }
+                for level in response.by_priority
+            ]
+        return stats
 
     @staticmethod
     @grpc_error_guard
@@ -772,11 +1045,14 @@ class Runs(Authenticated):
             }
         if response.HasField("redis"):
             r = response.redis
-            out["redis"] = {
+            redis_stats: dict[str, int] = {
                 "idle_connections": r.idle_connections,
                 "in_use_connections": r.in_use_connections,
-                "max_connections": r.max_connections,
             }
+            # Cluster omits max — proto3 zero is indistinguishable from unset.
+            if r.max_connections:
+                redis_stats["max_connections"] = r.max_connections
+            out["redis"] = redis_stats
         return out
 
     @staticmethod
@@ -825,15 +1101,17 @@ class Runs(Authenticated):
     async def next(
         wait: bool,
         limit: int = 1,
-    ) -> AsyncIterator[tuple[Run, int, dict[str, Any] | None]]:
-        """Get the next run from the queue, the attempt number, and encryption context.
+    ) -> AsyncIterator[tuple[Run, int, int, dict[str, Any] | None]]:
+        """Get the next run from the queue, the attempt and drain counts, and encryption context.
 
-        1 is the first attempt, 2 is the first retry, etc.
+        1 is the first attempt, 2 is the first retry, etc. Drains count how
+        many times the run was cooperatively drained and re-queued; they are
+        handoffs, not failures, and don't count against the retry limit.
 
         Not exposed via API, no auth.
 
         Returns:
-            AsyncIterator of (run, attempt, encryption_context) tuples
+            AsyncIterator of (run, attempt, drains, encryption_context) tuples
         """
         request = pb.NextRunRequest(wait=wait, limit=limit)
 
@@ -843,7 +1121,33 @@ class Runs(Authenticated):
         for run_with_attempt in response.runs:
             run = proto_to_run(run_with_attempt.run)
             encryption_context = extract_encryption_context(run_with_attempt)
-            yield run, run_with_attempt.attempt, encryption_context
+            yield (
+                run,
+                run_with_attempt.attempt,
+                run_with_attempt.drains,
+                encryption_context,
+            )
+
+    @staticmethod
+    async def requeue(
+        conn,  # Not used in gRPC implementation
+        run_id: UUID,
+        reason: str,
+    ) -> None:
+        """Re-queue a drained run: count the drain, then make it pending.
+
+        The core counts the drain before the status write so a claim can't
+        race the counter. Apart from the count, this is the retry path's
+        pending write, and like it, it is not fenced against a newer claim
+        of the run. Not exposed via API, no auth.
+        """
+        request = pb.RequeueRunRequest(
+            run_id=pb.UUID(value=str(run_id)),
+            reason=reason,
+        )
+
+        client = await get_shared_client()
+        await client.runs.Requeue(request)
 
     class Stream(Authenticated):
         """Stream operations for runs."""
@@ -884,6 +1188,8 @@ class Runs(Authenticated):
             cancel_on_disconnect: bool = False,
             stream_mode: list[str] | None = None,
             last_event_id: str | None = None,
+            namespaces: list[str] | None = None,
+            checkpoint_id: str | None = None,
             ctx: Any = None,
         ):
             """Join the run stream and start receiving events.
@@ -893,21 +1199,23 @@ class Runs(Authenticated):
             Yields tuples of (event_bytes, message_bytes, stream_id_bytes|None).
             """
             handler: GrpcStreamHandler = stream_channel
-            auth_filters = await Runs.Stream.handle_event(
-                ctx,
-                "read",
-                Auth.types.ThreadsRead(run_id=run_id, thread_id=thread_id),
-            )
-
             stream_modes_pb = _map_stream_modes(stream_mode)
+            auth_filters: list[pb.AuthFilter] | None = None
 
             try:
+                auth_filters = await Runs.Stream.handle_event(
+                    ctx,
+                    "read",
+                    Auth.types.ThreadsRead(run_id=run_id, thread_id=thread_id),
+                )
                 async for event_bytes, message_bytes, stream_id_bytes in handler.join(
                     auth_filters=auth_filters,
                     stream_modes=stream_modes_pb or None,
                     ignore_run_not_found=ignore_404,
                     cancel_on_disconnect=cancel_on_disconnect,
                     last_event_id=last_event_id,
+                    namespaces=namespaces,
+                    checkpoint_id=checkpoint_id,
                 ):
                     yield (event_bytes, message_bytes, stream_id_bytes)
             except AioRpcError as e:
@@ -916,6 +1224,13 @@ class Runs(Authenticated):
                     return  # Return empty stream
                 # Convert all other gRPC errors to HTTP exceptions
                 _handle_grpc_error(e)
+            except asyncio.CancelledError:
+                if cancel_on_disconnect:
+                    create_task(
+                        _cancel_dropped_join(run_id, thread_id, ctx, auth_filters),
+                        ignore_exceptions=(HTTPException,),
+                    )
+                raise
             finally:
                 await handler.close()
 
@@ -956,6 +1271,8 @@ class Runs(Authenticated):
             thread_id: UUID | str,
             *,
             resumable: bool = False,
+            publisher_id: str | None = None,
+            seq: int | None = None,
         ) -> None:
             """Publish a message to the run stream via gRPC.
 
@@ -964,7 +1281,12 @@ class Runs(Authenticated):
                 event: Event type (e.g. 'values', 'updates', 'messages', etc.)
                 message: Event payload (serialized JSON or raw bytes)
                 thread_id: The thread ID
-                resumable: If true, message will be cached with TTL for resumable streaming
+                resumable: Whether the in-memory runtime keeps the message for a
+                    resumed stream. Redis keeps every message for its TTL.
+                publisher_id: With `seq`, lets the Redis publish script drop a
+                    retried publish instead of adding it twice; the in-memory
+                    runtime ignores both. Pass both or neither.
+                seq: The event's number within the publisher; retries resend it
             """
             run_id_pb = None if run_id is None or run_id == "*" else pb.UUID(value=str(run_id))
             client = await get_shared_client()
@@ -974,6 +1296,8 @@ class Runs(Authenticated):
                 event_type=event,
                 message=message,
                 resumable=resumable,
+                publisher_id=publisher_id,
+                seq=seq,
             )
             max_duration_secs = max(0.0, STREAM_PUBLISH_RETRY_MAX_DURATION_SECS)
             initial_interval_secs = max(
@@ -1073,7 +1397,9 @@ class Runs(Authenticated):
                                 run_id=run_id,
                                 thread_id=thread_id,
                             )
-                            done.set(UserInterrupt())
+                            done.set(
+                                UserInterrupt(event.reason) if event.reason else UserInterrupt(),
+                            )
                             break
                         elif event.action == enum_control_signal.rollback:
                             logger.info(
@@ -1081,7 +1407,9 @@ class Runs(Authenticated):
                                 run_id=run_id,
                                 thread_id=thread_id,
                             )
-                            done.set(UserRollback())
+                            done.set(
+                                UserRollback(event.reason) if event.reason else UserRollback(),
+                            )
                             break
                 except Exception as exc:
                     logger.exception(
@@ -1106,6 +1434,13 @@ class Runs(Authenticated):
                     run_id=run_id,
                     thread_id=thread_id,
                     resumable=resumable,
+                )
+            except GraphDrained as e:
+                logger.info(
+                    "Run drained, will not signal done",
+                    run_id=run_id,
+                    thread_id=thread_id,
+                    reason=e.reason,
                 )
             except GrpcRetryableException:
                 logger.info(
@@ -1135,6 +1470,13 @@ class Runs(Authenticated):
                         grpc_code=e.code().name,
                     )
                     raise
+            except asyncio.CancelledError:
+                logger.info(
+                    "Run cancelled, will not signal done",
+                    run_id=run_id,
+                    thread_id=thread_id,
+                )
+                raise
             except BaseException:
                 logger.exception(
                     "Non-retriable exception when marking run as done",

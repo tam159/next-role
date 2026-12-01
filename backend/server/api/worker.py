@@ -1,71 +1,71 @@
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from langgraph.errors import GraphRecursionError
-from langgraph.pregel.debug import CheckpointPayload, TaskResultPayload
+from langgraph.pregel.debug import CheckpointPayload
 from starlette.exceptions import HTTPException
 from typing_extensions import TypedDict
 
-import server.api.logging as lg_logging
-from server.api.auth.custom import SimpleUser, normalize_user
 from server.api.config import (
+    BG_JOB_MAX_DRAINS,
     BG_JOB_MAX_RETRIES,
     BG_JOB_TIMEOUT_SECS,
-    USE_CUSTOM_CHECKPOINTER,
+    RESUME_DRAINED_RUNS,
 )
 from server.api.encryption.context import set_encryption_context
-from server.api.encryption.middleware import (
-    decrypt_response,
-    extract_blob_encryption_context,
+from server.api.errors import (
+    AgentDisabledError,
+    UserInterrupt,
+    UserRollback,
+    UserTimeout,
+    unknown_interrupt_error,
 )
-from server.api.errors import UserInterrupt, UserRollback, UserTimeout
 from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
-from server.api.graph import restore_dd_trace_context
 from server.api.js.errors import RemoteException
 from server.api.metadata import incr_runs
-from server.api.metrics_datadog import (
+from server.api.metrics_otlp import (
     COUNTER_GRAPH_RECURSION_LIMIT_ERROR,
     COUNTER_RUN_ATTEMPT_STARTED,
     COUNTER_RUN_CANCELED_BY_REQUEST,
+    COUNTER_RUN_DRAINED,
     COUNTER_RUN_EXCEED_MAX_ATTEMPTS_AT_START,
+    COUNTER_RUN_EXCEED_MAX_DRAINS_AT_START,
     COUNTER_RUN_FAILED_AFTER_RETRY,
     COUNTER_RUN_FAILED_RETRIABLE,
     COUNTER_RUN_SET_STATUS_ERROR,
     COUNTER_RUN_SUCCESS,
     LATENCY_RUN_EXECUTION,
-    get_datadog_metrics_reporter,
+    get_otlp_metrics_reporter,
 )
-from server.api.otel_context import restore_otel_trace_context
-from server.api.schema import RUN_KWARGS_ENCRYPTION_SUBFIELDS, Run, StreamMode
-from server.api.state import state_snapshot_to_thread_state
-from server.api.stream import AnyStream, astream_state, consume
-from server.api.utils import with_user
+from server.api.schema import Run, StreamMode
+from server.api.serde import json_dumpb
+from server.api.stream import AnyStream, consume, publish_event
+from server.api.utils.uuids import uuid7
+from server.api.worker_runtime import (
+    ALL_RETRIABLE_EXCEPTIONS,
+    DRAIN_POLICY,
+    RunCheckpointTracker,
+    cleanup_custom_checkpointer_for_run,
+    fetch_checkpoint_after_failure,
+    fetch_missing_checkpoint,
+    resumes_strictly,
+    set_run_logging_context,
+    stream_run,
+)
 from server.runtime.database import connect
-from server.runtime.retry import RETRIABLE_EXCEPTIONS
 
 if IS_POSTGRES_OR_GRPC_BACKEND:
     from server.api.grpc.ops import Runs, Threads
-    from server.api.grpc.ops.runs import GrpcRetryableException
-
-    GRPC_RETRIABLE_EXCEPTIONS: tuple[type[BaseException], ...] = (GrpcRetryableException,)
 else:
     from server.runtime.ops import Runs, Threads
 
-    GRPC_RETRIABLE_EXCEPTIONS = ()
-
 logger = structlog.stdlib.get_logger(__name__)
-
-ALL_RETRIABLE_EXCEPTIONS = (
-    asyncio.CancelledError,
-    *RETRIABLE_EXCEPTIONS,
-    *GRPC_RETRIABLE_EXCEPTIONS,
-)
 
 
 class WorkerResult(TypedDict):
@@ -78,58 +78,25 @@ class WorkerResult(TypedDict):
     run_ended_at: str | None
 
 
-@asynccontextmanager
-async def set_auth_ctx_for_run(
-    run_kwargs: dict,
-    user_id: str | None = None,
-) -> AsyncGenerator[None, None]:
-    # user_id is a fallback.
-    try:
-        permissions = run_kwargs["config"]["configurable"].get("langgraph_auth_permissions") or []
-        user = run_kwargs["config"]["configurable"].get("langgraph_auth_user")
-        if not user:
-            user = SimpleUser(user_id) if user_id is not None else None
-        else:
-            user = normalize_user(user)
-        # Reapply normalization to the kwargs
-        run_kwargs["config"]["configurable"]["langgraph_auth_user"] = user
-    except Exception:
-        logger.warning("Failed to extract user from run kwargs", exc_info=True)
-        user = SimpleUser(user_id) if user_id is not None else None
-        permissions = None
-    if user is not None:
-        async with with_user(user, permissions):
-            yield None
-    else:
-        yield None
-
-
 async def worker(
     run: Run,
     attempt: int,
     main_loop: asyncio.AbstractEventLoop,
     *,
     encryption_context: dict[str, Any] | None = None,
+    drains: int = 0,
+    control: Any | None = None,
 ) -> WorkerResult:
-    reporter = get_datadog_metrics_reporter()
+    reporter = get_otlp_metrics_reporter()
     run_id = run["run_id"]
     if attempt == 1:
         incr_runs()
 
-    # Extract and set encryption context BEFORE decryption (decrypt_response strips this key)
-    if encryption_context is None:
-        encryption_context = extract_blob_encryption_context(
-            run["kwargs"].get("config"),
-        )
     if encryption_context:
         set_encryption_context(encryption_context)
 
-    # Decrypt kwargs fields FIRST, before any access to run["kwargs"]
-    run["kwargs"] = await decrypt_response(
-        run["kwargs"],
-        "run",
-        RUN_KWARGS_ENCRYPTION_SUBFIELDS,
-    )
+    # Set context before early logs and max-attempt failures.
+    set_run_logging_context(run, attempt)
 
     checkpoint: CheckpointPayload | None = None
     exception: Exception | asyncio.CancelledError | None = None
@@ -160,16 +127,6 @@ async def worker(
     reporter.inc_counter(
         COUNTER_RUN_ATTEMPT_STARTED,
     )
-    lg_logging.set_logging_context(
-        {
-            "run_id": str(run_id),
-            "run_attempt": attempt,
-            "thread_id": thread_id,
-            "assistant_id": str(run.get("assistant_id")),
-            "graph_id": str(_get_graph_id(run)),
-            "request_id": str(_get_request_id(run)),
-        },
-    )
     run_stream_started_at_dt = datetime.now(UTC)
     await logger.ainfo(
         "Starting background run",
@@ -180,19 +137,6 @@ async def worker(
         temporary=temporary,
         resumable=resumable,
     )
-
-    def on_checkpoint(checkpoint_arg: CheckpointPayload | None):
-        nonlocal checkpoint
-        if checkpoint_arg is None:
-            logger.warning("Null checkpoint received")
-        checkpoint = checkpoint_arg
-
-    def on_task_result(task_result: TaskResultPayload):
-        if checkpoint is not None:
-            for task in checkpoint["tasks"]:
-                if task["id"] == task_result["id"]:
-                    task.update(task_result)
-                    break
 
     # Wrap the graph execution to separate user errors from server errors
     async def wrap_user_errors(
@@ -210,22 +154,28 @@ async def worker(
                 thread_id=run["thread_id"],
             )
         except Exception as e:
-            if not isinstance(e, UserRollback | UserInterrupt):
+            if (
+                not isinstance(e, UserRollback | UserInterrupt | AgentDisabledError)
+                and not DRAIN_POLICY.is_drain(e)
+                and not (strict and unknown_interrupt_error(e))
+            ):
                 logger.exception(
                     f"Run encountered an error in graph: {type(e)}({e})",
                     run_id=str(run_id),
                     thread_id=thread_id,
                 )
-            # TimeoutError is a special case where we rely on asyncio.wait_for to timeout runs
-            # Convert user TimeoutErrors to a custom class so we can distinguish and later convert back
             if isinstance(e, TimeoutError):
                 raise UserTimeout(e) from e
             raise
 
+    tracker = RunCheckpointTracker()
+    strict = False
     async with Runs.enter(run_id, run["thread_id"], main_loop, resumable) as done:
+        claim = RunClaim.from_counters(attempt, DRAIN_POLICY.counted_drains(drains))
         # attempt the run
         try:
-            if attempt > BG_JOB_MAX_RETRIES:
+            exceeded = claim.exceeded_limit()
+            if exceeded == "retries":
                 reporter.inc_counter(COUNTER_RUN_EXCEED_MAX_ATTEMPTS_AT_START)
                 await logger.aerror(
                     "Run exceeded max attempts",
@@ -239,43 +189,55 @@ async def worker(
 
                 error_message = (
                     f"Run {run['run_id']} exceeded max attempts ({BG_JOB_MAX_RETRIES}).\n\n"
-                    "This usually means the pod processing the run became unhealthy and the run was re-queued repeatedly. "
-                    "Check for OOM kills, pod restarts, liveness/readiness probe failures, or other signs of pod instability "
-                    "in your deployment's logs and metrics.\n\n"
+                    "This usually means the agent server processing the run became unhealthy and the run was re-queued repeatedly. "
+                    "Check the run logs for any errors."
+                    + (
+                        " For temporary (threadless) runs, drains count as attempts too.\n\n"
+                        if RESUME_DRAINED_RUNS
+                        else "\n\n"
+                    )
                 )
 
                 raise RuntimeError(error_message)
-            configurable = run["kwargs"].get("config", {}).get("configurable", {})
-            async with set_auth_ctx_for_run(run["kwargs"]):
-                with (
-                    restore_otel_trace_context(
-                        configurable,
-                        run_id=str(run_id),
-                        thread_id=str(thread_id),
+            if exceeded == "drains":
+                reporter.inc_counter(COUNTER_RUN_EXCEED_MAX_DRAINS_AT_START)
+                await logger.aerror(
+                    "Run exceeded max drains",
+                    run_id=str(run["run_id"]),
+                    drains=claim.drains,
+                )
+
+                raise RuntimeError(
+                    f"Run {run['run_id']} was drained {claim.drains} times without finishing, "
+                    f"more than BG_JOB_MAX_DRAINS ({BG_JOB_MAX_DRAINS}) allows. "
+                    "This can be caused by many revisions of the agent server being deployed in quick succession. "
+                    "Consider deploying less frequently to reduce the risk of this happening.",
+                )
+            # Whether this claim continues an earlier one of the same run is
+            # read from Postgres, not from the counters: Redis holds only
+            # ephemeral data and can lose them between claims.
+            resume = await DRAIN_POLICY.resumes_from_checkpoint(run)
+            strict = not resume and await resumes_strictly(run, attempt)
+            stream_modes: set[StreamMode] = set(run["kwargs"].get("stream_mode", []))
+            await asyncio.wait_for(
+                wrap_user_errors(
+                    stream_run(
+                        run,
+                        attempt,
+                        done,
+                        tracker=tracker,
+                        control=control,
+                        # Continue from the run's own latest checkpoint
+                        # instead of re-sending its original input or command.
+                        resume_from_checkpoint=resume,
+                        strict_resume=strict,
                     ),
-                    restore_dd_trace_context(
-                        configurable,
-                        run_id=str(run_id),
-                        thread_id=str(thread_id),
-                    ),
-                ):
-                    if temporary:
-                        stream = astream_state(run, attempt, done)
-                    else:
-                        stream = astream_state(
-                            run,
-                            attempt,
-                            done,
-                            on_checkpoint=on_checkpoint,
-                            on_task_result=on_task_result,
-                        )
-                    stream_modes: set[StreamMode] = set(
-                        run["kwargs"].get("stream_mode", []),
-                    )
-                    await asyncio.wait_for(
-                        wrap_user_errors(stream, run_id, resumable, stream_modes),
-                        BG_JOB_TIMEOUT_SECS,
-                    )
+                    run_id,
+                    resumable,
+                    stream_modes,
+                ),
+                BG_JOB_TIMEOUT_SECS,
+            )
         except (Exception, asyncio.CancelledError) as ee:
             exception = ee
         except BaseException as eee:
@@ -287,6 +249,9 @@ async def worker(
             )
             raise
         finally:
+            # Tracker is mutated during streaming. Copy after wait_for so
+            # error/timeout paths still have the last checkpoint for webhooks.
+            checkpoint = tracker.checkpoint
             run_ended_at_dt = datetime.now(UTC)
             run_ended_at = run_ended_at_dt.isoformat()
 
@@ -316,31 +281,19 @@ async def worker(
                     "Background run succeeded",
                     **log_info,
                 )
-                # If a stateful run succeeded but no checkpoint was returned, likely
-                # there was a retriable exception that resumed right at the end
+                # Python graphs under Protocol v2 never feed the tracker, nor does a
+                # retry that resumed right at the end
                 if checkpoint is None and not temporary:
                     await logger.ainfo(
                         "Fetching missing checkpoint for webhook",
                         run_id=str(run_id),
                         run_attempt=attempt,
                     )
-                    try:
-                        # We actually still need a connection for the python checkpointer
-                        # This only doubles up connections for inmem which is fine
-                        async with connect(supports_core_api=False) as conn:
-                            state_snapshot = await Threads.State.get(
-                                conn,
-                                run["kwargs"]["config"],
-                                subgraphs=False,
-                            )
-                            checkpoint = state_snapshot_to_thread_state(state_snapshot)
-                    except Exception:
-                        await logger.aerror(
-                            "Failed to fetch missing checkpoint for webhook. Continuing...",
-                            exc_info=True,
-                            run_id=str(run_id),
-                            run_attempt=attempt,
-                        )
+                    checkpoint = await fetch_missing_checkpoint(
+                        run,
+                        checkpoint,
+                        temporary=temporary,
+                    )
                 if not temporary:
                     await Threads.set_joint_status(
                         conn,
@@ -360,6 +313,13 @@ async def worker(
                     "Background run timed out. To increase the timeout, set the BG_JOB_TIMEOUT_SECS environment variable (integer, defaults to 86400).",
                     **log_info,
                 )
+                # Without it, every stream shows a timed-out run as a success.
+                await _publish_error(
+                    run_id,
+                    run["thread_id"],
+                    exception,
+                    resumable=resumable,
+                )
                 if not temporary:
                     await Threads.set_joint_status(
                         conn,
@@ -367,10 +327,21 @@ async def worker(
                         run_id,
                         status,
                         graph_id=graph_id,
-                        checkpoint=checkpoint,
+                        checkpoint=await fetch_checkpoint_after_failure(
+                            run,
+                            claim.failed_attempts,
+                            checkpoint,
+                            temporary=temporary,
+                        ),
                         exception=exception,
                     )
             elif isinstance(exception, UserRollback):
+                await _publish_error(
+                    run_id,
+                    run["thread_id"],
+                    exception,
+                    resumable=resumable,
+                )
                 status = "rollback"
                 reporter.inc_counter(
                     COUNTER_RUN_CANCELED_BY_REQUEST,
@@ -385,9 +356,11 @@ async def worker(
                             status,
                             graph_id=graph_id,
                             checkpoint=None,
+                            exception=exception,
                         )
                         await logger.ainfo(
                             "Background run rolled back",
+                            reason=str(exception),
                             **log_info,
                         )
                     except HTTPException as e:
@@ -399,27 +372,8 @@ async def worker(
                         else:
                             raise
 
-                    # The Go layer deletes checkpoints from Postgres tables,
-                    # but custom checkpointers store data elsewhere (e.g. Redis).
                     # Clean up the custom checkpointer's data for this run.
-                    if USE_CUSTOM_CHECKPOINTER:
-                        try:
-                            from server.api import (  # noqa: PLC0415
-                                _checkpointer as api_checkpointer,
-                            )
-
-                            checkpointer = await api_checkpointer.get_checkpointer()
-                            await checkpointer.adelete_for_runs([str(run_id)])
-                        except Exception:
-                            await logger.aerror(
-                                "Failed to clean up custom checkpointer "
-                                "data for rolled-back run. Thread state may "
-                                "reflect the rolled-back run until a new run "
-                                "completes.",
-                                exc_info=True,
-                                run_id=str(run_id),
-                                thread_id=thread_id,
-                            )
+                    await cleanup_custom_checkpointer_for_run(str(run_id))
 
                     checkpoint = None  # reset the checkpoint
             elif isinstance(exception, UserInterrupt):
@@ -430,7 +384,14 @@ async def worker(
                 )
                 await logger.ainfo(
                     "Background run interrupted",
+                    reason=str(exception),
                     **log_info,
+                )
+                await _publish_error(
+                    run_id,
+                    run["thread_id"],
+                    exception,
+                    resumable=resumable,
                 )
                 if not temporary:
                     await Threads.set_joint_status(
@@ -439,9 +400,48 @@ async def worker(
                         run_id,
                         status,
                         graph_id,
-                        checkpoint,
+                        await fetch_checkpoint_after_failure(
+                            run,
+                            claim.failed_attempts,
+                            checkpoint,
+                            temporary=temporary,
+                        ),
                         exception,
                     )
+            elif DRAIN_POLICY.is_drain(exception):
+                status = "retry"
+                # A drained run isn't finished; it notifies on completion.
+                webhook = None
+                reporter.inc_counter(
+                    COUNTER_RUN_DRAINED,
+                    attributes={"temporary": temporary},
+                )
+                # Don't update thread status: the run continues on the next
+                # worker that claims it.
+                try:
+                    if temporary:
+                        # No checkpointer, so nothing to resume from: the run
+                        # restarts from its input, which is a retry, and counts
+                        # against the retry limit like one.
+                        await logger.awarning(
+                            "Temporary run drained; it has no checkpoint, so it "
+                            "restarts from its input and counts as a failed attempt",
+                            reason=exception.reason,
+                            **log_info,
+                        )
+                        await Runs.set_status(conn, run_id, "pending")
+                    else:
+                        await logger.ainfo(
+                            "Run drained at a superstep boundary; re-queued to resume",
+                            reason=exception.reason,
+                            **log_info,
+                        )
+                        # Requeue counts the drain before making the run
+                        # claimable, so the drain doesn't use up a retry.
+                        await Runs.requeue(conn, run_id, exception.reason or "")
+                except Exception:
+                    reporter.inc_counter(COUNTER_RUN_SET_STATUS_ERROR)
+                    raise
             elif isinstance(exception, ALL_RETRIABLE_EXCEPTIONS):
                 status = "retry"
                 reporter.inc_counter(COUNTER_RUN_FAILED_RETRIABLE)
@@ -469,6 +469,19 @@ async def worker(
                 if isinstance(exception, UserTimeout):
                     exception = exception.timeout_error
 
+                # Sole emitter of the terminal `error` stream event: consume()
+                # re-raises without emitting, so a retriable attempt stays silent
+                # until the run actually fails. Emit before the status write so raw
+                # SSE clients (no status fallback) see it even if that write fails.
+                # Resumable runs cache it so `Last-Event-ID` replays end with it too.
+                await _publish_error(
+                    run_id,
+                    run["thread_id"],
+                    exception,
+                    resumable=resumable,
+                )
+
+                refusal = unknown_interrupt_error(exception) if strict else None
                 # We're outside the original `except` block, so build exc_info manually.
                 # This preserves traceback logging for non-remote exceptions.
                 exc_info = None
@@ -479,11 +492,26 @@ async def worker(
                         exception.__traceback__,
                     )
 
-                await logger.aerror(
-                    f"Background run failed. Exception: {type(exception)}({exception})",
-                    exc_info=exc_info,
-                    **log_info,
-                )
+                # A disabled agent's run is refused before it starts: an expected
+                # outcome, not a crash. On the run's first claim there is no state
+                # to read back; a later claim still reads what earlier ones wrote.
+                agent_disabled = isinstance(exception, AgentDisabledError)
+                if agent_disabled:
+                    await logger.awarning(
+                        "Background run refused: the agent is disabled",
+                        **log_info,
+                    )
+                elif refusal is None:
+                    await logger.aerror(
+                        f"Background run failed. Exception: {type(exception)}({exception})",
+                        exc_info=exc_info,
+                        **log_info,
+                    )
+                else:
+                    await logger.ainfo(
+                        "Background run refused a resume of an interrupt that isn't open",
+                        **log_info,
+                    )
                 if not temporary:
                     await Threads.set_joint_status(
                         conn,
@@ -491,12 +519,28 @@ async def worker(
                         run_id,
                         status,
                         graph_id,
-                        checkpoint,
+                        checkpoint
+                        if agent_disabled and attempt == 1
+                        else await fetch_checkpoint_after_failure(
+                            run,
+                            claim.failed_attempts,
+                            checkpoint,
+                            temporary=temporary,
+                        ),
                         exception,
+                        refused_resume=refusal is not None,
                     )
 
             # delete thread if it's temporary and we don't want to retry
-            if temporary and not isinstance(exception, ALL_RETRIABLE_EXCEPTIONS):
+            if temporary and not isinstance(exception, DRAIN_POLICY.requeue_exceptions):
+                # The delete takes the run's row with it, so the API can't read
+                # how the run ended and add its `end`.
+                await _publish_end(
+                    run_id,
+                    run["thread_id"],
+                    status,
+                    resumable=resumable,
+                )
                 await Threads.delete(conn, run["thread_id"])
 
             reporter.record_latency(
@@ -505,8 +549,11 @@ async def worker(
                 attributes={"status": status or "unknown"},
             )
 
-        if isinstance(exception, ALL_RETRIABLE_EXCEPTIONS):
-            await logger.awarning("RETRYING", exc_info=exception)
+        if isinstance(exception, DRAIN_POLICY.requeue_exceptions):
+            if DRAIN_POLICY.is_drain(exception):
+                await logger.ainfo("Run drained; will resume when re-claimed")
+            else:
+                await logger.awarning("RETRYING", exc_info=exception)
             # re-raise so Runs.enter knows not to mark as done
             # Runs.enter will catch the exception, but what triggers the retry
             # is setting the status to "pending"
@@ -523,20 +570,98 @@ async def worker(
     )
 
 
+@dataclass(frozen=True)
+class RunClaim:
+    """A run's claim counters, as of one claim.
+
+    Built via `from_counters` so the clamping of the drain count to the
+    claims before this one lives in one place.
+    """
+
+    attempt: int
+    drains: int
+
+    @classmethod
+    def from_counters(cls, attempt: int, drains: int) -> "RunClaim":
+        """Clamp the drain count to the claims before this one.
+
+        The attempt and drain counters are stored separately, so a stale
+        drain value can't be allowed to exceed the claims that came before
+        this one.
+        """
+        return cls(
+            attempt=attempt,
+            drains=max(0, min(drains, attempt - 1)),
+        )
+
+    @property
+    def failed_attempts(self) -> int:
+        """Claims that were not cooperative handoffs."""
+        return self.attempt - self.drains
+
+    def exceeded_limit(self) -> Literal["retries", "drains"] | None:
+        """Return which limit this claim exceeds, if any.
+
+        Drains are handoffs, not failures: only failed attempts (claims that
+        were not drains) count against the retry limit. A run fails once it
+        has drained more than BG_JOB_MAX_DRAINS times.
+        """
+        if self.failed_attempts > BG_JOB_MAX_RETRIES:
+            return "retries"
+        # A claim that never drained can't exceed the drain limit (also keeps
+        # a nonsensical negative limit from failing flag-off claims, which
+        # carry no drains at all).
+        if self.drains > 0 and self.drains > BG_JOB_MAX_DRAINS:
+            return "drains"
+        return None
+
+
 def ms(after: datetime, before: datetime) -> int:
     return int((after - before).total_seconds() * 1000)
 
 
-def _get_request_id(run: Run) -> str | None:
-    try:
-        return run["kwargs"]["config"]["configurable"]["langgraph_request_id"]
-    except Exception:
-        return None
+async def _publish_error(
+    run_id: str | uuid.UUID,
+    thread_id: str | uuid.UUID,
+    exception: BaseException,
+    *,
+    resumable: bool,
+) -> None:
+    await _publish_outcome(
+        run_id,
+        thread_id,
+        "error",
+        json_dumpb(exception),
+        resumable=resumable,
+    )
 
 
-def _get_graph_id(run: Run) -> str | None:
-    try:
-        return run["kwargs"]["config"]["configurable"]["graph_id"]
-    except Exception:
-        logger.info(f"Failed to get graph_id from run {run['run_id']}")
-        return "Unknown"
+async def _publish_end(
+    run_id: str | uuid.UUID,
+    thread_id: str | uuid.UUID,
+    status: str,
+    *,
+    resumable: bool,
+) -> None:
+    data = json_dumpb({"run_id": run_id, "status": status})
+    await _publish_outcome(run_id, thread_id, "end", data, resumable=resumable)
+
+
+async def _publish_outcome(
+    run_id: str | uuid.UUID,
+    thread_id: str | uuid.UUID,
+    event: str,
+    data: bytes,
+    *,
+    resumable: bool,
+) -> None:
+    with suppress(Exception):
+        await publish_event(
+            run_id,
+            event,
+            data,
+            thread_id=thread_id,
+            resumable=resumable,
+            publisher_id=uuid7().hex,
+            seq=0,
+        )

@@ -1,6 +1,6 @@
 """Protocol v2 streaming implementation, isolated from the legacy paths.
 
-Lives apart from :mod:`api.stream` so the v2 hot path can be
+Lives apart from :mod:`server.api.stream` so the v2 hot path can be
 gated behind ``FF_V2_EVENT_STREAMING`` (route registration in
 ``api/__init__.py``) and reviewed independently. The legacy ``astream`` /
 ``astream_events`` paths in :mod:`stream` retain a small amount of
@@ -9,7 +9,7 @@ suppressing legacy reconstruction); those branches call into the
 helpers here so the per-shape logic lives in one place.
 
 Capability gating (does the installed ``langgraph`` actually support v2?)
-is in :mod:`api.event_streaming.capabilities` — the flag controls
+is in :mod:`server.api.event_streaming.capabilities` — the flag controls
 whether the server *exposes* v2 routes; the probe controls whether the
 runtime can serve them.
 """
@@ -97,7 +97,7 @@ def normalize_protocol_event(
     """Convert one native v3 ``ProtocolEvent`` into a ``(name, event)`` pair.
 
     Shared by the native-graph path (``astream_state_v2``) and the remote
-    (JS sidecar) path in :mod:`api.stream`. Both receive the same
+    (JS sidecar) path in :mod:`server.api.stream`. Both receive the same
     ``{"type": "event", "method", "params"}`` ProtocolEvent shape — for
     native graphs from ``langgraph``'s v3 stream, for remote graphs from the
     sidecar's ``streamEvents`` v3 mode — so the per-event handling lives in
@@ -141,6 +141,32 @@ def normalize_protocol_event(
     return f"{method}{ns_suffix}", event
 
 
+_STREAM_MODE_CHANNELS = frozenset({"custom", "updates", "checkpoints"})
+"""Channels whose native v3 events carry the graph's stream-mode payload as it is."""
+
+
+def _stream_mode_payload(event: dict[str, Any]) -> Any:
+    """The payload the session's stream-mode intake takes for a ``_STREAM_MODE_CHANNELS`` event.
+
+    That intake shapes ``custom`` and ``updates`` as it does for any v2 run,
+    and takes a checkpoint as the protocol's ``Checkpoint`` envelope, which
+    langgraph's snapshot becomes here.
+    """
+    data = event["params"].get("data")
+    if event["method"] != "checkpoints":
+        return data
+    metadata = data.get("metadata") or {}
+    envelope = {
+        "id": data["config"]["configurable"]["checkpoint_id"],
+        "step": metadata.get("step"),
+        "source": metadata.get("source"),
+    }
+    parent = (data.get("parent_config") or {}).get("configurable") or {}
+    if parent.get("checkpoint_id"):
+        envelope["parent_id"] = parent["checkpoint_id"]
+    return envelope
+
+
 def is_v2_messages_chunk(chunk: Any) -> bool:
     """Heuristically detect a ``StreamMessagesHandlerV2`` chunk.
 
@@ -181,9 +207,25 @@ async def astream_state_v2(
     """
     # ``langgraph.stream._types`` is alpha-only; ``capabilities.py``
     # rejects v2 runs on older langgraph before this branch fires.
-    from langgraph.stream._types import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+    from langgraph.stream._types import (  # noqa: PLC0415
         StreamTransformer,
     )
+
+    class ProtocolStreamModes(StreamTransformer):
+        """Asks the graph for the protocol's custom, updates and checkpoints modes.
+
+        The graph streams only the modes its transformers ask for, and the
+        built-ins ask for values, messages and tasks. This owns no projection
+        key, so it can't clash with a transformer the graph registers itself.
+        """
+
+        required_stream_modes = ("custom", "updates", "checkpoints")
+
+        def init(self) -> dict[str, Any]:
+            return {}
+
+        def process(self, event: Any) -> bool:
+            return True
 
     # Local import to avoid a circular ``stream <-> stream_v2`` cycle and
     # keep this module's import graph small.
@@ -226,14 +268,15 @@ async def astream_state_v2(
     # langgraph >=1.2.0a6. ``stream_mode`` was already popped by the
     # caller.
     kwargs.pop("subgraphs", None)
+    kwargs.setdefault("output_keys", graph.output_channels)
     # ``version="v3"`` and the awaitable return are alpha-only;
     # ``capabilities.py`` gates the v3 path at runtime so older
     # langgraph never reaches this call.
-    run_stream = await graph.astream_events(  # ty: ignore[invalid-await]
+    run_stream = await graph.astream_events(
         input,
         config,
         version="v3",
-        transformers=user_transformers,
+        transformers=[ProtocolStreamModes, *(user_transformers or [])],
         **kwargs,
     )
     async with stack, run_stream:
@@ -248,5 +291,10 @@ async def astream_state_v2(
                 on_checkpoint=on_checkpoint,
                 on_task_result=on_task_result,
             )
-            if normalized is not None:
+            if normalized is None:
+                continue
+            name, protocol_event = normalized
+            if protocol_event["method"] in _STREAM_MODE_CHANNELS:
+                yield name, _stream_mode_payload(protocol_event)
+            else:
                 yield normalized

@@ -6,7 +6,7 @@ import { serve } from "@hono/node-server";
 import { zValidator } from "@hono/zod-validator";
 import { streamSSE, stream } from "hono/streaming";
 import { HTTPException } from "hono/http-exception";
-import { fetch } from "undici";
+import { Agent, fetch as undiciFetch } from "undici";
 import pRetry from "p-retry";
 import {
   getConfig,
@@ -26,11 +26,17 @@ import {
   type ChannelVersions,
   type ChannelProtocol,
 } from "@langchain/langgraph-checkpoint";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { serialiseAsDict, serializeError } from "./src/utils/serde.mjs";
+import {
+  isUnknownInterruptError,
+  serialiseAsDict,
+  serializeError,
+} from "./src/utils/serde.mjs";
 import * as importMap from "./src/utils/importMap.mjs";
 import { buildExperimentReplicas } from "./src/utils/experiment-tracing.mjs";
+import { ChainLifecycle } from "./src/lifecycle.mjs";
 
 import { createLogger, format, transports } from "winston";
 
@@ -59,8 +65,11 @@ import {
   getStaticGraphSchema,
 } from "@langchain/langgraph-api/schema";
 import { filterValidExportPath } from "./src/utils/files.mts";
+import { collectMutations } from "./src/auth-mutations.mts";
 import { patchFetch } from "./traceblock.mts";
 import { writeHeapSnapshot } from "node:v8";
+
+import { AccessContextSchema, DurabilitySchema } from "./src/graph.mts";
 
 const injectConfigFormatter = format((info) => {
   const config = getConfig();
@@ -143,6 +152,15 @@ const version = await (async () => {
   return undefined;
 })();
 
+// Before 1.6.0 a tool that pauses on `interrupt()` is reported as failed.
+const TOOLS_STREAM_SUPPORT = (() => {
+  if (typeof version !== "string") return false;
+  const parts = version.split(".").map((part) => parseInt(part, 10));
+  if (parts.length < 3 || parts.some(Number.isNaN)) return false;
+  const [major, minor] = parts;
+  return major > 1 || (major === 1 && minor >= 6);
+})();
+
 const GRAPH_RESOLVED: Record<
   string,
   CompiledGraph<string> | CompiledGraphFactory<string>
@@ -153,6 +171,10 @@ async function getGraph(
   graphId: string,
   config: Parameters<CompiledGraphFactory<string>>[0],
   name: string | null | undefined,
+  options?: {
+    accessContext?: z.infer<typeof AccessContextSchema> | null;
+    context?: unknown;
+  },
 ) {
   if (!GRAPH_RESOLVED[graphId])
     throw new HTTPException(404, { message: `Graph "${graphId}" not found` });
@@ -163,9 +185,16 @@ async function getGraph(
     store: GRAPH_OPTIONS.store,
   };
 
+  const accessContext = options?.accessContext ?? "assistants.read";
   const resolved =
     typeof GRAPH_RESOLVED[graphId] === "function"
-      ? await GRAPH_RESOLVED[graphId](factoryConfig)
+      ? await GRAPH_RESOLVED[graphId](factoryConfig, {
+          accessContext,
+          executionRuntime:
+            accessContext === "threads.create_run"
+              ? { context: options?.context }
+              : null,
+        })
       : GRAPH_RESOLVED[graphId];
 
   if (GRAPH_OPTIONS.checkpointer) {
@@ -221,8 +250,47 @@ async function getOrExtractSchema(graphId: string) {
   return GRAPH_SCHEMA[graphId];
 }
 
-const GRAPH_PORT = 5556;
-const REMOTE_PORT = 5555;
+// Pinned by the Python parent (see remote.py); base ports are the fallback.
+const GRAPH_PORT = Number(process.env.LANGGRAPH_JS_GRAPH_PORT) || 5556;
+const REMOTE_PORT = Number(process.env.LANGGRAPH_JS_REMOTE_PORT) || 5555;
+const REMOTE_SOCKET = process.env.LANGGRAPH_JS_REMOTE_SOCKET;
+
+// Unix: HTTP over a Unix socket (dummy host; undici dials socketPath).
+// Windows: TCP localhost for checkpointer/store only; no loopback client.
+const remoteAgent = REMOTE_SOCKET
+  ? new Agent({ connect: { socketPath: REMOTE_SOCKET } })
+  : undefined;
+const REMOTE_ORIGIN = REMOTE_SOCKET
+  ? "http://loopback"
+  : `http://localhost:${REMOTE_PORT}`;
+
+const LOOPBACK_RUN_HEADER = "x-langgraph-loopback-run";
+const loopbackRun = new AsyncLocalStorage<string>();
+
+function remoteFetch(
+  input: Parameters<typeof undiciFetch>[0],
+  init?: Parameters<typeof undiciFetch>[1],
+) {
+  const token = loopbackRun.getStore();
+  if (token) {
+    const headers = new Headers(init?.headers as HeadersInit | undefined);
+    headers.set(LOOPBACK_RUN_HEADER, token);
+    init = { ...init, headers };
+  }
+  if (remoteAgent) {
+    return undiciFetch(input, { ...init, dispatcher: remoteAgent });
+  }
+  return undiciFetch(input, init);
+}
+
+// Default `new Client()` (no apiUrl) reads these symbols.
+const LOOPBACK_URL = REMOTE_SOCKET ? `${REMOTE_ORIGIN}/loopback` : undefined;
+
+if (LOOPBACK_URL) {
+  const g = globalThis as unknown as Record<symbol, unknown>;
+  g[Symbol.for("langgraph_api:url")] = LOOPBACK_URL;
+  if (remoteAgent) g[Symbol.for("langgraph_api:fetch")] = remoteFetch;
+}
 
 const RunnableConfigSchema = z.object({
   tags: z.array(z.string()).optional(),
@@ -249,10 +317,10 @@ const getRunnableConfig = (
   };
 };
 
-function tryFetch(...args: Parameters<typeof fetch>) {
+function tryFetch(...args: Parameters<typeof remoteFetch>) {
   return pRetry(
     async () => {
-      const response = await fetch(...args).catch((error) => {
+      const response = await remoteFetch(...args).catch((error) => {
         throw new Error(`${args[0]} connecfailed: ${error}`);
       });
 
@@ -260,7 +328,7 @@ function tryFetch(...args: Parameters<typeof fetch>) {
         let errorMessage = `${args[0]} failed: HTTP ${response.status}`;
         try {
           errorMessage += `: ${await response.text()}`;
-        } catch { }
+        } catch {}
         throw new Error(errorMessage);
       }
 
@@ -279,7 +347,7 @@ async function sendRecv<T = any>(
   method: `${"checkpointer" | "store"}_${string}`,
   data: unknown,
 ): Promise<T> {
-  const res = await tryFetch(`http://localhost:${REMOTE_PORT}/${method}`, {
+  const res = await tryFetch(`${REMOTE_ORIGIN}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -343,7 +411,10 @@ const handleInvoke = <T extends z.ZodType<any>>(
 const handleStream = <T extends z.ZodType<any>>(
   name: string,
   _schema: T,
-  handler: (rawPayload: z.infer<T>) => AsyncGenerator<any, void, unknown>,
+  handler: (
+    rawPayload: z.infer<T>,
+    signal: AbortSignal,
+  ) => AsyncGenerator<any, void, unknown>,
 ) => {
   return (c: Context<any, any, { in: z.infer<T>; out: any }>) => {
     const graphId = c.req.param("graphId");
@@ -367,18 +438,29 @@ const handleStream = <T extends z.ZodType<any>>(
 
       try {
         timer = setTimeout(sendHeartbeat, HEARTBEAT_MS);
-        for await (const data of handler({ graph_id: graphId, ...body })) {
+        for await (const data of handler(
+          { graph_id: graphId, ...body },
+          c.req.raw.signal,
+        )) {
           await sendSSE(name, data);
         }
       } catch (error) {
-        // Still print out the error, as the stack
-        // trace is not carried over in Python
-        logger.error(error);
-        await sendSSE("error", serializeError(error));
+        if (isUnknownInterruptError(error)) {
+          // A refused stale answer is the client's, not a bug in the graph.
+          logger.warn(error.message);
+        } else {
+          // Still print out the error, as the stack
+          // trace is not carried over in Python
+          logger.error(error);
+        }
+        // The socket is already gone once the request aborts, so skip the frame.
+        if (!c.req.raw.signal.aborted) {
+          await sendSSE("error", serializeError(error));
+        }
+      } finally {
+        clearTimeout(timer);
+        await resolve;
       }
-
-      clearTimeout(timer);
-      await resolve;
     });
   };
 };
@@ -462,11 +544,13 @@ class RemoteCheckpointer extends BaseCheckpointSaver<number | string> {
     config: RunnableConfig,
     writes: [string, unknown][],
     taskId: string,
+    taskPath?: string,
   ): Promise<void> {
     await sendRecv("checkpointer_put_writes", {
       config: stripConfigCallbacks(config),
       writes,
       taskId,
+      taskPath,
     });
   }
 
@@ -626,6 +710,7 @@ const StreamEventsPayload = z.object({
   graph_id: z.string(),
   graph_name: z.string().nullish(),
   graph_config: RunnableConfigSchema.nullish(),
+  access_context: AccessContextSchema.nullish(),
   input: z.unknown(),
   command: z
     .object({
@@ -640,19 +725,23 @@ const StreamEventsPayload = z.object({
         .nullish(),
     })
     .nullish(),
-  stream_mode: z
-    .union([z.string(), z.array(z.string())])
-    .optional(),
+  stream_mode: z.union([z.string(), z.array(z.string())]).optional(),
   config: RunnableConfigSchema.nullish(),
+  context: z.record(z.unknown()).nullish(),
+  factory_context: z.record(z.unknown()).nullish(),
   interrupt_before: z.union([z.array(z.string()), z.literal("*")]).nullish(),
   interrupt_after: z.union([z.array(z.string()), z.literal("*")]).nullish(),
   subgraphs: z.boolean().optional(),
+  lifecycle: z.boolean().optional(),
+  durability: DurabilitySchema.optional(),
   // Selects the wire shape the worker expects back. ``"v3"`` is only sent
   // by the Protocol v2 event-streaming endpoints and switches this handler
   // onto LangGraphJS's native v3 stream (ProtocolEvents). Absent / ``"v2"``
   // keeps the legacy ``on_chain_stream`` behavior used by the older
   // streaming endpoints.
   stream_protocol: z.enum(["v2", "v3"]).nullish(),
+  output_keys: z.union([z.string(), z.array(z.string())]).nullish(),
+  loopback_token: z.string().nullish(),
 });
 
 function reviveCommand(
@@ -677,10 +766,18 @@ function reviveCommand(
 
 async function* streamEventsRequest(
   rawPayload: z.infer<typeof StreamEventsPayload>,
+  signal: AbortSignal,
 ) {
-  const { graph_id: graphId, ...payload } = rawPayload;
-  const config = getRunnableConfig(payload.config);
-  const graph = await getGraph(graphId, config, payload.graph_name);
+  const { graph_id: graphId, loopback_token: token, ...payload } = rawPayload;
+  if (token) loopbackRun.enterWith(token);
+  const config = {
+    ...getRunnableConfig(payload.config),
+    context: payload.context ?? undefined,
+  };
+  const graph = await getGraph(graphId, config, payload.graph_name, {
+    accessContext: payload.access_context,
+    context: payload.factory_context ?? undefined,
+  });
   const input = reviveCommand(payload.command) ?? payload.input;
   // TODO Check if it's a remote graph and don't set in that case
   config.configurable = {
@@ -710,13 +807,14 @@ async function* streamEventsRequest(
         graphStreamMode.add("values");
       } else if (mode === "messages-tuple") {
         graphStreamMode.add("messages");
-      } else {
+      } else if (mode !== "tools" || TOOLS_STREAM_SUPPORT) {
         graphStreamMode.add(mode);
       }
     }
   }
 
   const messages: Record<string, BaseMessageChunk> = {};
+  const messageIdByRun: Record<string, string | undefined> = {};
   const completedIds = new Set<string>();
 
   let interruptBefore: typeof payload.interrupt_before =
@@ -745,9 +843,17 @@ async function* streamEventsRequest(
   // when one with name "langchain_tracer" is already present in
   // config.callbacks (see @langchain/core callbacks/manager.js).
   const replicas = buildExperimentReplicas(config.configurable);
-  const callbacks: BaseCallbackHandler[] | undefined = replicas
-    ? [new LangChainTracer({ replicas })]
-    : undefined;
+  const lifecycle = payload.lifecycle ? new ChainLifecycle() : undefined;
+  const handlers: BaseCallbackHandler[] = [
+    ...(replicas ? [new LangChainTracer({ replicas })] : []),
+    ...(lifecycle ? [lifecycle] : []),
+  ];
+  const callbacks = handlers.length > 0 ? handlers : undefined;
+
+  const outputKeys =
+    payload.output_keys === undefined
+      ? graph.outputChannels
+      : (payload.output_keys ?? undefined);
 
   // Protocol v2 event-streaming runs request ``stream_protocol: "v3"``.
   // Drive the run through LangGraphJS's native v3 stream so its
@@ -773,10 +879,15 @@ async function* streamEventsRequest(
       }
     ).streamEvents(input, {
       ...config,
+      signal,
       version: "v3",
+      outputKeys,
       interruptBefore,
       interruptAfter,
       ...(callbacks ? { callbacks } : {}),
+      ...(payload.durability === undefined
+        ? {}
+        : { durability: payload.durability }),
     });
 
     for await (const event of protocolStream) {
@@ -787,12 +898,17 @@ async function* streamEventsRequest(
 
   for await (const data of graph.streamEvents(input, {
     ...config,
+    signal,
     version: "v2",
     streamMode,
+    outputKeys,
     subgraphs: payload.subgraphs,
     interruptBefore,
     interruptAfter,
     ...(callbacks ? { callbacks } : {}),
+    ...(payload.durability === undefined
+      ? {}
+      : { durability: payload.durability }),
   })) {
     // TODO: upstream this fix to LangGraphJS
     if (streamMode.length === 1 && !Array.isArray(data.data.chunk)) {
@@ -805,12 +921,17 @@ async function* streamEventsRequest(
       }
     }
 
+    if (lifecycle) yield* lifecycle.events.splice(0);
     yield data;
 
     if (userStreamMode.includes("messages")) {
       if (data.event === "on_chain_stream" && data.run_id === config.runId) {
         const newMessages: Array<BaseMessageChunk> = [];
-        const [_, chunk]: [string, any] = data.data.chunk;
+        const tuple: unknown[] = data.data.chunk;
+        // With subgraphs on, chunks are [ns, mode, chunk]; a subgraph's
+        // values are not the root graph's messages.
+        if (tuple.length === 3 && (tuple[0] as string[]).length > 0) continue;
+        const chunk: any = tuple.at(-1);
 
         let chunkMessages: Array<BaseMessageChunk> = [];
         if (
@@ -841,37 +962,45 @@ async function* streamEventsRequest(
         }
       } else if (
         data.event === "on_chat_model_stream" &&
-        !data.tags?.includes("nostream")
+        // Same set as JS_NOSTREAM_TAGS in stream.py: the tags LangGraph.js's
+        // messages mode skips.
+        !data.tags?.includes("nostream") &&
+        !data.tags?.includes("langsmith:nostream")
       ) {
         const message: BaseMessageChunk = data.data.chunk;
+        // Anthropic sets the id on the first chunk only; the rest get run-<runId>.
+        const id = (messageIdByRun[data.run_id] ??= message.id);
 
-        if (!message.id) continue;
+        if (!id) continue;
 
-        if (messages[message.id] == null) {
-          messages[message.id] = message;
+        if (messages[id] == null) {
+          messages[id] = message;
           yield {
             event: "on_custom_event",
             name: "messages/metadata",
-            data: { [message.id]: { metadata: data.metadata } },
+            data: { [id]: { metadata: data.metadata } },
           };
         } else {
-          messages[message.id] = messages[message.id].concat(message);
+          messages[id] = messages[id].concat(message);
         }
 
         yield {
           event: "on_custom_event",
           name: "messages/partial",
-          data: [messages[message.id]],
+          data: [messages[id]],
         };
       }
     }
   }
+
+  if (lifecycle) yield* lifecycle.events.splice(0);
 }
 
 const GetGraphPayload = z.object({
   graph_id: z.string(),
   graph_name: z.string().nullish(),
   graph_config: RunnableConfigSchema.nullish(),
+  access_context: AccessContextSchema.nullish(),
   config: RunnableConfigSchema.nullish(),
   xray: z.union([z.number(), z.boolean()]).nullish(),
 });
@@ -883,6 +1012,7 @@ async function getGraphRequest(rawPayload: z.infer<typeof GetGraphPayload>) {
     graphId,
     getRunnableConfig(payload.graph_config),
     payload.graph_name,
+    { accessContext: payload.access_context },
   );
 
   const drawable = await graph.getGraphAsync({
@@ -895,6 +1025,7 @@ async function getGraphRequest(rawPayload: z.infer<typeof GetGraphPayload>) {
 const GetSubgraphsPayload = z.object({
   graph_id: z.string(),
   graph_config: RunnableConfigSchema.nullish(),
+  access_context: AccessContextSchema.nullish(),
   graph_name: z.string().nullish(),
   namespace: z.string().nullish(),
   recurse: z.boolean().nullish(),
@@ -906,7 +1037,9 @@ async function getSubgraphsRequest(
   const { graph_id: graphId, ...payload } = rawPayload;
 
   const config = getRunnableConfig(payload.graph_config);
-  const graph = await getGraph(graphId, config, payload.graph_name);
+  const graph = await getGraph(graphId, config, payload.graph_name, {
+    accessContext: payload.access_context,
+  });
 
   const result: Array<[name: string, schema: Record<string, any>]> = [];
   let graphSchemaPromise: ReturnType<typeof getOrExtractSchema> | undefined;
@@ -937,6 +1070,7 @@ async function getSubgraphsRequest(
 const GetStatePayload = z.object({
   graph_id: z.string(),
   graph_config: RunnableConfigSchema.nullish(),
+  access_context: AccessContextSchema.nullish(),
   graph_name: z.string().nullish(),
   config: RunnableConfigSchema,
   subgraphs: z.boolean().nullish(),
@@ -945,7 +1079,9 @@ const GetStatePayload = z.object({
 async function getStateRequest(rawPayload: z.infer<typeof GetStatePayload>) {
   const { graph_id: graphId, ...payload } = rawPayload;
   const graphConfig = getRunnableConfig(payload.graph_config);
-  const graph = await getGraph(graphId, graphConfig, payload.graph_name);
+  const graph = await getGraph(graphId, graphConfig, payload.graph_name, {
+    accessContext: payload.access_context,
+  });
 
   const state = await graph.getState(getRunnableConfig(payload.config), {
     subgraphs: payload.subgraphs ?? undefined,
@@ -958,6 +1094,7 @@ async function getStateRequest(rawPayload: z.infer<typeof GetStatePayload>) {
 const UpdateStatePayload = z.object({
   graph_id: z.string(),
   graph_config: RunnableConfigSchema.nullish(),
+  access_context: AccessContextSchema.nullish(),
   graph_name: z.string().nullish(),
   config: RunnableConfigSchema,
   values: z.unknown(),
@@ -969,7 +1106,9 @@ async function updateStateRequest(
 ) {
   const { graph_id: graphId, ...payload } = rawPayload;
   const graphConfig = getRunnableConfig(payload.graph_config);
-  const graph = await getGraph(graphId, graphConfig, payload.graph_name);
+  const graph = await getGraph(graphId, graphConfig, payload.graph_name, {
+    accessContext: payload.access_context,
+  });
 
   const config = await graph.updateState(
     getRunnableConfig(payload.config),
@@ -983,6 +1122,7 @@ async function updateStateRequest(
 const GetSchemaPayload = z.object({
   graph_id: z.string(),
   graph_config: RunnableConfigSchema.nullish(),
+  access_context: AccessContextSchema.nullish(),
   graph_name: z.string().nullish(),
 });
 
@@ -990,7 +1130,9 @@ async function getSchemaRequest(payload: z.infer<typeof GetSchemaPayload>) {
   const { graph_id: graphId } = payload;
 
   const config = getRunnableConfig(payload.graph_config);
-  const graph = await getGraph(graphId, config, payload.graph_name);
+  const graph = await getGraph(graphId, config, payload.graph_name, {
+    accessContext: payload.access_context,
+  });
 
   const schema = await (async () => {
     const runtimeSchema = await getRuntimeGraphSchema(graph);
@@ -1008,6 +1150,7 @@ async function getSchemaRequest(payload: z.infer<typeof GetSchemaPayload>) {
 const GetStateHistoryPayload = z.object({
   graph_id: z.string(),
   graph_config: RunnableConfigSchema.nullish(),
+  access_context: AccessContextSchema.nullish(),
   graph_name: z.string().nullish(),
   config: RunnableConfigSchema,
   limit: z.number().nullish(),
@@ -1020,7 +1163,9 @@ async function* getStateHistoryRequest(
 ) {
   const { graph_id: graphId, ...payload } = rawPayload;
   const config = getRunnableConfig(payload.graph_config);
-  const graph = await getGraph(graphId, config, payload.graph_name);
+  const graph = await getGraph(graphId, config, payload.graph_name, {
+    accessContext: payload.access_context,
+  });
 
   for await (const item of graph.getStateHistory(
     getRunnableConfig(payload.config),
@@ -1100,16 +1245,16 @@ async function main() {
         meta.threshold_ms = GRAPH_ERROR_MS;
         logger.error(
           "Graph import exceeded error threshold. " +
-          "Slow initialization (often due to work executed at import time) can delay readiness, " +
-          "slow scale-out velocity, and may cause deployments to be marked unhealthy.",
+            "Slow initialization (often due to work executed at import time) can delay readiness, " +
+            "slow scale-out velocity, and may cause deployments to be marked unhealthy.",
           meta,
         );
       } else if (durationMs > GRAPH_WARN_MS) {
         meta.threshold_ms = GRAPH_WARN_MS;
         logger.warn(
           "Graph import exceeded warn threshold. " +
-          "Slow initialization (often due to work executed at import time) can delay readiness, " +
-          "slow scale-out velocity, and may cause deployments to be marked unhealthy.",
+            "Slow initialization (often due to work executed at import time) can delay readiness, " +
+            "slow scale-out velocity, and may cause deployments to be marked unhealthy.",
           meta,
         );
       } else {
@@ -1132,14 +1277,14 @@ async function main() {
     totalMeta.threshold_ms = GRAPH_ERROR_MS;
     logger.error(
       "All graphs resolved but exceeded error threshold. " +
-      "Consider reducing the number of graphs or optimizing their imports.",
+        "Consider reducing the number of graphs or optimizing their imports.",
       totalMeta,
     );
   } else if (resolveTotal > GRAPH_WARN_MS) {
     totalMeta.threshold_ms = GRAPH_WARN_MS;
     logger.warn(
       "All graphs resolved but exceeded warn threshold. " +
-      "Consider optimizing graph imports to improve startup time.",
+        "Consider optimizing graph imports to improve startup time.",
       totalMeta,
     );
   } else {
@@ -1207,6 +1352,7 @@ async function main() {
     .object({
       path: z.string().optional(),
       disable_studio_auth: z.boolean().optional(),
+      allow_langsmith_api_keys: z.boolean().optional(),
     })
     .parse(JSON.parse(process.env.LANGGRAPH_AUTH ?? "{}"));
 
@@ -1217,7 +1363,7 @@ async function main() {
       try {
         const rawHeaders = c.req.raw.headers;
         const authUrl = rawHeaders.get("x-langgraph-auth-url") as string;
-        const method = rawHeaders.get("x-langgraph-auth-method") as string;
+        const method = rawHeaders.get("x-langgraph-auth-method") ?? undefined;
 
         const headers = new Headers(rawHeaders);
         headers.delete("x-langgraph-auth-url");
@@ -1245,7 +1391,13 @@ async function main() {
 
     app.post("/auth/authorize", async (c) => {
       try {
-        return c.json(await authorize(await c.req.json()));
+        const request = await c.req.json();
+        const before = structuredClone(request.value);
+        const { value, ...result } = await authorize(request);
+        return c.json({
+          ...result,
+          mutations: collectMutations(before, value),
+        });
       } catch (error) {
         if (error instanceof HTTPException) {
           return c.json(serializeError(error), error.status);

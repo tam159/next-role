@@ -1,5 +1,5 @@
 import logging
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import orjson
 from langchain_core.runnables import RunnableConfig
@@ -23,15 +23,19 @@ from server.grpc_common.conversion._compat import (
     CONFIG_KEY_STREAM,
     CONFIG_KEY_TASK_ID,
     CONFIG_KEY_THREAD_ID,
-    Runtime,
     StreamProtocol,
 )
 from server.grpc_common.conversion.struct import _default_serializer
 from server.grpc_common.proto import engine_common_pb2, enum_stream_mode_pb2
 
+if TYPE_CHECKING:
+    from langgraph.runtime import Runtime
+
 CONFIG_KEY_GRAPH_ID = "graph_id"
+CONFIG_KEY_NODE_FINISHED = "__pregel_node_finished"
 # DR-specific key for storing root graph stream modes, required for patched subgraph streaming.
 CONFIG_KEY_ROOT_STREAM_MODES = "__pregel_root_stream_modes"
+CONFIG_KEY_REPLAY_STATE = "__pregel_replay_state"
 CONFIG_KEY_TRACING_PROJECT = "__langsmith_project__"
 CONFIG_KEY_TRACING_EXAMPLE_ID = "__langsmith_example_id__"
 
@@ -127,8 +131,6 @@ def _configurable_from_proto(
         # preserves root modes through nested subgraph calls
         configurable[CONFIG_KEY_ROOT_STREAM_MODES] = root_modes
 
-    # Handle runtime
-    # TODO need context schema to create runtime here. Handle to ensure_runtime for now, but only called during executetasks
     if config_proto.HasField("runtime"):
         runtime_proto = config_proto.runtime
         configurable[CONFIG_KEY_RUNTIME] = {
@@ -182,6 +184,8 @@ KNOWN_CONFIG_KEYS = {
 
 def config_to_proto(
     config: RunnableConfig,
+    *,
+    skip_private_configurable: bool = False,
 ) -> engine_common_pb2.EngineRunnableConfig | None:
     # Prepare kwargs for construction
     if not config:
@@ -224,7 +228,11 @@ def config_to_proto(
         pb_config.tags.extend(tags)
 
     if configurable := config.get("configurable"):
-        _inject_configurable_into_proto(configurable, pb_config)
+        _inject_configurable_into_proto(
+            configurable,
+            pb_config,
+            skip_private_configurable=skip_private_configurable,
+        )
 
     # Preserve extra top-level keys (not in KNOWN_CONFIG_KEYS)
     extra = {k: v for k, v in config.items() if k not in KNOWN_CONFIG_KEYS}
@@ -248,6 +256,8 @@ def config_to_proto(
     return pb_config
 
 
+# Known process-local framework values excluded from every proto conversion.
+# Checkpoint conversion also skips arbitrary private keys to match Python savers.
 RESTRICTED_RESERVED_CONFIGURABLE_KEYS = {
     CONFIG_KEY_SEND,
     CONFIG_KEY_READ,
@@ -257,13 +267,17 @@ RESTRICTED_RESERVED_CONFIGURABLE_KEYS = {
     CONFIG_KEY_STREAM,
     CONFIG_KEY_CACHE,
     CONFIG_KEY_RUNNER_SUBMIT,
+    CONFIG_KEY_NODE_FINISHED,
     CONFIG_KEY_ROOT_STREAM_MODES,
+    CONFIG_KEY_REPLAY_STATE,
 }
 
 
 def _inject_configurable_into_proto(
     configurable: dict[str, Any],
     proto: engine_common_pb2.EngineRunnableConfig,
+    *,
+    skip_private_configurable: bool = False,
 ) -> None:
     extra = {}
     for key, value in configurable.items():
@@ -292,7 +306,7 @@ def _inject_configurable_into_proto(
                         conversion.value.any_to_serialized_value(v),
                     )
         elif key == CONFIG_KEY_RUNTIME:
-            if value is not None:
+            if value is not None and not skip_private_configurable:
                 proto.runtime.CopyFrom(runtime_to_proto(value))
         elif key == CONFIG_KEY_DURABILITY:
             if value is not None:
@@ -307,30 +321,28 @@ def _inject_configurable_into_proto(
         elif key == CONFIG_KEY_TRACING_EXAMPLE_ID:
             if value is not None:
                 proto.tracing_example_id = str(value)
+        elif skip_private_configurable and key.startswith("__"):
+            continue
         elif key not in RESTRICTED_RESERVED_CONFIGURABLE_KEYS:
             extra[key] = value
-    if extra:
-        extra_configurable_json = {}
-        for k, v in extra.items():
-            try:
-                extra_configurable_json[k] = orjson.dumps(
-                    v,
-                    default=_default_serializer,
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to serialize extra configurable value",
-                    extra={
-                        "configurable_key": str(k),
-                        "configurable_value_type": str(type(v)),
-                    },
-                )
-                raise
-
-        proto.extra_configurable_json.update(extra_configurable_json)
+    for k, v in extra.items():
+        try:
+            proto.extra_configurable_json[k] = orjson.dumps(
+                v,
+                default=_default_serializer,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to serialize extra configurable value",
+                extra={
+                    "configurable_key": str(k),
+                    "configurable_value_type": str(type(v)),
+                },
+            )
+            raise
 
 
-def runtime_to_proto(runtime: Runtime) -> engine_common_pb2.Runtime:
+def runtime_to_proto(runtime: "Runtime") -> engine_common_pb2.Runtime:
     proto = engine_common_pb2.Runtime()
 
     if runtime.context:
