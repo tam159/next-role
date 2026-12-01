@@ -264,7 +264,7 @@ describe("stream state passthrough", () => {
     const email = { id: "e1", subject: "offer" };
     const interrupt = { action_requests: [] };
     const messages = [{ id: "m1" }];
-    const subagents = new Map([["call-1", { id: "sub-1" }]]);
+    const subagents = new Map([["call-1", { id: "call-1", startedAt: new Date() }]]);
     const stream = makeStream({
       values: { files: {}, todos, email },
       isLoading: true,

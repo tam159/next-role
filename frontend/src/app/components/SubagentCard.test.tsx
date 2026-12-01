@@ -161,13 +161,26 @@ describe("SubagentCard", () => {
       assembled(),
       assembled({ id: "nested-2", callId: "nested-2", name: "read_file" }),
     ]);
+    renderCard(makeSnapshot({ status: "complete" }), {
+      isLoading: false,
+      run: {
+        startedAt: new Date("2026-07-01T10:00:00Z"),
+        completedAt: new Date("2026-07-01T10:05:07Z"),
+        isTiming: false,
+      },
+    });
+
+    expect(screen.getByText("2 tools")).toBeInTheDocument();
+    expect(screen.getByText("5m 07s")).toBeInTheDocument();
+  });
+
+  it("never derives a duration from the snapshot's own timestamps", () => {
     renderCard(
       makeSnapshot({ status: "complete", completedAt: new Date("2026-07-01T10:05:07Z") }),
       { isLoading: false }
     );
 
-    expect(screen.getByText("2 tools")).toBeInTheDocument();
-    expect(screen.getByText("5m 07s")).toBeInTheDocument();
+    expect(screen.queryByText("5m 07s")).not.toBeInTheDocument();
   });
 
   it("renders nested tool calls from the tools channel, excluding nested task calls", () => {

@@ -512,7 +512,9 @@ Depth is **color-block first** — surface contrast (canvas → surface → surf
 
 **`thread-card`** — status dot + title + role/meta; active = `{colors.accent-soft}` bg + accent border.
 
-**`modal`** — `{colors.surface-2}`, `{rounded.modal}`, `{shadow.lg}`, `{colors.scrim}`. Sticky header + scroll body + sticky footer. Used by Settings and the file-preview dialog (icon chip + path + Edit/Copy/Download/Print + close; body renders md/code/PDF/image).
+**`modal`** — `{colors.surface-2}`, `{rounded.modal}`, `{shadow.lg}`, `{colors.scrim}`. Sticky header + scroll body + sticky footer. Used by Settings and the file-preview dialog (icon chip + path + Edit/Copy/Download/Print + close; body renders md/code/PDF/image/docx).
+
+**`docx-preview`** — a converted `.docx`, in the file preview and on the print page. Always black text on white, in light and dark mode, so headings and table borders use the inherited text color instead of theme tokens. Preview links still use the theme accent. Lists use the browser's default markers; table cells get padding and a thin border. A wide table scrolls sideways in the preview. The shared styles are in `globals.css` and target tags inside `.docx-preview`, so they don't affect chat markdown.
 
 **`theme-segmented`** — Light / Dark / System pill control (`{colors.surface-3}` track, `{colors.surface-2}` active). **`accent-swatch`** — 32px `{rounded.squircle}` color swatches; the selected one is ringed in the accent with a check.
 

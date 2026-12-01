@@ -29,6 +29,7 @@ import { MarkdownContent } from "@/app/components/MarkdownContent";
 import { useAutoCollapse } from "@/app/hooks/useAutoCollapse";
 import { approvalQueueNote, type ApprovalsBundle } from "@/app/hooks/useInterruptApprovals";
 import { usePointerToggle } from "@/app/hooks/usePointerToggle";
+import type { SubagentRun } from "@/app/hooks/useSubagentRuns";
 import type { PendingApproval, SubAgent, ToolCall } from "@/app/types/types";
 import {
   extractSubAgentContent,
@@ -206,6 +207,8 @@ export function QueuedSubagentCard({ name }: { name: string }) {
 interface SubagentCardProps {
   stream: AnyStream;
   snapshot: SubagentDiscoverySnapshot;
+  /** Timing from useSubagentRuns — the snapshot's own timestamps aren't reliable. */
+  run?: SubagentRun;
   taskToolCall: ToolCall;
   isLoading?: boolean;
   /** HITL approval state from useInterruptApprovals (owned by ChatInterface). */
@@ -227,7 +230,7 @@ interface SubagentCardProps {
  *    what makes nested tool args grow token-by-token live.
  */
 export const SubagentCard = React.memo<SubagentCardProps>(
-  ({ stream, snapshot, taskToolCall, isLoading, approvals }) => {
+  ({ stream, snapshot, run, taskToolCall, isLoading, approvals }) => {
     const assembled = useToolCalls(stream, snapshot);
     const messages = useMessages(stream, snapshot);
 
@@ -400,11 +403,10 @@ export const SubagentCard = React.memo<SubagentCardProps>(
       [snapshot, taskToolCall]
     );
 
-    // Sub-second spans are noise, and history-reseeded snapshots carry
-    // near-equal hydration timestamps — suppress rather than show "<1s".
+    // Sub-second spans are noise — suppress rather than show "<1s".
     const durationLabel =
-      snapshot.completedAt && snapshot.completedAt.getTime() - snapshot.startedAt.getTime() >= 1000
-        ? formatDuration(snapshot.startedAt, snapshot.completedAt)
+      run?.completedAt && run.completedAt.getTime() - run.startedAt.getTime() >= 1000
+        ? formatDuration(run.startedAt, run.completedAt)
         : null;
 
     return (

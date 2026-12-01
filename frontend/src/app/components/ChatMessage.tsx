@@ -7,6 +7,7 @@ import { MarkdownContent } from "@/app/components/MarkdownContent";
 import { LogoMark } from "@/app/components/LogoMark";
 import type { ToolCall } from "@/app/types/types";
 import type { ApprovalsBundle } from "@/app/hooks/useInterruptApprovals";
+import type { SubagentRun } from "@/app/hooks/useSubagentRuns";
 import type { BaseMessage } from "@langchain/core/messages";
 import type { AnyStream } from "@langchain/react";
 import { ChartCard } from "@/app/components/charts/ChartCard";
@@ -29,6 +30,8 @@ interface ChatMessageProps {
   /** HITL approval state from useInterruptApprovals (owned by ChatInterface). */
   approvals?: ApprovalsBundle;
   stream: AnyStream;
+  /** Subagent timing from useSubagentRuns (owned by useChat). */
+  subagentRuns?: ReadonlyMap<string, SubagentRun>;
 }
 
 export const ChatMessage = React.memo<ChatMessageProps>(
@@ -41,6 +44,7 @@ export const ChatMessage = React.memo<ChatMessageProps>(
     showAvatar = true,
     approvals,
     stream,
+    subagentRuns,
   }) => {
     const isUser = message.type === "human";
     const messageContent = extractStringFromMessageContent(message);
@@ -153,6 +157,7 @@ export const ChatMessage = React.memo<ChatMessageProps>(
                     key={toolCall.id}
                     stream={stream}
                     snapshot={snapshot}
+                    run={subagentRuns?.get(toolCall.id)}
                     taskToolCall={toolCall}
                     isLoading={isLoading}
                     approvals={approvals}

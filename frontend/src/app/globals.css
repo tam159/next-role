@@ -545,6 +545,53 @@
   }
 }
 
+/*
+  Converted .docx files, in the file preview and on the print page. mammoth
+  outputs plain elements without Word's formatting, and the preflight and base
+  styles above remove list markers and table spacing. Both pages are white with
+  black text in either theme, so use inherited colors here, not theme tokens.
+  The components layer beats base but still loses to utilities.
+*/
+@layer components {
+  .docx-preview {
+    h1,
+    h2,
+    h3,
+    h4,
+    h5,
+    h6 {
+      color: inherit;
+    }
+
+    /* Back to the browser's markers, which already vary for nested bullets. */
+    ul,
+    ol {
+      list-style: revert;
+    }
+
+    table {
+      margin-bottom: 1rem;
+
+      &:last-child {
+        margin-bottom: 0;
+      }
+    }
+
+    th,
+    td {
+      padding: 0.375rem 0.625rem;
+      border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+    }
+  }
+
+  /* The preview's scroll area grows to fit a wide table and hides the excess,
+     cutting off all the text. Ignore content width and scroll here instead. */
+  [data-slot="scroll-area-viewport"] .docx-preview {
+    contain: inline-size;
+    overflow-x: auto;
+  }
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
