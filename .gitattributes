@@ -1,5 +1,8 @@
 backend/server/grpc_common/proto/** linguist-generated=true
 
+# Third-party packages baked into the backend image, identical to upstream.
+backend/vendor/** linguist-vendored=true -text
+
 # Imported agent tooling is not application source, including its mirrored copy.
 .claude/skills/archify/** linguist-vendored=true
 .claude/skills/archify-review/** linguist-vendored=true

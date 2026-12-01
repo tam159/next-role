@@ -30,6 +30,7 @@ backend/
 │   ├── openapi.json         #   Served API spec — must sit next to api/
 │   └── logging.json         #   Uvicorn log config
 ├── storage/migrations/      # Consolidated schema (000001_init.up.sql), applied at boot
+├── vendor/typst_packages/   # Typst packages rendercv needs, baked into the image
 ├── tests/                   # Agent/auth/files tests plus server integration smoke tests
 ├── ARCHITECTURE.md          # Agent-server topology and maintenance guide
 ├── init.sql                 # Enables pgvector when Postgres is first initialized

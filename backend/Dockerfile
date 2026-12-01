@@ -41,6 +41,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /opt/venv /opt/venv
 
+# rendercv bundles its own Typst package, but that one imports
+# @preview/fontawesome, which Typst otherwise downloads on the first render in
+# every new container. Seed Typst's cache so resume PDFs render offline.
+# tests/career_agent/test_vendored_typst_packages.py pins the version.
+COPY vendor/typst_packages /root/.cache/typst/packages
+
 # Baked at /deps/next-role/backend so the image layout equals the dev bind
 # mount (compose mounts the repo root at /deps/next-role and overlays this).
 WORKDIR /deps/next-role/backend
