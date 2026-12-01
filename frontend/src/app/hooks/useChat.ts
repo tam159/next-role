@@ -16,6 +16,7 @@ import {
 } from "@/app/lib/agentFiles";
 import { deleteAgentFile } from "@/app/lib/uploadFiles";
 import { getConfig, isModelOverrideEnabled } from "@/lib/config";
+import { useSubagentRuns } from "@/app/hooks/useSubagentRuns";
 import { quotaRefusalMessage } from "@/app/hooks/useUsage";
 import { toast } from "sonner";
 import { mutate as mutateGlobal } from "swr";
@@ -70,6 +71,7 @@ export function useChat({
     onCreated: () => onHistoryRevalidate?.(),
     onCompleted: () => onHistoryRevalidate?.(),
   });
+  const { subagentRuns, stopTiming } = useSubagentRuns(stream.subagents, stream.isThreadLoading);
 
   // Build the `config` arg for every `stream.submit`. Merges:
   //   - assistant-level config (from the LangGraph API)
@@ -102,6 +104,8 @@ export function useChat({
 
   const sendMessage = useCallback(
     (content: string) => {
+      // A new message starts a new turn (resuming an interrupt doesn't).
+      stopTiming();
       // Optimistic echo is built in: the message renders immediately with a
       // client-minted id that the server echo reconciles against.
       stream
@@ -120,7 +124,7 @@ export function useChat({
       // Update thread list immediately when sending a message
       onHistoryRevalidate?.();
     },
-    [stream, buildSubmitConfig, onHistoryRevalidate]
+    [stream, buildSubmitConfig, onHistoryRevalidate, stopTiming]
   );
 
   const graphId = activeAssistant?.graph_id ?? null;
@@ -403,5 +407,7 @@ export function useChat({
     // each subagent. Content (nested tool calls) is fetched lazily via the
     // scoped selector hooks (`useToolCalls(stream, snapshot)`).
     subagents: stream.subagents,
+    // Durations for those subagents — never read them off the snapshots.
+    subagentRuns,
   };
 }

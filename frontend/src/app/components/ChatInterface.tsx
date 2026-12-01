@@ -164,6 +164,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
 
   const {
     stream,
+    subagentRuns,
     messages,
     isLoading,
     isThreadLoading,
@@ -584,6 +585,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
                     showAvatar={data.showAvatar}
                     approvals={approvals}
                     stream={stream}
+                    subagentRuns={subagentRuns}
                   />
                 );
               })}
