@@ -245,7 +245,68 @@ All services should report `healthy` within about two minutes of the build finis
 
 ## Part 4 — Operating it
 
-- **Deploy an update:** `cd /opt/next-role && git pull && docker compose -f deploy/vultr/docker-compose.yml up -d --build`. `.env` changes need `up -d <service>` (recreate), not `restart`; a flag the frontend bakes in at build time (`API_DOMAIN`, `AUTH_*_ENABLED`, `MODEL_OVERRIDE_ENABLED`) needs `up -d --build frontend`. After a Better Auth upgrade, bump the CLI version in the compose file and re-run `auth-migrate`. An update that ships a new file under `backend/storage/migrations/` changes the schema as soon as `core-server` restarts — take a snapshot first (see Backups), and check that no run is stuck in `running` from before the update (`select run_id, created_at from run where status = 'running'`): the runs sweeper re-queues a running run that has no live worker.
+### Deploying an update
+
+Same steps for frontend and backend. Run them **on the server** (`ssh next-role-prod`), after the PR is merged.
+
+**1. Preview**
+
+```bash
+cd /opt/next-role && git fetch && git log --oneline -1    # note this commit for rollback
+git diff --stat HEAD origin/main -- backend/storage/migrations backend/init.sql deploy/vultr frontend/package.json
+docker compose -f deploy/vultr/docker-compose.yml exec postgres psql -U next-role -c "select run_id, created_at from run where status = 'running'"
+```
+
+Wait until no run is `running`; a restart interrupts it and it may be re-run. Then check the diff:
+
+| Changed | Do this |
+| --- | --- |
+| `backend/storage/migrations/` | Take a Vultr snapshot **before step 2** |
+| `.env.example` | Add new settings to `deploy/vultr/.env` before step 2 |
+| `better-auth` in `package.json`, or the `auth@` pin (keep the two in sync) | After step 2: `docker compose -f deploy/vultr/docker-compose.yml run --rm --build auth-migrate` |
+| `Caddyfile` | After step 2: `docker compose -f deploy/vultr/docker-compose.yml up -d --force-recreate caddy` |
+| `backend/init.sql` | Take a snapshot and apply the change by hand; it only runs on an empty database |
+
+**2. Deploy** (the build runs only if the pull succeeds and matches `origin/main`)
+
+```bash
+git pull --ff-only && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && git log --oneline -1 \
+  && docker compose -f deploy/vultr/docker-compose.yml up -d --build
+```
+
+Don't run `down` first (longer outage, clears Redis). **Never run `down -v`: it deletes the database.**
+
+**3. Verify**
+
+```bash
+git log --oneline -1                          # the PR you deployed
+docker compose -f deploy/vultr/docker-compose.yml ps    # all healthy (Caddy shows only "Up")
+curl -fsS https://api.next-role.dev/ok        # "ok":true
+# Migrations only: the highest version matches the newest file, dirty = f
+ls backend/storage/migrations
+docker compose -f deploy/vultr/docker-compose.yml exec postgres psql -U next-role -c "select * from schema_migrations order by version"
+```
+
+Then open an existing thread in the app and send a message.
+
+**Rollback** (only if the update had no migration): `git switch --detach <previous-commit>`, then `docker compose -f deploy/vultr/docker-compose.yml up -d --build`. Once fixed, run `git switch main` and start again. If it had a migration, ship a fix instead; restoring the snapshot loses everything written to the server since.
+
+### Day-to-day
+
+- **Changing `.env`:** run the matching command from `/opt/next-role`. Don't use `restart`; it keeps the old values.
+
+  ```bash
+  # Backend, most settings: API keys, QUOTA_*, OBJECT_STORE_*, LANGCHAIN_*, WEB_SEARCH_PROVIDER, SANDBOX_PROVIDER
+  docker compose -f deploy/vultr/docker-compose.yml up -d backend
+
+  # Frontend: BETTER_AUTH_SECRET, GOOGLE_AUTH_CLIENT_ID, GOOGLE_AUTH_CLIENT_SECRET
+  docker compose -f deploy/vultr/docker-compose.yml up -d frontend
+
+  # Built into the frontend: AUTH_*_ENABLED, MODEL_OVERRIDE_ENABLED, APP_DOMAIN, API_DOMAIN
+  docker compose -f deploy/vultr/docker-compose.yml up -d --build
+  ```
+
+  Don't change `POSTGRES_*` this way: the existing database keeps its old values, so the apps can't connect.
 - **One-time: Better Auth 1.7.2 → 1.7.3+.** A stack first started on 1.7.2 has a `NOT NULL` `account.issuer` column that 1.7.3+ never writes, so every sign-up fails until it is relaxed. Run the cleanup before the rebuild. `git pull` alone doesn't touch the running containers, and the script is safe while 1.7.2 still serves:
 
   ```bash
@@ -255,16 +316,16 @@ All services should report `healthy` within about two minutes of the build finis
   docker compose -f deploy/vultr/docker-compose.yml exec -T postgres psql -U next-role -v ON_ERROR_STOP=1 -f - \
     < frontend/scripts/better-auth-1.7.3-relax-account-issuer.sql
   docker compose -f deploy/vultr/docker-compose.yml up -d --build
-  docker compose -f deploy/vultr/docker-compose.yml run --rm auth-migrate
+  docker compose -f deploy/vultr/docker-compose.yml run --rm --build auth-migrate
   ```
 
   Then sign up a new test user and sign in with an existing one.
 - **Logs:** `docker compose -f deploy/vultr/docker-compose.yml logs -f backend` (or `frontend`, `core-server`).
-- **Spend:** check the Anthropic Console usage page daily for the first week and compare with the ledger (`select sum(cost_usd) from usage_ledger where created_at > now() - interval '1 day'`); adjust `QUOTA_*` from real numbers. Quota changes need only `up -d backend`.
+- **Spend:** check the Anthropic Console usage page daily for the first week and compare with the ledger (`select sum(cost_usd) from usage_ledger where created_at > now() - interval '1 day'`); adjust `QUOTA_*` from real numbers. Apply quota changes with `docker compose -f deploy/vultr/docker-compose.yml up -d backend`.
 - **Backups:** Vultr Auto Backups cover the disk (Postgres included). Before risky upgrades take a manual snapshot (instance → **Snapshots → Take Snapshot**). R2 objects are not in the Vultr backup; they are durable on their own, but deletions are permanent.
 - **Uptime:** a free external monitor (for example UptimeRobot or Better Stack) on `https://api.next-role.dev/ok` and `https://app.next-role.dev/`.
 - **Adding beta users:** Google Auth Platform → **Audience → Test users → Add users**. Nothing to change on the server. To let anyone sign up instead, publish the app (Part 3, step 4, "Open sign-up").
-- **Rotating a secret:** update `.env`, then `up -d` the services that read it. Rotating `BETTER_AUTH_SECRET` signs everyone out.
+- **Rotating a secret:** update `.env`, then run the matching command under "Changing `.env`" (not for `POSTGRES_PASSWORD`). Rotating `BETTER_AUTH_SECRET` signs everyone out.
 
 ## Part 5 — Other points worth deciding before launch
 
