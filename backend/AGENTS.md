@@ -78,6 +78,7 @@ Everything under `server/` (`api`, `runtime`, `runtime_postgres`, `grpc_common`,
 - **Config**: `OBJECT_STORE_*` in `.env` — never reuse `AWS_*` (those are live Bedrock creds). In the cloud, point `OBJECT_STORE_*` at S3 / GCS / Azure (`obstore` speaks all three).
 - **Testing**: unit tests run against `obstore.store.MemoryStore` (no emulator needed); `@pytest.mark.integration` tests hit the compose SeaweedFS via the host-side endpoint from `.env`.
 - rendercv renders in a throwaway scratch dir (see `render_resume_pdf` in `tools.py` + `render_scratch.py`): a host `TemporaryDirectory` under `SANDBOX_PROVIDER=none` (default, rendered as a PATH-only subprocess) or `local`, a dir inside the remote sandbox under `e2b`. The `.pdf` and `.typ` outputs are published to `/tailored_resume/` in the object store; no artifact ever lives in the repo tree.
+- `vendor/typst_packages/` holds the Typst packages rendercv imports but doesn't bundle, byte-identical to `github.com/typst/packages`. The Dockerfile copies them into Typst's cache so renders never download anything. `test_vendored_typst_packages.py` fails when a rendercv bump needs another version: replace the directory, then rebuild the image.
 
 ## Authentication & per-user scoping (multi-user, opt-in)
 

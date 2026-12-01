@@ -8,10 +8,11 @@ repos:
       # the generator wrote (gitleaks & large-file checks still cover it).
       # Preserve imported diagram skills and .archify artifacts byte-for-byte;
       # their fixtures and validation receipts depend on the original content.
+      # backend/vendor/ holds third-party packages, kept identical to upstream.
       - id: trailing-whitespace
-        exclude: '\.(svg|csv)$|^\.ua/|^\.archify/|^\.(agents|claude)/skills/(archify|archify-review|drawio-skill)/'
+        exclude: '\.(svg|csv)$|^\.ua/|^\.archify/|^backend/vendor/|^\.(agents|claude)/skills/(archify|archify-review|drawio-skill)/'
       - id: end-of-file-fixer
-        exclude: '\.(svg|csv)$|^\.ua/|^\.archify/|^\.(agents|claude)/skills/(archify|archify-review|drawio-skill)/'
+        exclude: '\.(svg|csv)$|^\.ua/|^\.archify/|^backend/vendor/|^\.(agents|claude)/skills/(archify|archify-review|drawio-skill)/'
       - id: check-yaml
       - id: check-added-large-files
         args: ["--maxkb=2500"]
