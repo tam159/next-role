@@ -286,12 +286,17 @@ NextRole runs **zero-login single-user by default** — `docker compose up` and 
 **Enable it** — set these in `.env`, then `docker compose up -d frontend backend`:
 
 1. `AUTH_ENABLED=true` and `BETTER_AUTH_SECRET=$(openssl rand -base64 32)`.
-2. Create the Better Auth tables once (it owns `user` / `session` / `account` / `jwks`, separate from `backend/storage/migrations/`). Pin the CLI (`auth` on npm) to the `better-auth` version in `frontend/package.json`:
+2. Create the Better Auth tables once (it owns `user` / `session` / `account` / `verification` / `jwks`, separate from `backend/storage/migrations/`). Pin the CLI (`auth` on npm) to the `better-auth` version in `frontend/package.json`. Inside the running `frontend` container (reuses its `.env` credentials; `--yes` is required because the container sets `CI=true`):
+   ```bash
+   docker compose exec frontend pnpm dlx auth@1.7.29 migrate --yes --config src/lib/auth/server.ts
+   ```
+   Or from the host:
    ```bash
    AUTH_DATABASE_URL="postgresql://<POSTGRES_USER>:<POSTGRES_PASSWORD>@localhost:<POSTGRES_LOCAL_PORT>/<POSTGRES_DB>" \
    BETTER_AUTH_SECRET=<same secret> \
      pnpm --dir frontend dlx auth@1.7.29 migrate --config src/lib/auth/server.ts
    ```
+   If `frontend` already handled an auth request before migrating, run `docker compose restart frontend` — Better Auth caches the earlier `SCHEMA_MISMATCH` error in memory.
    **Upgrading a deployment that already has accounts:** back up the auth tables first (`pg_dump -t '"user"' -t account -t session -t verification -t jwks`). From Better Auth 1.6 the account schema is unchanged; run the `migrate` command above before starting the frontend on the new version. If the deployment ever ran **1.7.0–1.7.2**, it carries a `NOT NULL` `account.issuer` column that 1.7.3+ no longer writes, so every sign-up and account link fails until that column is relaxed. Run the cleanup script first. It is safe while 1.7.2 is still serving, and a no-op where the column never existed:
    ```bash
    docker compose exec -T postgres psql -U <POSTGRES_USER> -d <POSTGRES_DB> -v ON_ERROR_STOP=1 -f - \
