@@ -31,6 +31,7 @@ import {
 } from "@langchain/core/messages";
 import { ANALYTICS_AGENT_ID, CAREER_AGENT_ID } from "@/app/config/agents";
 import { CHART_TOOL_NAME } from "@/app/lib/charts";
+import { A2UI_TOOL_NAMES, readA2uiReply, type A2uiReply, type CardReply } from "@/app/lib/a2ui";
 import { extractStringFromMessageContent, parsePartialArgs } from "@/app/utils/utils";
 import { useChatContext } from "@/providers/ChatProvider";
 import { useFileUpload, useUploadDrop } from "@/app/hooks/useFileUpload";
@@ -147,7 +148,7 @@ const EMPTY_STATES: Record<
 const COMPOSER_ATTACH_ENABLED = false;
 
 /** Tools rendered as their own card in the message column, not in the rail. */
-const CARD_TOOL_NAMES = new Set<string>(["task", CHART_TOOL_NAME]);
+const CARD_TOOL_NAMES = new Set<string>(["task", CHART_TOOL_NAME, ...A2UI_TOOL_NAMES]);
 
 export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -342,14 +343,21 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
             continue;
           }
           const result = extractStringFromMessageContent(message);
+          const { artifact } = message;
           const cached = toolCallCacheRef.current.get(toolCallId);
-          if (cached && cached.status === "completed" && cached.result === result) {
+          if (
+            cached &&
+            cached.status === "completed" &&
+            cached.result === result &&
+            cached.artifact === artifact
+          ) {
             data.toolCalls[toolCallIndex] = cached;
           } else {
             const next: ToolCall = {
               ...data.toolCalls[toolCallIndex],
               status: "completed" as const,
               result,
+              artifact,
             };
             toolCallCacheRef.current.set(toolCallId, next);
             data.toolCalls[toolCallIndex] = next;
@@ -483,6 +491,29 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
     [approvals.unassignedApprovals, approvals.claimedKeySet]
   );
 
+  // For each message, the next user message after it (undefined when none
+  // follows). An A2UI card reads it two ways: as the answers that were sent,
+  // and — by its absence — as "this card is still open".
+  const repliesAfter = useMemo(() => {
+    const replies: (CardReply | undefined)[] = [];
+    let next: CardReply | undefined;
+    for (let index = processedMessages.length - 1; index >= 0; index--) {
+      replies[index] = next;
+      const { message } = processedMessages[index];
+      if (message.type === "human") {
+        next = { text: message.text, a2ui: readA2uiReply(message.additional_kwargs) };
+      }
+    }
+    return replies;
+  }, [processedMessages]);
+
+  // A card's answers go out as a chat message that also carries the card's
+  // data model, so a reopened thread can show what was answered.
+  const sendCardReply = useCallback(
+    (text: string, a2ui: A2uiReply) => sendMessage(text, { a2uiReply: a2ui }),
+    [sendMessage]
+  );
+
   const isEmpty = !isThreadLoading && processedMessages.length === 0;
   const canSend = !submitDisabled && input.trim().length > 0;
 
@@ -571,8 +602,9 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
             </div>
           ) : (
             <div className="mx-auto w-full max-w-[760px] px-6 pt-6 pb-8">
-              {processedMessages.map((data) => {
+              {processedMessages.map((data, index) => {
                 const messageId = data.message.id;
+                const reply = repliesAfter[index];
                 const toolBatches = messageId ? toolBatchesByHead.get(messageId) : undefined;
                 return (
                   <ChatMessage
@@ -586,6 +618,9 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
                     approvals={approvals}
                     stream={stream}
                     subagentRuns={subagentRuns}
+                    cardReply={reply}
+                    canAnswerCard={reply === undefined && !submitDisabled}
+                    onCardReply={sendCardReply}
                   />
                 );
               })}

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStream } from "@langchain/react";
 import { type Assistant } from "@langchain/langgraph-sdk";
 import { BaseMessage, HumanMessage } from "@langchain/core/messages";
+import { A2UI_REPLY_KEY, type A2uiReply } from "@/app/lib/a2ui";
 import type { TodoItem, ToolApprovalInterruptData } from "@/app/types/types";
 import { useClient } from "@/providers/ClientProvider";
 import { useQueryState } from "nuqs";
@@ -103,14 +104,25 @@ export function useChat({
   );
 
   const sendMessage = useCallback(
-    (content: string) => {
+    (content: string, options?: { a2uiReply?: A2uiReply }) => {
       // A new message starts a new turn (resuming an interrupt doesn't).
       stopTiming();
       // Optimistic echo is built in: the message renders immediately with a
       // client-minted id that the server echo reconciles against.
       stream
         .submit(
-          { messages: [new HumanMessage(content)] },
+          {
+            messages: [
+              new HumanMessage({
+                content,
+                // Answers sent from an A2UI card keep the card's data model,
+                // which the card replays when the thread is reopened.
+                additional_kwargs: options?.a2uiReply
+                  ? { [A2UI_REPLY_KEY]: options.a2uiReply }
+                  : {},
+              }),
+            ],
+          },
           { config: buildSubmitConfig({ recursion_limit: 100 }) }
         )
         .catch((error: unknown) => {

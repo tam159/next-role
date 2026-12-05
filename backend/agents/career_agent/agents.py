@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from backend.agents.career_agent import prompts as _prompts
+from backend.agents.career_agent.a2ui import show_ui
 from backend.agents.career_agent.execute_approval import execute_interrupt_on
 from backend.agents.career_agent.middleware import (
     PREFERENCES_PATH,
@@ -11,6 +12,7 @@ from backend.agents.career_agent.middleware import (
     UtcDatetimeMiddleware,
 )
 from backend.agents.career_agent.object_backend import ObjectStoreBackend
+from backend.agents.career_agent.quiz import present_quiz
 from backend.agents.career_agent.sandbox_backend import make_default_backend
 from backend.agents.career_agent.scope import kv_namespace
 from backend.agents.career_agent.tools import (
@@ -201,6 +203,8 @@ def build_career_agent(
             _parse_document,
             _extract_jd,
             _render_battlecard_pdf,
+            present_quiz,
+            show_ui,
         ],
         subagents=load_subagents(
             CAREER_AGENT_DIR / "subagents.yaml",
