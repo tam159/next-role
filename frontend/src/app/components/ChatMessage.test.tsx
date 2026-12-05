@@ -36,6 +36,26 @@ vi.mock("@/app/components/charts/ChartCard", () => ({
     <div data-testid="chart-card" data-call={toolCall.id} />
   ),
 }));
+vi.mock("@/app/components/a2ui/A2uiToolCard", () => ({
+  A2uiToolCard: ({
+    toolCall,
+    reply,
+    canAnswer,
+    onReply,
+  }: {
+    toolCall: { id: string };
+    reply?: { text: string };
+    canAnswer: boolean;
+    onReply?: (text: string, a2ui: unknown) => void;
+  }) => (
+    <button
+      data-testid={`a2ui-card-${toolCall.id}`}
+      data-reply={reply?.text ?? ""}
+      data-can-answer={String(canAnswer)}
+      onClick={() => onReply?.("picked", { surfaceId: "s", data: {} })}
+    />
+  ),
+}));
 vi.mock("@/app/components/SubagentCard", () => ({
   SubagentCard: ({
     snapshot,
@@ -202,5 +222,33 @@ describe("ChatMessage", () => {
     });
 
     expect(screen.getByTestId("chart-card")).toHaveAttribute("data-call", "chart-1");
+  });
+
+  it("renders both A2UI tools as cards wired to the reply and the answer handler", () => {
+    const onCardReply = vi.fn();
+    renderMessage(new AIMessage(""), {
+      toolCalls: [
+        toolCall({ id: "quiz-1", name: "present_quiz" }),
+        toolCall({ id: "ui-1", name: "show_ui" }),
+      ],
+      cardReply: { text: "Two-phase commit" },
+      canAnswerCard: true,
+      onCardReply,
+    });
+
+    const quiz = screen.getByTestId("a2ui-card-quiz-1");
+    expect(screen.getByTestId("a2ui-card-ui-1")).toBeInTheDocument();
+    expect(quiz).toHaveAttribute("data-reply", "Two-phase commit");
+    expect(quiz).toHaveAttribute("data-can-answer", "true");
+    quiz.click();
+    expect(onCardReply).toHaveBeenCalledExactlyOnceWith("picked", { surfaceId: "s", data: {} });
+  });
+
+  it("keeps an A2UI card locked unless told it can be answered", () => {
+    renderMessage(new AIMessage(""), {
+      toolCalls: [toolCall({ id: "ui-1", name: "show_ui" })],
+    });
+
+    expect(screen.getByTestId("a2ui-card-ui-1")).toHaveAttribute("data-can-answer", "false");
   });
 });

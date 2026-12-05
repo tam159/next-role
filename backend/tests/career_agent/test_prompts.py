@@ -198,6 +198,8 @@ def test_assembled_prompt_and_tools_snapshot(monkeypatch) -> None:
         "parse_document",
         "extract_jd",
         "render_battlecard_pdf",
+        "present_quiz",
+        "show_ui",
     }
     assert expected_tools <= names, f"missing tools: {expected_tools - names}"
     # Retired: 0.7's write_file already has write-or-replace semantics.

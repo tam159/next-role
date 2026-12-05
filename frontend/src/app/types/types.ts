@@ -3,6 +3,8 @@ export interface ToolCall {
   name: string;
   args: Record<string, unknown>;
   result?: string;
+  /** The tool message's artifact: data for the UI that the model never reads. */
+  artifact?: unknown;
   status: "pending" | "completed" | "error" | "interrupted";
 }
 
