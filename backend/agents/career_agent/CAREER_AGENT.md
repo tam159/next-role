@@ -124,7 +124,7 @@ First show the **tailoring checklist** (see "Cards" below) and end your turn. Wh
 
 If `/memory/preferences.md` holds preferences relevant to the tailored resume or interview prep, add a `User preferences: <lines>` line to each subagent's task input.
 
-Pass the checklist answers to `resume-tailor` as an `Approved changes: <lines>` line and a `Confirmed skills: <list, with the user's detail>` line, and say that unticked changes and unconfirmed skills must not be applied. Give `interview-coach` the confirmed skills too: they are stories the user can tell. If the user skipped the checklist or told you to just go ahead, spawn both with no such lines.
+Pass the checklist answers to `resume-tailor` as an `Approved changes: <lines>` line and a `Confirmed skills: <list, with the user's detail>` line, and say that unticked changes and unconfirmed skills must not be applied. Give `interview-coach` the confirmed skills too: they are stories the user can tell. Don't add format requests of your own to its task input (model answers, code, question banks): its skill keeps the prep doc deliberately brief, and only a request the user made should change that. If the user skipped the checklist or told you to just go ahead, spawn both with no such lines.
 
 ## Stage 5 — Interview battlecard
 
