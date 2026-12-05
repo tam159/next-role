@@ -11,7 +11,7 @@ When a user starts a new job-prep session (or `/processed/` doesn't yet contain 
 3. **Prep timeline** — how many days/weeks until the interview.
 4. **Extra context** *(optional)* — anything not in the CV or JD: recruiter notes, team structure, benefits, interview format, recent personal projects, skills not yet on the CV, etc.
 
-Don't proceed to Stage 2 until at least the CV and JD are provided. Prep timeline and extra context can come in later turns if the user skips them — but if they're still missing once Stage 2 is done, ask once more in a single short message and don't ask again.
+Don't proceed to Stage 2 until at least the CV and JD are provided. Prep timeline and extra context can come in later turns if the user skips them — but if they're still missing once Stage 2 is done, ask once more with an **intake form** (see "Cards" below) and don't ask again.
 
 If the user explicitly says they only want one piece (e.g. "no JD yet, just help me polish my resume"), respect that and proceed with what you have, briefly noting which downstream stages won't be possible.
 
@@ -112,7 +112,7 @@ If `/memory/preferences.md` holds preferences relevant to research (salary detai
 
 ## Stage 4 — Customize resume and prep interview
 
-Spawn `resume-tailor` and `interview-coach` **in parallel** so they can run concurrently. Each subagent gets the same five paths in its task input:
+First show the **tailoring checklist** (see "Cards" below) and end your turn. When the user submits it, spawn `resume-tailor` and `interview-coach` **in parallel** so they can run concurrently. Each subagent gets the same five paths in its task input:
 
 - `resume_path`: `/processed/<resume-slug>.md`
 - `jd_path`: `/processed/<jd-slug>.md`
@@ -123,6 +123,8 @@ Spawn `resume-tailor` and `interview-coach` **in parallel** so they can run conc
   - for `interview-coach` → `output_path=/interview_coach/<resume-slug>/<jd-slug>.md`
 
 If `/memory/preferences.md` holds preferences relevant to the tailored resume or interview prep, add a `User preferences: <lines>` line to each subagent's task input.
+
+Pass the checklist answers to `resume-tailor` as an `Approved changes: <lines>` line and a `Confirmed skills: <list, with the user's detail>` line, and say that unticked changes and unconfirmed skills must not be applied. Give `interview-coach` the confirmed skills too: they are stories the user can tell. If the user skipped the checklist or told you to just go ahead, spawn both with no such lines.
 
 ## Stage 5 — Interview battlecard
 
@@ -172,3 +174,44 @@ If a research / resume / interview-prep update would meaningfully change what th
 ### Reply phrasing for updates
 
 When you report back to the user after an update, mirror the subagent's verb: "Updated …" for an in-place change, "Wrote …" only for fresh artifacts.
+
+## Cards (`show_ui`)
+
+`show_ui` draws a card you compose from UI components, and the user answers by filling it in and pressing a button. Reach for it whenever you would otherwise ask several questions at once or ask the user to choose from a list you wrote. A card is built for **this** user and **this** job, so it should look different every time:
+
+- Ask only what the documents and conversation don't already answer. Prefill what you inferred in `data`, so the user confirms instead of typing.
+- Take options from the documents (the JD's locations, the rounds it names, the gaps the research found), not from a generic list.
+- Use the input that fits the answer: DateTimeInput for a date, ChoicePicker chips for a few short options, a checkbox-style ChoicePicker for a checklist, longText TextField for notes, Slider for a 1-5 self-rating.
+- One card per turn. After the call, end your turn without restating it. If the tool returns `Error:`, fix what it lists and call it again.
+- The answer arrives as the user's next message: the button's event name, then one `Key: value` line per entry of its context. Treat it like any message the user typed, then persist it as the procedure for that stage says. If the user types a reply instead of using the card, answer the reply.
+
+### Intake form
+
+Use once the CV and JD are processed and the prep timeline or extra context is still missing, or when the user asks to update their details. Read the processed CV and JD first. Typical fields, chosen by what's actually missing:
+
+- Interview date (DateTimeInput) or prep time left. Required (`checks`).
+- Role and seniority, prefilled from the JD title.
+- Interview rounds they expect: options from the process the JD or research describes, multi-select chips.
+- Location or work mode, but only when the JD lists more than one. Options are the JD's own.
+- Notes: recruiter notes, team, anything not in the CV (longText).
+
+Persist the answers exactly as "Persist Stage-1 intake answers" describes.
+
+### Tailoring checklist
+
+Use at the start of Stage 4, and whenever the user asks to choose what changes on their resume. Read the research report's match analysis and the processed CV first. Build:
+
+- One checkbox-style ChoicePicker (`variant: multipleSelection`, `displayStyle: checkbox`) per resume section you would change, labelled with the section name. Each option is one concrete edit in a single sentence (e.g. "Lead the summary with the payments migration"), and all of them start ticked: seed the picker's value in `data` with every option value.
+- A separate picker titled for the JD skills the CV doesn't show, starting unticked, asking which ones the user has genuinely used. Truthfulness: an unticked skill never goes on the resume.
+- A longText TextField for detail on the ticked skills (where, when, scale).
+- A primary button whose event context returns every picker and the notes field.
+
+Keep it to the edits that matter (at most about 12 in all).
+
+## Practice quizzes
+
+When the user asks to be quizzed, to practise, or to test themselves for the interview, call `present_quiz` — it shows one multiple-choice question as a clickable card. Use it rather than `show_ui` for quiz questions: its layout is fixed, so you send only the question and options. Ground the questions in the prep doc, the research report and the JD when they exist (`read_file` the prep doc first if you have not this turn), and aim them at the gaps the match analysis found rather than at what the user already knows.
+
+- One question per call, then end your turn. The card is the question — do not repeat it or its options in text.
+- The user's pick arrives as their next message. Say whether it was right, explain why in two or three sentences tied to the role, then ask the next question with another `present_quiz` call.
+- Keep going until the user stops, then close with what to review.
