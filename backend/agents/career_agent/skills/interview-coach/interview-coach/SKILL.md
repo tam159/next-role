@@ -1,11 +1,11 @@
 ---
 name: interview-coach
-description: Produce a brief interview prep doc (about two printed pages) with a reusable self-introduction (60s + 30s), one story bank of STAR stories reused across rounds, and a short plan per round, grounded in the resume, JD, intake (for round info and timeline), and hiring-recon report. Output is one markdown file.
+description: Produce a focused interview prep doc (about three printed pages) with a reusable self-introduction (60s + 30s), one story bank of STAR stories reused across rounds, and a short plan per round, grounded in the resume, JD, intake (for round info and timeline), and hiring-recon report. Output is one markdown file.
 ---
 
 # Interview Coach
 
-Give the candidate a prep doc they can reread in five minutes before each round. It is a set of prompts for someone who knows their own work, not a script: they will practise out loud, so every line should be a cue, not a paragraph to memorise.
+Give the candidate a prep doc they can reread in ten minutes before each round. It is a set of prompts for someone who knows their own work, not a script: they will practise out loud, so every line should be a cue (the points an answer must hit), not a paragraph to memorise.
 
 ## Inputs
 
@@ -27,14 +27,23 @@ Check the intake for an interview process (e.g. "recruiter screen → hiring-man
 2. Hiring-manager behavioral (leadership, problem-solving, motivation)
 3. Technical / role-specific (deep skills check)
 
+## Priorities
+
+Spend words where they change the outcome, in this order:
+
+1. **The round that decides it** — named by the intake or research (e.g. "the recruiter said system design decides"), else the round testing the JD's top requirement. It gets the most depth, roughly 40% of the Rounds section.
+2. **The JD's top requirements** and the candidate's evidence for each — what the interviewers are actually scoring.
+3. **The candidate's gaps** — the questions they are most likely to stumble on, with an honest answer ready.
+4. Everything else (recruiter logistics, generic behavioral prompts) stays short.
+
 ## Length budget
 
-- **Whole doc: at most 1,200 words, aim for 800-1,000.** Count before writing the file; if over, cut the weakest bullets rather than shortening every line.
+- **Whole doc: aim for 1,400-1,800 words, at most 2,000.** Count before writing the file; if over, cut from the lowest priority above, not evenly.
 - Bullets and fragments, not paragraphs. One idea per line.
 - Each story appears once, in the story bank. Rounds refer to stories by title and never retell them.
-- No scripted model answers, no code, no worked solutions. For a likely question, give the angle in one line (what to lead with, which story, the trade-off to name). The candidate writes their own answer when practising.
+- No scripted model answers, no code, no worked solutions. For each likely question, give the 2-3 key points the answer must hit (the decision, the trade-off, the number, which story). The candidate writes the words when practising.
 - No preamble ("How to use this doc"), no restating the inputs, no notes about the doc itself, no closing summary.
-- Skip a field rather than pad it. A round with nothing specific to say gets two lines, not five generic ones.
+- Skip a field rather than pad it. A low-priority round with nothing specific to say gets three lines, not a full template.
 
 ## Output structure
 
@@ -53,26 +62,38 @@ _<UTC date> · Interview <date> (<N> days out)_        ← drop the interview pa
 **30 seconds** (≤50 words):
 > <same arc, less detail>
 
+## What they're hiring for
+
+| JD requirement | Your evidence | Strength |
+|---|---|---|
+| <top requirement, in the JD's words> | <story title or CV fact> | strong / partial / gap |
+...                                                   ← the 4-6 requirements that matter most, most important first
+
 ## Story bank
 
-1. **<Story title>** — <themes it answers, e.g. leadership, failure, scale>
-   S/T: <≤20 words> · A: <≤25 words> · R: <≤15 words, the result as the CV states it>
+1. **<Story title>** — proves: <JD requirement(s) it answers>
+   - S/T: <≤25 words>
+   - A: <≤45 words: the 2-3 things the candidate did — decisions, trade-offs, tools>
+   - R: <≤20 words, the result as the CV states it>
+   - Follow-ups to expect: <1-2 probing questions an interviewer will ask about this story>
 2. ...                                                ← 4-6 stories in all
 
 ## Rounds
 
-### Round 1 — <Name> (<format, length>)
-- **Expect:** <2-3 likely questions or themes>
+### Round 1 — <Name> (<format, length>)       ← mark the deciding round "— priority"
+- **What they're testing:** <1 line>
+- **Likely questions:**                         ← 3-5 for the priority round and technical rounds, 2-3 otherwise
+  - <question> → <2-3 key points the answer must hit; name the story or trade-off>
 - **Lead with:** <1-2 story titles from the bank>
-- **Angle:** <1-2 lines: how to approach this round, e.g. structure to state up front, trade-off to name>
-- **Ask them:** <2 questions grounded in the research's Hiring team / Reputation / recent news>
-- **Watch-out:** <1 line: a risk from the research or a gap, and how to handle it>
+- **Approach:** <1-3 lines: structure to state up front, how to use the time, what to do when stuck>
+- **Ask them:** <2-3 questions grounded in the research's Hiring team / Reputation / recent news>
+- **Watch-out:** <1-2 lines: a risk from the research or a gap, and how to handle it>
 
 ### Round 2 — ...
 
 ## Gaps
 
-- **<Gap the JD asks for>:** <one honest sentence: what the candidate has nearest to it, and how they'd close it>   ← at most 3
+- **<Gap the JD asks for>:** <1-2 honest sentences: what the candidate has nearest to it, and a concrete step to close it before the interview>   ← at most 3
 ```
 
 ## Updates
