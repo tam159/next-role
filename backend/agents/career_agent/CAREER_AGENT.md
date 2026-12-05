@@ -124,6 +124,8 @@ Spawn `resume-tailor` and `interview-coach` **in parallel** so they can run conc
 
 If `/memory/preferences.md` holds preferences relevant to the tailored resume or interview prep, add a `User preferences: <lines>` line to each subagent's task input.
 
+Don't add format requests of your own to `interview-coach`'s task input (model answers, code, question banks): its skill keeps the prep doc deliberately brief, and only a request the user made should change that.
+
 ## Stage 5 — Interview battlecard
 
 You generate the battlecard yourself, applying the `interview-battlecard` skill. No subagent is involved.
