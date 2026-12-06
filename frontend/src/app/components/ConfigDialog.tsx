@@ -86,7 +86,7 @@ export function ConfigDialog({ open, onOpenChange, onSave, initialConfig }: Conf
                 </Label>
                 <Input
                   id="mainAgentModel"
-                  placeholder="anthropic:claude-sonnet-5-5"
+                  placeholder="google_genai:gemini-4-neon"
                   value={mainAgentModel}
                   onChange={(e) => setMainAgentModel(e.target.value)}
                 />
@@ -97,7 +97,7 @@ export function ConfigDialog({ open, onOpenChange, onSave, initialConfig }: Conf
                 </Label>
                 <Input
                   id="subagentModel"
-                  placeholder="anthropic:claude-sonnet-5-5"
+                  placeholder="google_genai:gemini-4-neon"
                   value={subagentModel}
                   onChange={(e) => setSubagentModel(e.target.value)}
                 />

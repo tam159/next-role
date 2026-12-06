@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 # subagent usage guidance plus the subagent list in the `task` TOOL description
 # ({available_agents}); CAREER_AGENT.md adds the per-stage task-input templates.
 
-_MODEL = "anthropic:claude-sonnet-5-5"
+_MODEL = "google_genai:gemini-4-neon"
 
 _backend = CompositeBackend(
     # Default route, picked by SANDBOX_PROVIDER at graph build time: `none`

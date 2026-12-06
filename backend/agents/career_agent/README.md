@@ -66,7 +66,7 @@ subagents=[
     {
         "name": "researcher",
         "description": "Research topics before writing...",
-        "model": "anthropic:claude-sonnet-5-5",
+        "model": "google_genai:gemini-4-neon",
         "system_prompt": "You are a research assistant. Read the `web-research` skill for the full workflow, then execute it using user inputs.",
         "tools": [web_search],
         "skills": ["skills/researcher/"],

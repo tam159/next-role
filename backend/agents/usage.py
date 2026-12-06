@@ -92,6 +92,7 @@ def quota_settings() -> QuotaSettings:
 #: USD per 1M tokens: (input, output, cache read, cache write), matched by the
 #: longest model-name substring. List prices — an estimate, not an invoice.
 _PRICES: dict[str, tuple[float, float, float, float]] = {
+    "gemini-4-neon": (3.0, 15.0, 0.15, 3.0),
     "claude-fable": (10.0, 50.0, 0.25, 12.5),
     "claude-opus-5-5": (4.0, 20.0, 0.2, 5.0),
     "claude-opus": (5.0, 25.0, 0.5, 6.25),
@@ -103,7 +104,7 @@ _PRICES: dict[str, tuple[float, float, float, float]] = {
 
 #: Unknown models (other providers, new releases) are priced like the default
 #: model rather than as free, so a meter never under-counts to zero.
-_FALLBACK_PRICE = _PRICES["claude-sonnet-5"]
+_FALLBACK_PRICE = _PRICES["gemini-4-neon"]
 
 
 def _price_for(model: str | None) -> tuple[float, float, float, float]:
