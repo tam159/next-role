@@ -5,7 +5,7 @@ hiring-recon:
     (market context, salary range bracketed by location), then produce a match
     analysis. The caller MUST pass: resume_path, jd_path, intake_path (optional),
     output_path. Output is one markdown file at the output path.
-  model: anthropic:claude-sonnet-5-5
+  model: google_genai:gemini-4-neon
   tools:
     - web_search
     - web_extract
@@ -31,7 +31,7 @@ resume-tailor:
     resume_path, jd_path, intake_path (optional), research_path, yaml_path. The
     YAML is written to yaml_path and the .pdf sibling is published next to it
     under `/tailored_resume/<resume>/`.
-  model: anthropic:claude-sonnet-5-5
+  model: google_genai:gemini-4-neon
   tools:
     - render_resume_pdf
   skills:
@@ -57,7 +57,7 @@ interview-coach:
     round info and timeline), and the hiring-recon report. Caller MUST pass:
     resume_path, jd_path, intake_path, research_path, output_path. Output is one
     markdown file at `/interview_coach/<resume>/<jd>.md`.
-  model: anthropic:claude-sonnet-5-5
+  model: google_genai:gemini-4-neon
   skills:
     - skills/interview-coach/
   system_prompt: |

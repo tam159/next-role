@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 #: Same bake-time default as the career agent, so the frontend's model picker
 #: (`configurable.main_agent_model`, read by ModelOverrideMiddleware) behaves
 #: identically for both agents.
-_MODEL = "anthropic:claude-sonnet-5-5"
+_MODEL = "google_genai:gemini-4-neon"
 
 #: KV/object root for this agent's artifacts. Registered in
 #: `object_storage.AREA_ROOTS`, which is what maps `/charts/` and `/reports/`

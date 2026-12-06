@@ -69,10 +69,24 @@ def test_sonnet_cost_bills_cache_tokens_at_their_own_rates():
     assert cost == pytest.approx((20_000 + 16_000 + 25_000 + 20_000) / 1_000_000)
 
 
+def test_gemini_4_neon_cost_bills_cached_input_at_discounted_rate():
+    # 100k input of which 80k cache reads, 2k output.
+    tokens = TokenUsage(
+        input_tokens=100_000,
+        output_tokens=2_000,
+        cache_read_tokens=80_000,
+    )
+
+    cost = tokens.cost_usd("gemini-4-neon")
+
+    # 20k x $3 + 80k x $0.15 + 2k x $15, per 1M
+    assert cost == pytest.approx((60_000 + 12_000 + 30_000) / 1_000_000)
+
+
 def test_unknown_models_are_priced_like_the_default_not_free():
     tokens = TokenUsage(input_tokens=1_000_000)
 
-    assert tokens.cost_usd("some-new-model") == pytest.approx(2.0)
+    assert tokens.cost_usd("some-new-model") == pytest.approx(3.0)
 
 
 def test_usage_metadata_parsing_reads_langchain_cache_details():
