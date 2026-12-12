@@ -2,6 +2,8 @@
 
 The manual for running NextRole's **core app** (frontend, backend agent server, core-server, Postgres, Redis) on one Vultr VPS, with binary artifacts in Cloudflare R2, Google-only sign-in, a fixed Claude Sonnet 5.5 model, and per-user usage quotas sized for a $100 Anthropic API credit. The analytics stack (ClickHouse, Dagster, dbt, Cube, Superset) and the analytics agent are out of scope.
 
+Production now runs this stack on Oracle Cloud. To deploy updates and operate it, see [`deploy/oracle/README.md`](../oracle/README.md).
+
 ```
 Browser ──https──▶ Cloudflare (DNS + proxy, TLS) ──https──▶ Vultr VPS (Singapore)
                                                              Caddy :443
