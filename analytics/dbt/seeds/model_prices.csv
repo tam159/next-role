@@ -39,6 +39,7 @@ gpt-4.1-mini%,0.4,1.6
 gpt-4.1%,2,8
 o3%,2,8
 o4-mini%,1.1,4.4
+gemini-helium%,1.5,7.5
 gemini-4-carbon%,4,20
 gemini-4-argon%,4,20
 gemini-4-neon%,3,15
