@@ -397,9 +397,11 @@ class ModelOverrideMiddleware(AgentMiddleware):
     1. **Model override.** Reads two `RunnableConfig.configurable` keys:
          - `main_agent_model` — applies to the top-level career_agent call.
          - `subagent_model`   — applies to every declarative subagent call.
-       When the matching key is missing/empty or `init_chat_model` fails, the
-       bake-time default (`_MODEL` in `agents.py`; `model:` in `subagents.yaml`)
-       still wins. With `MODEL_OVERRIDE_ENABLED=false` both keys are ignored
+       When the matching key is missing, `None` or empty, or `init_chat_model`
+       fails, the bake-time default (`_MODEL` in `agents.py`; `model:` in
+       `subagents.yaml`) still wins. The UI relies on this: it sends `None` for a
+       blank setting to clear the override stored on the thread by an earlier run.
+       With `MODEL_OVERRIDE_ENABLED=false` both keys are ignored
        (see `model_override_enabled`) — the shared-deployment model lock.
 
     2. **Disable streaming for subagents (rollback lever).** When

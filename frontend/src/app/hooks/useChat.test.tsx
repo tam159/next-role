@@ -215,7 +215,7 @@ describe("sendMessage", () => {
     expect(toast.error).toHaveBeenCalledWith("You've used all 10 runs for the last 24 hours.");
   });
 
-  it("omits model overrides when no user config is stored", async () => {
+  it("sends null for both models when no user config is stored", async () => {
     const { result, stream } = await setup({ config: null });
 
     act(() => {
@@ -226,7 +226,52 @@ describe("sendMessage", () => {
     expect(options.config).toEqual({
       tags: ["prod"],
       recursion_limit: 100,
-      configurable: { base_key: "base" },
+      configurable: { base_key: "base", main_agent_model: null, subagent_model: null },
+    });
+  });
+
+  it("clears an override on the next run once its setting is blanked", async () => {
+    const connection = { deploymentUrl: "http://x", assistantId: "a" };
+    const { result, stream } = await setup({
+      config: { ...connection, mainAgentModel: "claude-big", subagentModel: "claude-small" },
+    });
+    const sentConfigurable = () => stream.submit.mock.calls.at(-1)?.[1].config.configurable;
+
+    act(() => {
+      result.current.sendMessage("first");
+    });
+    expect(sentConfigurable()).toMatchObject({
+      main_agent_model: "claude-big",
+      subagent_model: "claude-small",
+    });
+
+    // Explicit nulls: the server would otherwise reuse the thread's stored values.
+    getConfigMock.mockReturnValue({ ...connection, subagentModel: "claude-other" });
+    act(() => {
+      result.current.sendMessage("second");
+    });
+    expect(sentConfigurable()).toMatchObject({
+      main_agent_model: null,
+      subagent_model: "claude-other",
+    });
+  });
+
+  it("falls back to the assistant's own model when the setting is blank", async () => {
+    const { result, stream } = await setup({
+      activeAssistant: {
+        ...assistant,
+        config: { configurable: { main_agent_model: "assistant-model" } },
+      } as unknown as Assistant,
+    });
+
+    act(() => {
+      result.current.sendMessage("hi");
+    });
+
+    const [, options] = stream.submit.mock.calls[0];
+    expect(options.config.configurable).toEqual({
+      main_agent_model: "assistant-model",
+      subagent_model: null,
     });
   });
 });
@@ -242,7 +287,12 @@ describe("resumeInterrupt / stopStream", () => {
     expect(stream.respond).toHaveBeenCalledTimes(1);
     expect(stream.respond).toHaveBeenCalledWith(
       { decision: "approve" },
-      { config: { tags: ["prod"], configurable: { base_key: "base" } } }
+      {
+        config: {
+          tags: ["prod"],
+          configurable: { base_key: "base", main_agent_model: null, subagent_model: null },
+        },
+      }
     );
     expect(onHistoryRevalidate).toHaveBeenCalledTimes(1);
   });
