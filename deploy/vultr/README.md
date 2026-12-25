@@ -21,7 +21,7 @@ Placeholders used below: `next-role.dev` (the zone already on Cloudflare), `app.
 | File | Purpose |
 | --- | --- |
 | `docker-compose.yml` | Production stack: Caddy, frontend (`next build`, standalone), backend + core-server (no hot reload, no bind mounts), Postgres, Redis, and a one-shot `auth-migrate`. Core only: no SeaweedFS (R2 instead), no analytics stack, only `career_agent` registered. Only Caddy publishes a port. |
-| `Caddyfile` | TLS with the Cloudflare Origin certificate, `app.` → frontend, `api.` → backend with SSE flushing, and `404` for `/docs`, `/openapi.json`, `/info`, `/metrics`, `/noauth`. |
+| `Caddyfile` | TLS with the Cloudflare Origin certificate, `app.` → frontend, `api.` → backend with SSE flushing, `404` for `/docs`, `/openapi.json`, `/metrics`, `/noauth`, and `/info` reduced to the two stream flags the frontend reads. |
 | `.env.example` | Every production setting, with the recommended limits filled in. |
 | `google-oauth-logo.png` | 120×120 logo for the Google consent screen (Part 3, step 4), cut from `docs/images/next-role-logo-transparent.png`. |
 
