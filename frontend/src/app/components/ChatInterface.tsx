@@ -178,10 +178,8 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
     focusComposerNonce,
   } = useChatContext();
 
-  // HITL approval state. `getThreadInterrupts` reads the ThreadStream record
-  // (live subagent interrupts never reach `interrupts`); the ref keeps the
-  // accessor referentially stable so the hook's derivation isn't re-run per
-  // render.
+  // HITL approval state. The ref keeps `getThreadInterrupts` referentially
+  // stable so the hook's derivation isn't re-run per render.
   const streamRef = useRef(stream);
   streamRef.current = stream;
   const getThreadInterrupts = useCallback(() => streamRef.current.getThread()?.interrupts, []);
@@ -194,10 +192,9 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
   });
   const { interruptedToolCallIds } = approvals;
 
-  // The v2 protocol coerces ANY new input on an interrupted thread into a
-  // resume (`Command(resume=<input>)`) — a chat message would crash the HITL
-  // middleware, which expects `{decisions: [...]}`. So while a review is
-  // pending the composer locks; Reject-with-message is the channel for
+  // A chat message is no answer to a pending review: the HITL middleware
+  // expects `{decisions: [...]}`. So while a review is pending the composer
+  // locks; Reject-with-message is the channel for
   // "never mind, do something else instead".
   const reviewPending = approvals.pendingApprovals.length > 0 || interrupts.length > 0;
 
@@ -501,7 +498,10 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
       replies[index] = next;
       const { message } = processedMessages[index];
       if (message.type === "human") {
-        next = { text: message.text, a2ui: readA2uiReply(message.additional_kwargs) };
+        next = {
+          text: extractStringFromMessageContent(message),
+          a2ui: readA2uiReply(message.additional_kwargs),
+        };
       }
     }
     return replies;
