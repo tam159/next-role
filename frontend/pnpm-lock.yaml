@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@a2ui/react':
-        specifier: 0.17.0
-        version: 0.17.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)
+        specifier: 0.17.3
+        version: 0.17.3(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)
       '@a2ui/web_core':
-        specifier: 0.17.0
-        version: 0.17.0
+        specifier: 0.19.1
+        version: 0.19.1
       '@langchain/core':
         specifier: ^1.5.7
         version: 1.5.7
@@ -213,21 +213,21 @@ importers:
 
 packages:
 
-  '@a2ui/markdown-it@0.2.5':
-    resolution: {integrity: sha512-BXB9JRgRBj+EGXdKF+2R+DpTUMBdoV8PfXHpu+ET6aYe7nrq02ds7ynXmVCLLgFsy1BQwDm+LMU1A2zuPHv4sw==}
+  '@a2ui/markdown-it@0.2.7':
+    resolution: {integrity: sha512-dbPfrhSc0zduPyj+8+u+s4UM+oGlTlHhYJDOorKdi1bjXQVrOXocSESgG85DsdE4kY9cHxzdxQJYNm0kVFwQOA==}
     peerDependencies:
-      '@a2ui/web_core': ^0.17.0
+      '@a2ui/web_core': ^0.19.0
 
-  '@a2ui/react@0.17.0':
-    resolution: {integrity: sha512-mDBFRJ8/qIoIQvPCwLCzZs76vYIPl3qyyFZvBLqDUzTaN7w2FraMWmQ1cbhRz3ZrjC7ez604YuyzlEf2MVXfcg==}
+  '@a2ui/react@0.17.3':
+    resolution: {integrity: sha512-2/WQ3Wc+BSSHOu/hd07AsMC41dWMdjPXLgKmjuQ1qQeXWZuD9b8Yd3xukgxB2mM/if6dr6zHsLe0/Gu5qOxrqw==}
     engines: {node: '>=18.0.0'}
     peerDependencies:
       react: ^17.0.0 || ^18.0.0 || ^19.0.0
       react-dom: ^17.0.0 || ^18.0.0 || ^19.0.0
       zod: ^3.25.76
 
-  '@a2ui/web_core@0.17.0':
-    resolution: {integrity: sha512-L6csYlyQk5G3JKaYzA1nppDkEk98t0JItB+cHZ6JcQP6+TXpY4nArxXN9i7DMxS1EGeOUx8cgbdjMbWePbCehw==}
+  '@a2ui/web_core@0.19.1':
+    resolution: {integrity: sha512-f538frGzqOH/XguRu6B53mCZqCPlpQoZcFXtah5bREuqfrDj1Ezzrbq1cMBiMHAvgPI2YUH0SqiWS2BbT4DYAw==}
 
   '@adobe/css-tools@4.5.0':
     resolution: {integrity: sha512-6OzddxPio9UiWTCemp4N8cYLV2ZN1ncRnV1cVGtve7dhPOtRkleRyx32GQCYSwDYgaHU3USMm84tNsvKzRCa1Q==}
@@ -3413,23 +3413,23 @@ packages:
 
 snapshots:
 
-  '@a2ui/markdown-it@0.2.5(@a2ui/web_core@0.17.0)':
+  '@a2ui/markdown-it@0.2.7(@a2ui/web_core@0.19.1)':
     dependencies:
-      '@a2ui/web_core': 0.17.0
+      '@a2ui/web_core': 0.19.1
       dompurify: 3.5.2
       markdown-it: 14.3.3
 
-  '@a2ui/react@0.17.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)':
+  '@a2ui/react@0.17.3(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)':
     dependencies:
-      '@a2ui/markdown-it': 0.2.5(@a2ui/web_core@0.17.0)
-      '@a2ui/web_core': 0.17.0
+      '@a2ui/markdown-it': 0.2.7(@a2ui/web_core@0.19.1)
+      '@a2ui/web_core': 0.19.1
       clsx: 2.1.1
       markdown-it: 14.3.3
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
       zod: 4.6.7
 
-  '@a2ui/web_core@0.17.0':
+  '@a2ui/web_core@0.19.1':
     dependencies:
       '@lit/context': 1.1.6
       '@preact/signals-core': 1.14.5
