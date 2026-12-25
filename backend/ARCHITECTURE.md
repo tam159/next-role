@@ -519,7 +519,7 @@ restored by the worker, so storage scoping (§8) holds on `api-worker` pods exac
   the band is repeated in `server/api/api/mcp/_sdk.py` and a test keeps the two equal),
   `langchain-protocol<0.1` (wire format shared with the frontend SDK — bump both sides
   together).
-- **`langgraph-checkpoint-postgres>=3.2.1` is a contract floor, not staleness:**
+- **`langgraph-checkpoint-postgres>=3.3.0` is a contract floor, not staleness:**
   `core_server/checkpoint.py` drives that package's private stage-1 walk helpers
   (`_ingest_stage1_page` / `_try_advance_walks`) for delta-channel history (§3) and mirrors
   their SQL column contract (`ver_i`/`hb_i`/`inline_i`). Both changed shape in 3.1.2 and
