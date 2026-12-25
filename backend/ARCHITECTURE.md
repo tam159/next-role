@@ -241,7 +241,8 @@ The frontend uses the **v2 event-streaming protocol** (`@langchain/react` `useSt
 `POST|WebSocket /threads/{thread_id}/stream/events` + `POST /threads/{thread_id}/commands`,
 mounted in `server/api/api/event_streaming.py` behind `FF_V2_EVENT_STREAMING` (default
 `"true"`). The wire format is `langchain-protocol` (pre-1.0, shared with the frontend SDK's
-bundled copy — keep the two in lockstep).
+bundled copy — keep the two in lockstep; the backend may lead only by additive, optional
+fields, as 0.0.22 does over the SDK's 0.0.21).
 
 Cancellation travels a `:control` channel next to each run's stream, backed by a 300 s
 `SET` so a worker that enters late still sees the signal.
@@ -519,7 +520,7 @@ restored by the worker, so storage scoping (§8) holds on `api-worker` pods exac
   the band is repeated in `server/api/api/mcp/_sdk.py` and a test keeps the two equal),
   `langchain-protocol<0.1` (wire format shared with the frontend SDK — bump both sides
   together).
-- **`langgraph-checkpoint-postgres>=3.2.1` is a contract floor, not staleness:**
+- **`langgraph-checkpoint-postgres>=3.3.0` is a contract floor, not staleness:**
   `core_server/checkpoint.py` drives that package's private stage-1 walk helpers
   (`_ingest_stage1_page` / `_try_advance_walks`) for delta-channel history (§3) and mirrors
   their SQL column contract (`ver_i`/`hb_i`/`inline_i`). Both changed shape in 3.1.2 and
