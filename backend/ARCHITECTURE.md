@@ -241,7 +241,8 @@ The frontend uses the **v2 event-streaming protocol** (`@langchain/react` `useSt
 `POST|WebSocket /threads/{thread_id}/stream/events` + `POST /threads/{thread_id}/commands`,
 mounted in `server/api/api/event_streaming.py` behind `FF_V2_EVENT_STREAMING` (default
 `"true"`). The wire format is `langchain-protocol` (pre-1.0, shared with the frontend SDK's
-bundled copy — keep the two in lockstep).
+bundled copy — keep the two in lockstep; the backend may lead only by additive, optional
+fields, as 0.0.22 does over the SDK's 0.0.21).
 
 Cancellation travels a `:control` channel next to each run's stream, backed by a 300 s
 `SET` so a worker that enters late still sees the signal.

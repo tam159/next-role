@@ -22,15 +22,15 @@ authors = [
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-  "langchain>=1.5.3",
-  "langchain-aws>=1.10.0",
-  "langchain-openai>=1.8.4",
+  "langchain>=1.7.1",
+  "langchain-aws>=1.10.4",
+  "langchain-openai>=1.8.11",
   "langchain-openrouter>=0.3.1",
-  "langchain-anthropic>=1.7.11",
-  "langchain-google-genai>=4.5.1",
+  "langchain-anthropic>=1.9.3",
+  "langchain-google-genai>=4.6.1",
   "langchain-tavily>=0.2.18",
   "langgraph>=1.3.6,<2",
-  "deepagents>=0.7.41",
+  "deepagents>=0.7.56",
   "llama-cloud>=2.21.0",
   "pydantic-settings>=2.16.4",
   "python-dotenv>=1.2.4",
@@ -53,8 +53,9 @@ dependencies = [
   "httptools>=0.9.0; platform_system != 'Windows'",
   "httpx>=0.29.0",
   "jsonschema-rs>=0.44.1,<0.45",
-  "langchain-core>=1.8.3",
-  # v2 streaming wire format; >=0.0.18 matches the frontend SDK's bundled version
+  "langchain-core>=1.9.6",
+  # v2 streaming wire format, shared with the frontend SDK's bundled copy. The lock
+  # may lead the SDK only by additive, optional fields (0.0.22 vs its 0.0.21).
   "langchain-protocol>=0.0.18,<0.1",
   "langgraph-checkpoint>=4.4.2,<5",
   # Hard floor: core_server/checkpoint.py's delta-channel walk drives this package's

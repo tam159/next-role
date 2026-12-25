@@ -246,6 +246,13 @@ def test_grep_scopes_to_path(seeded):
     assert seeded.grep("hello", path="/elsewhere").matches == []
 
 
+def test_grep_ignore_case_is_opt_in(seeded):
+    assert seeded.grep("HELLO").matches == []
+
+    result = seeded.grep("HELLO", ignore_case=True)
+    assert [(m["path"], m["line"]) for m in result.matches or []] == [("/sub/notes.md", 1)]
+
+
 def test_grep_max_count_caps_total_matches(seeded):
     seeded.write("/sub/more.md", "hello again")
 
