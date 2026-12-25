@@ -269,11 +269,17 @@ def test_no_configurable_passes_request_through(middleware):
     assert received["request"] is request
 
 
-def test_empty_string_override_passes_request_through(middleware):
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.parametrize(
+    ("key", "metadata"),
+    [("main_agent_model", {}), ("subagent_model", {"lc_agent_name": "resume-tailor"})],
+)
+def test_blank_override_passes_request_through(middleware, key, metadata, blank):
+    """The UI sends `null` for a cleared model setting; it must mean "use the default"."""
     request, captured = _fake_request()
     received: dict = {}
 
-    config = {"configurable": {"main_agent_model": ""}, "metadata": {}}
+    config = {"configurable": {key: blank}, "metadata": metadata}
     with (
         patch(
             "backend.agents.career_agent.middleware.get_config",

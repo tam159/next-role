@@ -80,15 +80,21 @@ export function useChat({
   //   - any caller-supplied overrides (e.g. recursion_limit)
   // The middleware in backend/agents/career_agent/middleware.py reads
   // `configurable.main_agent_model` / `configurable.subagent_model`.
+  // Unless the deployment pins its models, both keys are always sent: the
+  // server merges `configurable` key by key over the thread's last run, so
+  // omitting a blank one would keep that run's override. `null` means "no
+  // override, use the default model".
   const buildSubmitConfig = useCallback(
     (extra?: Record<string, unknown>) => {
       const assistantConfig = (activeAssistant?.config ?? {}) as Record<string, unknown>;
       const assistantConfigurable = (assistantConfig.configurable ?? {}) as Record<string, unknown>;
       const userConfig = getConfig();
-      const modelOverrides: Record<string, string> = {};
+      const modelOverrides: Record<string, unknown> = {};
       if (isModelOverrideEnabled()) {
-        if (userConfig?.mainAgentModel) modelOverrides.main_agent_model = userConfig.mainAgentModel;
-        if (userConfig?.subagentModel) modelOverrides.subagent_model = userConfig.subagentModel;
+        modelOverrides.main_agent_model =
+          userConfig?.mainAgentModel || (assistantConfigurable.main_agent_model ?? null);
+        modelOverrides.subagent_model =
+          userConfig?.subagentModel || (assistantConfigurable.subagent_model ?? null);
       }
 
       return {
