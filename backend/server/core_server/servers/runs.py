@@ -565,6 +565,13 @@ class RunsServer(RunsServicer):
             rows = await db.fetch(base + " AND run.status = ANY(%s)", [*p, statuses])
             if not rows:
                 await context.abort(grpc.StatusCode.NOT_FOUND, "no matching runs to cancel")
+        if reason.startswith("taken:"):
+            # The active run absorbs this run's input, which only works for a run
+            # that has not started: a running one is neither taken nor cancelled.
+            rows = [r for r in rows if r["status"] == "pending"]
+            if not await cancel_runs(rows, action, reason):
+                await context.abort(grpc.StatusCode.NOT_FOUND, "run is no longer pending")
+            return Empty()
         await cancel_runs(rows, action, reason)
         return Empty()
 
