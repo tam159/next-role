@@ -4,7 +4,9 @@ from typing import TYPE_CHECKING
 
 from mcp.server.caching import CacheHint
 from mcp.server.lowlevel import Server
+from mcp.server.streamable_http import CONTENT_TYPE_SSE
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from starlette.datastructures import Headers
 
 from server.api import __version__
 from server.api.api.mcp._calls import ToolCallParams
@@ -48,14 +50,36 @@ SERVER.add_request_handler("tools/call", ToolCallParams, _call_tool)
 
 
 async def serve(scope: Scope, receive: Receive, send: Send) -> None:
+    trimmed = _with_trimmed_headers(scope)
     manager = StreamableHTTPSessionManager(
         SERVER,
         stateless=True,
-        json_response=True,
+        # An SSE response sends keepalive pings while a long tool call runs, so
+        # proxies with idle timeouts don't cut it off before the result arrives.
+        json_response=not _names_event_stream(Headers(scope=trimmed)),
         max_request_body_size=HTTP_MAX_REQUEST_BODY_BYTES,
     )
     async with manager.run():
-        await manager.handle_request(_with_trimmed_headers(scope), receive, send)
+        await manager.handle_request(trimmed, receive, send)
+
+
+def _names_event_stream(headers: Headers) -> bool:
+    for media_range in headers.get("accept", "").split(","):
+        media_type, *params = (part.strip().lower() for part in media_range.split(";"))
+        if media_type == CONTENT_TYPE_SSE and _quality(params) > 0:
+            return True
+    return False
+
+
+def _quality(params: list[str]) -> float:
+    for param in params:
+        name, _, value = param.partition("=")
+        if name.strip() == "q":
+            try:
+                return float(value.strip())
+            except ValueError:
+                return 0.0
+    return 1.0
 
 
 def _with_trimmed_headers(scope: Scope) -> Scope:

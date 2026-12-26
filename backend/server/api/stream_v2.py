@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, cast
 import structlog
 
 from server.api.asyncio import wait_if_not_done
-from server.api.feature_flags import USE_RUNTIME_CONTEXT_API
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -260,8 +259,7 @@ async def astream_state_v2(
                 coerce_stream_transformer_factory(item, StreamTransformer) for item in produced
             ]
 
-    if USE_RUNTIME_CONTEXT_API:
-        kwargs["context"] = context
+    kwargs["context"] = context
     # ``subgraphs`` is owned by ``version="v3"`` (forced True so nested
     # namespaces flow through scoped muxes); strip before forwarding so
     # the run's caller-set value doesn't trip the v3 invariant check in

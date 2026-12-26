@@ -116,7 +116,8 @@ def _wait_for_address(
         try:
             if address := address_file.read_text().strip():
                 return address
-        except FileNotFoundError:
+        # Windows denies reads while core renames the file into place.
+        except FileNotFoundError, PermissionError:
             pass
         time.sleep(0.05)
     raise RuntimeError("Timed out waiting for LangGraph API core to start")

@@ -2,10 +2,11 @@ import asyncio
 import itertools
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import langgraph.version
 import langsmith
@@ -26,6 +27,7 @@ from langgraph.errors import (
     GraphRecursionError,
     InvalidUpdateError,
 )
+from langgraph.pregel import Pregel
 from langgraph.pregel.debug import CheckpointPayload, TaskResultPayload
 from langgraph.types import Command
 from pydantic import ValidationError
@@ -43,14 +45,11 @@ from server.api.config import (
 )
 from server.api.drain import mark_top_level
 from server.api.feature_flags import (
-    IS_POSTGRES_OR_GRPC_BACKEND,
+    FF_TRANSCRIPT_API,
     TOOLS_STREAM_SUPPORT,
-    UPDATES_NEEDED_FOR_INTERRUPTS,
-    USE_DURABILITY,
-    USE_RUNTIME_CONTEXT_API,
 )
 from server.api.graph import get_graph
-from server.api.grpc.ops.runs import Runs as GrpcRuns
+from server.api.grpc.ops import Runs
 from server.api.grpc.ops.runs import StreamPublishException
 from server.api.js.base import BaseRemotePregel
 from server.api.lifecycle import (
@@ -74,17 +73,10 @@ from server.api.stream_v2 import (
     is_v2_messages_chunk,
     normalize_protocol_event,
 )
+from server.api.tracing_session import run_tracing_replicas
+from server.api.transcript.input_ids import assign_input_message_ids
 from server.api.utils.config import run_in_executor
 from server.api.utils.uuids import uuid7
-
-if TYPE_CHECKING:
-    from langchain_core.runnables import RunnableConfig
-
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops import Runs
-else:
-    from server.runtime.ops import Runs
-from server.api.tracing_session import run_tracing_replicas
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -148,37 +140,65 @@ def hook_tool_event(
     }
 
 
+_CONTEXT_SCHEMA_KEYS_CACHE: weakref.WeakKeyDictionary[Any, frozenset[str]] = (
+    weakref.WeakKeyDictionary()
+)
+_PREGEL_GET_CONTEXT_JSONSCHEMA = Pregel.get_context_jsonschema
+
+
+def _get_context_schema_keys(graph: Any) -> frozenset[str] | None:
+    """Return allowed context property keys for a local graph, caching Pregel schemas."""
+    if (
+        isinstance(graph, Pregel)
+        and type(graph).get_context_jsonschema is _PREGEL_GET_CONTEXT_JSONSCHEMA
+        and "get_context_jsonschema" not in (getattr(graph, "__dict__", None) or ())
+    ):
+        context_schema = graph.context_schema
+        if context_schema is None:
+            return None
+        try:
+            cached = _CONTEXT_SCHEMA_KEYS_CACHE.get(context_schema)
+        except TypeError:
+            cached = None
+        else:
+            if cached is not None:
+                return cached or None
+        schema = graph.get_context_jsonschema()
+        properties = schema.get("properties") if schema else None
+        keys = frozenset(properties) if properties else frozenset()
+        with suppress(TypeError):
+            _CONTEXT_SCHEMA_KEYS_CACHE[context_schema] = keys
+        return keys or None
+
+    schema = graph.get_context_jsonschema()
+    properties = schema.get("properties") if schema else None
+    return frozenset(properties) if properties else None
+
+
 async def _filter_context_by_schema(
     context: dict[str, Any],
-    context_schema: dict | None,
+    context_schema: dict[str, Any] | frozenset[str] | None,
 ) -> dict[str, Any]:
-    """Filter context parameters based on the context schema.
-
-    Args:
-        context: The context dictionary to filter
-        context_schema: The JSON schema for valid context parameters
-
-    Returns:
-        Filtered context dictionary containing only valid parameters
-    """
+    """Filter context parameters based on the context schema or its allowed keys."""
     if not context_schema or not context:
         return context
 
-    # Extract valid properties from the schema
-    properties = context_schema.get("properties", {})
-    if not properties:
-        return context
+    if isinstance(context_schema, dict):
+        allowed_keys = context_schema.get("properties", {})
+        if not allowed_keys:
+            return context
+    else:
+        allowed_keys = context_schema
 
-    # Filter context to only include parameters defined in the schema
     filtered_context = {}
     for key, value in context.items():
-        if key in properties:
+        if key in allowed_keys:
             filtered_context[key] = value
         else:
             await logger.adebug(
                 f"Filtering out context parameter '{key}' not found in context schema",
                 context_key=key,
-                available_keys=list(properties.keys()),
+                available_keys=list(allowed_keys),
             )
 
     return filtered_context
@@ -259,23 +279,22 @@ async def astream_state(
 ) -> AnyStream:
     """Stream messages from the runnable."""
     run_id = str(run["run_id"])
-    # extract args from run
-    kwargs = run["kwargs"].copy()
-    kwargs.pop("webhook", None)
-    kwargs.pop("resumable", None)
-    kwargs.pop("strict_resume", None)
-    if USE_DURABILITY:
-        checkpoint_during = kwargs.pop("checkpoint_during")
-        if not kwargs.get("durability") and checkpoint_during:
-            kwargs["durability"] = "async" if checkpoint_during else "exit"
-    else:
-        durability = kwargs.pop("durability")
-        if not kwargs.get("checkpoint_during") and durability in ("async", "exit"):
-            kwargs["checkpoint_during"] = durability == "async"
-    subgraphs = kwargs.get("subgraphs", False)
-    temporary = kwargs.pop("temporary", False)
-    context = kwargs.pop("context", None)
-    config = cast("RunnableConfig", kwargs.pop("config"))
+    run_kwargs = run["kwargs"]
+    # Allowlist: run kwargs the graph accepts. API-only fields never reach it.
+    kwargs: dict[str, Any] = {
+        "interrupt_before": run_kwargs.get("interrupt_before"),
+        "interrupt_after": run_kwargs.get("interrupt_after"),
+        "subgraphs": run_kwargs.get("subgraphs", False),
+    }
+    durability = run_kwargs.get("durability")
+    checkpoint_during = run_kwargs.get("checkpoint_during")
+    if not durability and checkpoint_during:
+        durability = "async"
+    kwargs["durability"] = durability
+    subgraphs = kwargs["subgraphs"]
+    temporary = run_kwargs.get("temporary", False)
+    context = run_kwargs.get("context")
+    config = run_kwargs["config"]
     configurable = config["configurable"]
     # Remove the internal marker before the graph receives or persists the configuration.
     context_provided_by_caller = configurable.pop("__context_provided__", False)
@@ -304,28 +323,32 @@ async def astream_state(
     graph_load_ms = round((time.perf_counter() - graph_load_start) * 1000, 2)
 
     # Filter context with the request's authentication context when the graph is remote.
-    if context and USE_RUNTIME_CONTEXT_API:
+    if context:
         try:
             context_schema = (
                 await graph.aget_context_jsonschema()
                 if isinstance(graph, BaseRemotePregel)
-                else graph.get_context_jsonschema()
+                else _get_context_schema_keys(graph)
             )
-            filtered_context = await _filter_context_by_schema(context, context_schema)
-            # Remove dropped keys from the mirrored configurable only when the caller supplied context.
-            if context_provided_by_caller:
-                for dropped_key in context.keys() - filtered_context.keys():
-                    if configurable.get(dropped_key) == context[dropped_key]:
-                        configurable.pop(dropped_key, None)
-            context = filtered_context
+            if context_schema:
+                filtered_context = await _filter_context_by_schema(
+                    context,
+                    context_schema,
+                )
+                # Remove dropped keys from the mirrored configurable only when the caller supplied context.
+                if context_provided_by_caller:
+                    for dropped_key in context.keys() - filtered_context.keys():
+                        if configurable.get(dropped_key) == context[dropped_key]:
+                            configurable.pop(dropped_key, None)
+                context = filtered_context
         except Exception as e:
             await logger.adebug(
                 f"Failed to get context schema for filtering: {e}",
                 exc_info=e,
             )
 
-    input = kwargs.pop("input")
-    if cmd := kwargs.pop("command"):
+    input = run_kwargs.get("input")
+    if cmd := run_kwargs.get("command"):
         input = map_cmd(cmd)
     is_remote_pregel = isinstance(graph, BaseRemotePregel)
     # Drains aren't implemented for JS graphs yet: the server doesn't forward
@@ -347,26 +370,25 @@ async def astream_state(
         if strict_resume:
             configurable[STRICT_RESUME_KEY] = True
         config = {**config, "configurable": configurable}
+    if FF_TRANSCRIPT_API and not is_remote_pregel:
+        input = assign_input_message_ids(graph.channels, input, run_id)
     # A Command's first checkpoint keeps the id of the one it resumes but follows the
     # Command's update, so a join resumed after its marker would skip the update.
     skip_next_marker = isinstance(input, Command)
-    stream_mode: list[StreamMode] = kwargs.pop("stream_mode")
+    stream_mode: list[StreamMode] = run_kwargs["stream_mode"]
     # Go maps unrecognized ``StreamMode`` enum values to ``unknown``; the
     # round-trip converts those to ``None``.
     stream_mode = [mode for mode in stream_mode if mode is not None]
     # Root checkpoint markers let a run's join skip what a client already
-    # loaded. Only the Go core drops them before they reach clients. Under exit
-    # durability no step is saved, and the JS loop and langgraph < 0.6 then report
+    # loaded. The Go core drops them before they reach clients. Under exit
+    # durability no step is saved, and the JS loop then reports
     # every step under the last saved checkpoint's id. A JS graph's next step can send
     # its `events` starts and legacy `messages/metadata` before the checkpoint's event,
     # so a join after the marker would miss them; unmarked, such a join replays the run.
-    mark_checkpoints = (
-        IS_POSTGRES_OR_GRPC_BACKEND
-        and kwargs.get("durability") != "exit"
-        and kwargs.get("checkpoint_during") is not False
-        and (not is_remote_pregel or {"events", "messages"}.isdisjoint(stream_mode))
+    mark_checkpoints = kwargs.get("durability") != "exit" and (
+        not is_remote_pregel or {"events", "messages"}.isdisjoint(stream_mode)
     )
-    feedback_keys = kwargs.pop("feedback_keys", None)
+    feedback_keys = run_kwargs.get("feedback_keys")
     stream_modes_set: set[StreamMode] = set(stream_mode) - {"events"}
     # This code path runs for every run, legacy and v2. The per-run
     # opt-in is the ``__event_streaming_v2`` configurable marker,
@@ -406,11 +428,6 @@ async def astream_state(
     if "messages-tuple" in stream_modes_set and not is_remote_pregel:
         stream_modes_set.remove("messages-tuple")
         stream_modes_set.add("messages")
-    if "updates" not in stream_modes_set and UPDATES_NEEDED_FOR_INTERRUPTS:
-        stream_modes_set.add("updates")
-        only_interrupt_updates = True
-    else:
-        only_interrupt_updates = False
     # attach attempt metadata
     config["metadata"]["run_attempt"] = attempt
     # attach langgraph metadata
@@ -447,6 +464,8 @@ async def astream_state(
     tool_names: dict[str, str] = {}
     # set up state
     messages: dict[str, BaseMessageChunk] = {}
+    has_messages_tuple = "messages-tuple" in stream_mode
+    requested_stream_modes = frozenset(stream_mode)
     # Protocol v2 runs against a remote (JS sidecar) graph drive the sidecar
     # through LangGraphJS's native v3 stream (``stream_protocol: "v3"``) so
     # protocol-aligned events (messages content blocks, tools, custom:*,
@@ -483,8 +502,7 @@ async def astream_state(
 
     # stream run
     if use_astream_events:
-        if USE_RUNTIME_CONTEXT_API:
-            kwargs["context"] = context
+        kwargs["context"] = context
         # JS graphs apply their output channels in the sidecar.
         if not is_remote_pregel:
             kwargs.setdefault("output_keys", graph.output_channels)
@@ -589,7 +607,7 @@ async def astream_state(
                                 yield f"messages|{'|'.join(ns)}", event_dict
                             else:
                                 yield "messages", event_dict
-                        elif not event_streaming_v2_run and "messages-tuple" in stream_mode:
+                        elif not event_streaming_v2_run and has_messages_tuple:
                             if subgraphs and ns:
                                 yield f"messages|{'|'.join(ns)}", chunk
                             else:
@@ -635,7 +653,7 @@ async def astream_state(
                                     ),
                                 ],
                             )
-                    elif mode in stream_mode or (
+                    elif mode in requested_stream_modes or (
                         event_streaming_v2_run and mode in stream_modes_set
                     ):
                         # Forward natively-emitted ``tools`` / ``lifecycle``
@@ -651,18 +669,6 @@ async def astream_state(
                             yield f"{mode}|{'|'.join(ns)}", chunk
                         else:
                             yield mode, chunk
-                    elif (
-                        mode == "updates"
-                        and isinstance(chunk, dict)
-                        and "__interrupt__" in chunk
-                        and len(chunk["__interrupt__"]) > 0
-                        and only_interrupt_updates
-                    ):
-                        # If the interrupt doesn't have any actions (e.g. interrupt before or after a node is specified), we don't return the interrupt at all today.
-                        if subgraphs and ns:
-                            yield f"values|{'|'.join(ns)}", chunk
-                        else:
-                            yield "values", chunk
                     if mark_checkpoints and checkpoint_id:
                         if skip_next_marker:
                             skip_next_marker = False
@@ -696,8 +702,7 @@ async def astream_state(
         # native-graph v3 path (``astream_state_v2``) does, so the
         # ``EventStreamingSession`` normalization is identical regardless of
         # graph language.
-        if USE_RUNTIME_CONTEXT_API:
-            kwargs["context"] = context
+        kwargs["context"] = context
         async with (
             stack,
             aclosing(
@@ -723,8 +728,7 @@ async def astream_state(
                     yield normalized
     else:
         output_keys = kwargs.pop("output_keys", graph.output_channels)
-        if USE_RUNTIME_CONTEXT_API:
-            kwargs["context"] = context
+        kwargs["context"] = context
         graph_chunks = graph.astream(
             input,
             config,
@@ -773,7 +777,7 @@ async def astream_state(
                             yield f"messages|{'|'.join(ns)}", event_dict
                         else:
                             yield "messages", event_dict
-                    elif not event_streaming_v2_run and "messages-tuple" in stream_mode:
+                    elif not event_streaming_v2_run and has_messages_tuple:
                         if subgraphs and ns:
                             yield f"messages|{'|'.join(ns)}", chunk
                         else:
@@ -819,7 +823,9 @@ async def astream_state(
                                 ),
                             ],
                         )
-                elif mode in stream_mode or (event_streaming_v2_run and mode in stream_modes_set):
+                elif mode in requested_stream_modes or (
+                    event_streaming_v2_run and mode in stream_modes_set
+                ):
                     # Forward natively-emitted ``tools`` / ``lifecycle``
                     # events for protocol v2 runs even when the client
                     # didn't explicitly request them.
@@ -831,18 +837,6 @@ async def astream_state(
                         yield f"{mode}|{'|'.join(ns)}", chunk
                     else:
                         yield mode, chunk
-                elif (
-                    mode == "updates"
-                    and isinstance(chunk, dict)
-                    and "__interrupt__" in chunk
-                    and len(chunk["__interrupt__"]) > 0
-                    and only_interrupt_updates
-                ):
-                    # If the interrupt doesn't have any actions (e.g. interrupt before or after a node is specified), we don't return the interrupt at all today.
-                    if subgraphs and ns:
-                        yield f"values|{'|'.join(ns)}", chunk
-                    else:
-                        yield "values", chunk
                 if mark_checkpoints and checkpoint_id:
                     if skip_next_marker:
                         skip_next_marker = False
@@ -859,7 +853,11 @@ async def astream_state(
             nodes_executed = await graph.fetch_nodes_executed()
             incr_nodes(None, incr=nodes_executed)
         except Exception as e:
-            logger.warning(f"Failed to fetch nodes executed for {graph.graph_id}: {e}")
+            logger.warning(
+                f"Failed to fetch nodes executed for {graph.graph_id}",
+                error=str(e),
+                error_type=type(e).__name__,
+            )
     else:
         await logger.adebug("Graph is not an instance of BaseRemotePregel")
 
@@ -872,6 +870,204 @@ async def astream_state(
             feedback_keys,
         )
         yield "feedback", feedback_urls
+
+
+_INLINE_JSON_EVENT_TYPES = frozenset(
+    {
+        "metadata",
+        "control",
+        "interrupts",
+        "lifecycle",
+        "feedback",
+        "end",
+    },
+)
+_INLINE_BUDGET_CHARS = 32_768
+_INLINE_CONTAINER_LIMIT = 64
+_INLINE_ITEM_COST = 16
+_META_CACHE_MAX_SIZE = 64
+_INLINE_SCALAR_TYPES = (bool, int, float, uuid.UUID)
+_INLINE_KEY_TYPES = (int, float, bool, type(None))
+_INLINE_SEQ_TYPES = (list, tuple)
+_KNOWN_MESSAGE_FIELDS = frozenset(
+    {
+        "content",
+        "additional_kwargs",
+        "response_metadata",
+        "type",
+        "name",
+        "id",
+        "example",
+        "tool_calls",
+        "invalid_tool_calls",
+        "tool_call_chunks",
+        "usage_metadata",
+        "chunk_position",
+        "tool_call_id",
+        "artifact",
+        "status",
+        "role",
+    },
+)
+
+
+@lru_cache(maxsize=64)
+def _has_only_known_message_fields(msg_cls: type[BaseMessage]) -> bool:
+    return msg_cls.model_fields.keys() <= _KNOWN_MESSAGE_FIELDS
+
+
+def _within_inline_budget(obj: Any, budget: int, *, depth: int = 4) -> int:
+    """Return remaining char budget if `obj` is a small plain value, else -1."""
+    if obj is None or type(obj) in _INLINE_SCALAR_TYPES:
+        return budget
+    if type(obj) is str:
+        return budget - len(obj)
+    if depth <= 0:
+        return -1
+    if type(obj) in _INLINE_SEQ_TYPES:
+        if len(obj) > _INLINE_CONTAINER_LIMIT:
+            return -1
+        budget -= len(obj) * _INLINE_ITEM_COST
+        if budget < 0:
+            return -1
+        for item in obj:
+            budget = _within_inline_budget(item, budget, depth=depth - 1)
+            if budget < 0:
+                return -1
+        return budget
+    if type(obj) is dict:
+        if len(obj) > _INLINE_CONTAINER_LIMIT:
+            return -1
+        budget -= len(obj) * _INLINE_ITEM_COST
+        if budget < 0:
+            return -1
+        for k, v in obj.items():
+            if type(k) is str:
+                budget -= len(k)
+                if budget < 0:
+                    return -1
+            elif type(k) not in _INLINE_KEY_TYPES:
+                return -1
+            budget = _within_inline_budget(v, budget, depth=depth - 1)
+            if budget < 0:
+                return -1
+        return budget
+    return -1
+
+
+def _is_small_message(msg: Any) -> bool:
+    """Return True when a message or message chunk is small enough to dump inline."""
+    if isinstance(msg, BaseMessage):
+        if not _has_only_known_message_fields(type(msg)):
+            return False
+        budget = _INLINE_BUDGET_CHARS
+        content = msg.content
+        if type(content) is str:
+            budget -= len(content)
+            if budget < 0:
+                return False
+        else:
+            budget = _within_inline_budget(content, budget)
+            if budget < 0:
+                return False
+        if msg.additional_kwargs:
+            budget = _within_inline_budget(msg.additional_kwargs, budget)
+            if budget < 0:
+                return False
+        if msg.response_metadata:
+            budget = _within_inline_budget(msg.response_metadata, budget)
+            if budget < 0:
+                return False
+        tool_call_chunks = getattr(msg, "tool_call_chunks", None)
+        if tool_call_chunks:
+            budget = _within_inline_budget(tool_call_chunks, budget)
+            if budget < 0:
+                return False
+        tool_calls = getattr(msg, "tool_calls", None)
+        if tool_calls:
+            budget = _within_inline_budget(tool_calls, budget)
+            if budget < 0:
+                return False
+        invalid_tool_calls = getattr(msg, "invalid_tool_calls", None)
+        if invalid_tool_calls:
+            budget = _within_inline_budget(invalid_tool_calls, budget)
+            if budget < 0:
+                return False
+        artifact = getattr(msg, "artifact", None)
+        if artifact is not None:
+            budget = _within_inline_budget(artifact, budget)
+            if budget < 0:
+                return False
+        usage_metadata = getattr(msg, "usage_metadata", None)
+        if usage_metadata:
+            budget = _within_inline_budget(usage_metadata, budget)
+            if budget < 0:
+                return False
+        if msg.model_extra:
+            budget = _within_inline_budget(msg.model_extra, budget)
+            if budget < 0:
+                return False
+        return True
+    if type(msg) is dict:
+        return _within_inline_budget(msg, _INLINE_BUDGET_CHARS) >= 0
+    return False
+
+
+def _should_serialize_inline(event_type: str, payload: Any) -> bool:
+    """Return True when `payload` should serialize on the event loop instead of an executor."""
+    if event_type in _INLINE_JSON_EVENT_TYPES:
+        return True
+    if event_type == "messages":
+        return type(payload) is dict and (_within_inline_budget(payload, _INLINE_BUDGET_CHARS) >= 0)
+    if event_type in ("messages/partial", "messages/complete"):
+        return type(payload) is list and len(payload) == 1 and _is_small_message(payload[0])
+    if event_type in ("messages/metadata", "tools"):
+        return type(payload) is dict and (_within_inline_budget(payload, _INLINE_BUDGET_CHARS) >= 0)
+    return False
+
+
+class _StreamPayloadSerializer:
+    """Serialize small stream payloads inline and cache messages-tuple metadata size verdicts."""
+
+    __slots__ = ("_last_small_meta", "_small_meta_by_id")
+
+    def __init__(self) -> None:
+        self._small_meta_by_id: dict[int, dict[str, Any]] = {}
+        self._last_small_meta: dict[str, Any] | None = None
+
+    def _is_small_meta(self, meta: dict[str, Any]) -> bool:
+        meta_id = id(meta)
+        if self._small_meta_by_id.get(meta_id) is meta:
+            self._last_small_meta = meta
+            return True
+        last = self._last_small_meta
+        if last is not None:
+            try:
+                if meta == last:
+                    return True
+            except TypeError, ValueError:
+                pass
+        if _within_inline_budget(meta, _INLINE_BUDGET_CHARS) < 0:
+            return False
+        if len(self._small_meta_by_id) >= _META_CACHE_MAX_SIZE:
+            self._small_meta_by_id.pop(next(iter(self._small_meta_by_id)))
+        self._small_meta_by_id[meta_id] = meta
+        self._last_small_meta = meta
+        return True
+
+    async def serialize(self, event_type: str, payload: Any) -> bytes:
+        if event_type == "messages" and type(payload) in _INLINE_SEQ_TYPES and len(payload) == 2:
+            msg, meta = payload
+            if _is_small_message(msg) and (
+                self._is_small_meta(meta)
+                if type(meta) is dict
+                else _within_inline_budget(meta, _INLINE_BUDGET_CHARS) >= 0
+            ):
+                return json_dumpb(payload)
+            return await run_in_executor(None, json_dumpb, payload)
+        if _should_serialize_inline(event_type, payload):
+            return json_dumpb(payload)
+        return await run_in_executor(None, json_dumpb, payload)
 
 
 def get_stream_event_type(mode: str) -> str:
@@ -896,24 +1092,14 @@ def publish_event(
     earlier attempt; a single event, like the worker's terminal error, gets a
     publisher id of its own with seq 0.
     """
-    if IS_POSTGRES_OR_GRPC_BACKEND:
-        return GrpcRuns.Stream.publish(
-            run_id,
-            mode,
-            payload,
-            thread_id=thread_id,
-            resumable=resumable,
-            publisher_id=publisher_id,
-            seq=seq,
-        )
-    # langgraph-runtime-inmem is a separate package whose publish takes no such
-    # keywords, and its in-process publish never retries.
     return Runs.Stream.publish(
         run_id,
         mode,
         payload,
         thread_id=thread_id,
         resumable=resumable,
+        publisher_id=publisher_id,
+        seq=seq,
     )
 
 
@@ -954,6 +1140,20 @@ async def consume(
         )
 
 
+async def _log_publish_stopped(
+    error: StreamPublishException,
+    run_id: str | uuid.UUID,
+    thread_id: str | uuid.UUID,
+) -> None:
+    await logger.aerror(
+        "Stream publish failed, finishing the run without streaming",
+        run_id=str(run_id),
+        thread_id=str(thread_id),
+        error_type=type(error).__name__,
+        error=str(error),
+    )
+
+
 async def _consume_inline(
     stream: AnyStream,
     run_id: str | uuid.UUID,
@@ -971,13 +1171,14 @@ async def _consume_inline(
     publisher_id = uuid7().hex
     seqs = itertools.count()
     publishing = True
+    serializer = _StreamPayloadSerializer()
     async with aclosing(stream):
         try:
             async for mode, payload in stream:
                 if not publishing:
                     continue
                 event_type = get_stream_event_type(mode)
-                payload_bytes = await run_in_executor(None, json_dumpb, payload)
+                payload_bytes = await serializer.serialize(event_type, payload)
                 is_resumable = resumable and event_type.split("/")[0] in stream_modes
                 try:
                     with reporter.track_latency_ms(
@@ -999,13 +1200,7 @@ async def _consume_inline(
                     # later event would stall the graph again each time. The run
                     # still finishes, and the worker records its real outcome.
                     publishing = False
-                    await logger.aerror(
-                        "Stream publish failed, finishing the run without streaming",
-                        run_id=str(run_id),
-                        thread_id=str(thread_id),
-                        error_type=type(e).__name__,
-                        error=str(e),
-                    )
+                    await _log_publish_stopped(e, run_id, thread_id)
                     reporter.inc_counter(COUNTER_STREAMING_DATA_LOSS)
                     continue
                 reporter.record_histogram(
@@ -1032,6 +1227,10 @@ async def _consume_async_queue(
 
     Decouples stream consumption from publishing so that slow publishes don't
     block graph execution. Enable with FF_ASYNC_PUBLISH_QUEUE=true.
+
+    Like the inline path, a publish that exhausts its retries stops publishing
+    for the rest of the run: the worker drops what is queued and the stream
+    stops enqueueing, so the graph runs to completion without streaming.
     """
     publish_queue: asyncio.Queue[tuple[str, bytes, str, bool] | object] = asyncio.Queue(
         maxsize=LSD_PUBLISH_QUEUE_SIZE,
@@ -1039,14 +1238,18 @@ async def _consume_async_queue(
     publish_sentinel = object()
     publisher_id = uuid7().hex
     seqs = itertools.count()
+    publishing = True
 
     async def _publish_worker() -> None:
+        nonlocal publishing
         while True:
             item = await publish_queue.get()
             event_type = "unknown"
             try:
                 if item is publish_sentinel:
                     return
+                if not publishing:
+                    continue
                 mode, payload_bytes, event_type, is_resumable = cast(
                     "tuple[str, bytes, str, bool]",
                     item,
@@ -1067,6 +1270,16 @@ async def _consume_async_queue(
                 reporter.record_histogram(
                     HISTOGRAM_STREAM_DATA_SIZE,
                     float(len(payload_bytes)),
+                    attributes={"stream_event_type": event_type},
+                )
+            except StreamPublishException as e:
+                # Same as the inline path: retries are exhausted, so retrying
+                # every queued event would hold each one for up to a minute,
+                # fill the queue, and stall the graph behind it.
+                publishing = False
+                await _log_publish_stopped(e, run_id, thread_id)
+                reporter.inc_counter(
+                    COUNTER_STREAMING_DATA_LOSS,
                     attributes={"stream_event_type": event_type},
                 )
             except Exception:
@@ -1091,11 +1304,14 @@ async def _consume_async_queue(
         await publish_queue.put(item)
 
     publisher_task = asyncio.create_task(_publish_worker())
+    serializer = _StreamPayloadSerializer()
     try:
         async with aclosing(stream):
             async for mode, payload in stream:
+                if not publishing:
+                    continue
                 event_type = get_stream_event_type(mode)
-                payload_bytes = await run_in_executor(None, json_dumpb, payload)
+                payload_bytes = await serializer.serialize(event_type, payload)
                 is_resumable = resumable and event_type.split("/")[0] in stream_modes
                 await _enqueue((mode, payload_bytes, event_type, is_resumable))
 

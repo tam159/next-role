@@ -34,7 +34,19 @@ if TYPE_CHECKING:
     from grpc import aio as grpc_aio
     from langgraph.checkpoint.base import CheckpointMetadata
 
+    from server.api._checkpointer import FullCheckpointerProtocol
+
 logger = structlog.stdlib.get_logger(__name__)
+
+
+async def _run_has_delta_channel(
+    checkpointer: FullCheckpointerProtocol,
+    run_id: str,
+) -> bool:
+    async for tup in checkpointer.alist(None, filter={"run_id": run_id}):
+        if tup.metadata.get("counters_since_delta_snapshot"):
+            return True
+    return False
 
 
 class CheckpointerServicerImpl(CheckpointerServicer):
@@ -202,10 +214,33 @@ class CheckpointerServicerImpl(CheckpointerServicer):
         request: checkpointer_pb2.DeleteForRunsRequest,
         context: grpc_aio.ServicerContext,
     ) -> Empty:
-        """Delete all checkpoints and writes for a set of runs (rollbacks)."""
+        """Delete all checkpoints and writes for a set of runs."""
+        caps = api_checkpointer.get_checkpointer_capabilities()
+        if caps is not None and not caps.has_adelete_for_runs:
+            await logger.awarning(
+                "Keeping deleted runs' checkpoints: the custom checkpointer does "
+                "not implement adelete_for_runs",
+                run_ids=list(request.run_ids),
+            )
+            return Empty()
         try:
             checkpointer = await api_checkpointer.get_checkpointer()
-            await checkpointer.adelete_for_runs(list(request.run_ids))
+            # A deleted run may be older than the thread's head, whose
+            # DeltaChannel values can be rebuilt from the run's checkpoints, so
+            # runs with a DeltaChannel are kept, as in core.
+            kept = {
+                run_id
+                for run_id in request.run_ids
+                if await _run_has_delta_channel(checkpointer, run_id)
+            }
+            if kept:
+                await logger.ainfo(
+                    "Keeping deleted runs' checkpoints: the runs have DeltaChannel state",
+                    run_ids=sorted(kept),
+                )
+            deletable = [run_id for run_id in request.run_ids if run_id not in kept]
+            if deletable:
+                await checkpointer.adelete_for_runs(deletable)
             return Empty()
         except Exception as e:
             await logger.aexception("Checkpointer.DeleteForRuns failed")

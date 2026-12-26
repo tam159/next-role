@@ -24,6 +24,8 @@ from server.grpc_common.proto.core_api_pb2_grpc import (
 logger = structlog.stdlib.get_logger(__name__)
 
 _REQUEST_ID_METADATA_KEY = "x-request-id"
+_TENANT_ID_METADATA_KEY = "x-langgraph-tenant-id"
+_TENANT_KEY_METADATA_KEY = "x-langgraph-tenant-key"
 
 
 class _RequestIdCallDetails:
@@ -56,43 +58,81 @@ class _RequestIdCallDetails:
         self.compression = getattr(original, "compression", None)
 
 
-class _RequestIdInterceptor(
-    aio.UnaryUnaryClientInterceptor,
-    aio.UnaryStreamClientInterceptor,
-    aio.StreamStreamClientInterceptor,
-):
-    """Injects x-request-id from the current logging context into outgoing gRPC metadata."""
-
-    def _inject(
-        self,
-        client_call_details: aio.ClientCallDetails,
-    ) -> aio.ClientCallDetails:
-        ctx = worker_config.get()
-        request_id: str | None = ctx.get("request_id") if ctx else None
-        if not request_id:
-            return client_call_details
-        metadata = list(client_call_details.metadata or [])
+def _with_call_metadata(
+    client_call_details: aio.ClientCallDetails,
+) -> aio.ClientCallDetails:
+    """Attach the request ID and configured tenant credentials to outgoing calls."""
+    ctx = worker_config.get()
+    request_id: str | None = ctx.get("request_id") if ctx else None
+    tenant_id = config.LANGGRAPH_CORE_TENANT_ID
+    if not request_id and not tenant_id:
+        return client_call_details
+    metadata = list(client_call_details.metadata or [])
+    if request_id:
         metadata.append((_REQUEST_ID_METADATA_KEY, request_id))
-        return _RequestIdCallDetails(client_call_details, metadata)
+    if tenant_id:
+        metadata.append((_TENANT_ID_METADATA_KEY, tenant_id))
+        tenant_key = config.LANGGRAPH_CORE_TENANT_KEY
+        if tenant_key is None:
+            raise ValueError("LANGGRAPH_CORE_TENANT_KEY is required with a tenant ID")
+        metadata.append((_TENANT_KEY_METADATA_KEY, tenant_key))
+    return _RequestIdCallDetails(client_call_details, metadata)
 
+
+# grpc.aio registers only the first matching interceptor interface per instance.
+class _UnaryUnaryMetadata(aio.UnaryUnaryClientInterceptor):
     async def intercept_unary_unary(self, continuation, client_call_details, request):
-        return await continuation(self._inject(client_call_details), request)
+        return await continuation(_with_call_metadata(client_call_details), request)
 
+
+class _UnaryStreamMetadata(aio.UnaryStreamClientInterceptor):
     async def intercept_unary_stream(self, continuation, client_call_details, request):
-        return await continuation(self._inject(client_call_details), request)
+        return await continuation(_with_call_metadata(client_call_details), request)
 
+
+class _StreamUnaryMetadata(aio.StreamUnaryClientInterceptor):
+    async def intercept_stream_unary(
+        self,
+        continuation,
+        client_call_details,
+        request_iterator,
+    ):
+        return await continuation(
+            _with_call_metadata(client_call_details),
+            request_iterator,
+        )
+
+
+class _StreamStreamMetadata(aio.StreamStreamClientInterceptor):
     async def intercept_stream_stream(
         self,
         continuation,
         client_call_details,
         request_iterator,
     ):
-        return await continuation(self._inject(client_call_details), request_iterator)
+        return await continuation(
+            _with_call_metadata(client_call_details),
+            request_iterator,
+        )
+
+
+def _metadata_interceptors() -> list[aio.ClientInterceptor]:
+    return [
+        _UnaryUnaryMetadata(),
+        _UnaryStreamMetadata(),
+        _StreamUnaryMetadata(),
+        _StreamStreamMetadata(),
+    ]
 
 
 # Shared gRPC client pools (main thread + thread-local for isolated loops).
 _client_pool: "GrpcClientPool | None" = None
 _thread_local = threading.local()
+# Pools from an older generation are replaced on their next use.
+_generation = 0
+_GENERATION_CHANNEL_ARG = "langgraph.connection_generation"
+_STALE_POOL_CLOSE_DELAY_SECS = 10.0
+_closing_pools: set[asyncio.Task] = set()
 
 
 GRPC_HEALTHCHECK_TIMEOUT = 5.0
@@ -106,13 +146,16 @@ class GrpcClient:
     def __init__(
         self,
         server_address: str | None = None,
+        generation: int = 0,
     ):
         """Initialize the gRPC client.
 
         Args:
             server_address: The gRPC server address (default: localhost:50051)
+            generation: The reset_shared_clients generation it belongs to
         """
         self.server_address = server_address or config.LSD_GRPC_SERVER_ADDRESS
+        self.generation = generation
         self._channel: aio.Channel | None = None
         self._assistants_stub: AssistantsStub | None = None
         self._runs_stub: RunsStub | None = None
@@ -153,11 +196,15 @@ class GrpcClient:
             ("grpc.initial_reconnect_backoff_ms", 100),
             ("grpc.max_reconnect_backoff_ms", 1000),
         ]
+        if self.generation:
+            # Channels with identical options share TCP connections, so a reset
+            # must differ in an option to dial afresh.
+            options.append((_GENERATION_CHANNEL_ARG, self.generation))
 
         self._channel = aio.insecure_channel(
             self.server_address,
             options=options,
-            interceptors=[_RequestIdInterceptor()],
+            interceptors=_metadata_interceptors(),
         )
 
         self._assistants_stub = AssistantsStub(self._channel)
@@ -288,6 +335,7 @@ class GrpcClientPool:
         self._current_index = 0
         self._init_lock = asyncio.Lock()
         self._initialized = False
+        self.generation = _generation
 
     async def _initialize(self):
         """Initialize the pool of clients."""
@@ -302,7 +350,10 @@ class GrpcClientPool:
             )
 
             for _ in range(self.pool_size):
-                client = GrpcClient(server_address=self.server_address)
+                client = GrpcClient(
+                    server_address=self.server_address,
+                    generation=self.generation,
+                )
                 await client.connect()
                 self.clients.append(client)
 
@@ -347,6 +398,9 @@ async def get_shared_client() -> GrpcClient:
     """
     if threading.current_thread() is not threading.main_thread():
         pool = getattr(_thread_local, "grpc_pool", None)
+        if pool is not None and pool.generation != _generation:
+            _close_later(pool)
+            pool = None
         if pool is None:
             pool = GrpcClientPool(
                 pool_size=1,
@@ -356,12 +410,37 @@ async def get_shared_client() -> GrpcClient:
         return await pool.get_client()
 
     global _client_pool
+    if _client_pool is not None and _client_pool.generation != _generation:
+        _close_later(_client_pool)
+        _client_pool = None
     if _client_pool is None:
         _client_pool = GrpcClientPool(
             pool_size=config.GRPC_CLIENT_POOL_SIZE,
             server_address=config.LSD_GRPC_SERVER_ADDRESS,
         )
     return await _client_pool.get_client()
+
+
+def reset_shared_clients() -> None:
+    """Make every gRPC client pool dial afresh on its next use.
+
+    For when the process's connections are dead though it kept running, as
+    after resuming from a memory snapshot. Each thread's pool is replaced the
+    next time that thread asks for a client; RPCs already on the old pool get
+    a grace period before it closes.
+    """
+    global _generation
+    _generation += 1
+
+
+def _close_later(pool: "GrpcClientPool") -> None:
+    async def close() -> None:
+        await asyncio.sleep(_STALE_POOL_CLOSE_DELAY_SECS)
+        await pool.close()
+
+    task = asyncio.get_running_loop().create_task(close())
+    _closing_pools.add(task)
+    task.add_done_callback(_closing_pools.discard)
 
 
 def _get_go_core_exit_detail() -> str | None:

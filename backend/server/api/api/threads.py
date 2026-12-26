@@ -1,3 +1,4 @@
+import asyncio
 import re
 from contextlib import aclosing
 from datetime import UTC, datetime
@@ -14,10 +15,13 @@ from server.api.encryption.shared import (
     using_encryption,
 )
 from server.api.feature_flags import (
-    IS_POSTGRES_OR_GRPC_BACKEND,
+    FF_TRANSCRIPT_API,
     PREFER_GRPC_CHECKPOINTER,
 )
+from server.api.grpc.ops import Threads
+from server.api.harness.graph import is_harness_graph
 from server.api.route import ApiRequest, ApiResponse, ApiRoute
+from server.api.runtime.retry import retry_db
 from server.api.schema import THREAD_FIELDS, THREAD_STATE_FIELDS, ThreadStreamMode
 from server.api.serde import Fragment, json_dumpb
 from server.api.sse import EventSourceResponse
@@ -43,15 +47,12 @@ from server.api.validation import (
     ThreadStateUpdate,
 )
 from server.runtime.database import connect
-from server.runtime.retry import retry_db
 
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops import Threads
-else:
-    from server.runtime.ops import Threads
+if FF_TRANSCRIPT_API:
+    from server.api.api.transcript import join_transcript_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Collection, Mapping
 
     from langgraph.types import StateSnapshot
 
@@ -67,8 +68,15 @@ async def create_thread(
 
     thread_id = thread_id or str(uuid7())
     supersteps = payload.get("supersteps")
+    # Refused before the thread exists, rather than after, as a failed superstep is.
+    if supersteps and is_harness_graph((payload.get("metadata") or {}).get("graph_id")):
+        raise HTTPException(
+            status_code=409,
+            detail="A thread that runs an agent program can't be created with"
+            " supersteps: its state is the program's, which they can't reach.",
+        )
 
-    if IS_POSTGRES_OR_GRPC_BACKEND and not supersteps:
+    if not supersteps:
         iter = await Threads.put(
             None,
             thread_id,
@@ -77,7 +85,7 @@ async def create_thread(
             ttl=payload.get("ttl"),
         )
     else:
-        # Need connection for inmem put or gRPC State.bulk
+        # State.bulk needs a connection.
         async with connect(supports_core_api=PREFER_GRPC_CHECKPOINTER) as conn:
             iter = await Threads.put(
                 conn,
@@ -108,8 +116,8 @@ async def create_thread(
 
 
 def _raw_values_kwargs(raw_values: bool = True) -> dict[str, bool]:
-    """Have the gRPC ops relay thread values undecoded; in-memory ops always decode."""
-    return {"raw_values": raw_values} if IS_POSTGRES_OR_GRPC_BACKEND else {}
+    """Have the gRPC ops relay thread JSON fields undecoded."""
+    return {"raw_values": raw_values}
 
 
 def _exclude_metadata_kwargs(payload: dict) -> dict:
@@ -192,6 +200,7 @@ async def search_threads(
             status=payload.get("status"),
             values=payload.get("values"),
             metadata=payload.get("metadata"),
+            metadata_any=payload.get("metadata_any"),
             ids=payload.get("ids"),
             limit=limit,
             offset=offset,
@@ -238,6 +247,7 @@ async def count_threads(
             status=payload.get("status"),
             values=payload.get("values"),
             metadata=payload.get("metadata"),
+            metadata_any=payload.get("metadata_any"),
             **filter_kwargs,
         )
     return ApiResponse(count)
@@ -426,23 +436,12 @@ def _history_states(
     channels: list[str] | None = None,
     **kwargs: Any,
 ) -> "AsyncIterator[StateSnapshot]":
-    if hasattr(Threads.State, "iterate"):
-        return Threads.State.iterate(
-            conn,
-            incremental=incremental,
-            channels=channels,
-            **kwargs,
-        )
-    # langgraph-runtime-inmem releases before ``iterate`` only have ``list``.
-    return _listed_history_states(conn, **kwargs)
-
-
-async def _listed_history_states(
-    conn: Any,
-    **kwargs: Any,
-) -> "AsyncIterator[StateSnapshot]":
-    for state in await Threads.State.list(conn, **kwargs):
-        yield state
+    return Threads.State.iterate(
+        conn,
+        incremental=incremental,
+        channels=channels,
+        **kwargs,
+    )
 
 
 _SELECT_VALUES_KEY = re.compile(r"values\.[A-Za-z0-9_-]+")
@@ -466,14 +465,38 @@ def _selected_value_keys(select: list[str] | None) -> list[str] | None:
 
 def _project_thread_state(
     thread_state: "Mapping[str, Any]",
-    select: list[str],
-    value_keys: list[str] | None,
+    select: "Collection[str]",
+    value_keys: "Collection[str] | None",
 ) -> dict[str, Any]:
     projected = {k: v for k, v in thread_state.items() if k in select}
     values = thread_state.get("values")
     if value_keys and isinstance(values, dict):
         projected["values"] = {k: values[k] for k in value_keys if k in values}
     return projected
+
+
+def _unselected_state_bytes(
+    thread_state: "Mapping[str, Any]",
+    projected: "Mapping[str, Any]",
+    select: "Collection[str]",
+    value_keys: "Collection[str] | None",
+) -> int:
+    """Return serialized bytes in ``thread_state`` omitted from ``projected``."""
+    values = thread_state.get("values")
+    if value_keys and isinstance(values, dict):
+        excluded_top = {k: v for k, v in thread_state.items() if k not in select and k != "values"}
+        excluded_values = {k: v for k, v in values.items() if k not in value_keys}
+    else:
+        excluded_top = {k: v for k, v in thread_state.items() if k not in select}
+        excluded_values = None
+
+    if excluded_top and excluded_values:
+        return len(json_dumpb((excluded_top, excluded_values))) - (5 if projected["values"] else 6)
+    if excluded_top:
+        return len(json_dumpb(excluded_top)) - (1 if projected else 2)
+    if excluded_values:
+        return len(json_dumpb(excluded_values)) - (1 if projected["values"] else 2)
+    return 0
 
 
 async def _serialize_history(
@@ -490,26 +513,43 @@ async def _serialize_history(
     ``values.<key>`` keeps one key of the values. The budget counts each entry
     as loaded, before projection, so state the checkpointer skipped isn't counted.
     """
+    select_set = frozenset(select) if select else None
     value_keys = _selected_value_keys(select)
+    value_keys_set = frozenset(value_keys) if value_keys is not None else None
     entries: list[Fragment] = []
     total_bytes = 1  # the response array's opening bracket
     async with aclosing(states):
         async for state in states:
             thread_state = state_snapshot_to_thread_state(state)
-            entry = json_dumpb(
-                _project_thread_state(thread_state, select, value_keys) if select else thread_state,
+            projected = (
+                _project_thread_state(thread_state, select_set, value_keys_set)
+                if select_set is not None
+                else thread_state
             )
+            entry = json_dumpb(projected)
             if budget:
                 # Count the loaded entry, plus a comma or the closing bracket.
-                total_bytes += 1 + (len(json_dumpb(thread_state)) if select else len(entry))
+                total_bytes += 1 + len(entry)
+                if select_set is not None and not (
+                    total_bytes > budget if entries else total_bytes >= budget
+                ):
+                    total_bytes += _unselected_state_bytes(
+                        thread_state,
+                        projected,
+                        select_set,
+                        value_keys_set,
+                    )
             # Drop the decoded entry before the next checkpoint loads.
-            del state, thread_state
+            del state, thread_state, projected
             if budget and entries and total_bytes > budget:
                 break
             entries.append(Fragment(entry))
             if budget and total_bytes >= budget:
                 # Nothing more can fit, so don't load another checkpoint.
                 break
+            # Decoding a checkpoint awaits nothing, so without this a long
+            # history holds every other request and run until it is done.
+            await asyncio.sleep(0)
     return entries
 
 
@@ -571,6 +611,7 @@ async def patch_thread(
             metadata=payload.get("metadata") or {},
             ttl=payload.get("ttl"),
             read_mask_paths=(["thread_id"] if return_minimal else None),
+            **_raw_values_kwargs(not return_minimal),
         )
 
     if return_minimal:
@@ -634,10 +675,24 @@ async def prune_threads(request: ApiRequest):
 async def copy_thread(request: ApiRequest):
     thread_id = request.path_params["thread_id"]
     async with connect() as conn:
-        iter = await Threads.copy(conn, thread_id)
+        iter = await Threads.copy(conn, thread_id, **_raw_values_kwargs())
 
     thread_data = await fetchone(iter, not_found_code=409)
     return ApiResponse(thread_data)
+
+
+def _requested_modes(request: ApiRequest) -> list[str]:
+    # The SDKs send ``stream_mode``: once per mode, or as one JSON array from
+    # JS SDKs before 1.12.
+    params = request.query_params
+    values = params.getlist("stream_modes") or params.getlist("stream_mode")
+    return [
+        mode.strip()
+        for value in values
+        if value
+        for item in parse_stream_mode_param(value)
+        for mode in str(item).split(",")
+    ]
 
 
 @retry_db
@@ -645,22 +700,15 @@ async def join_thread_stream(request: ApiRequest):
     """Join a thread stream."""
     thread_id = request.path_params["thread_id"]
     validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
+    requested = _requested_modes(request)
+    if FF_TRANSCRIPT_API and "transcript" in requested:
+        return await join_transcript_stream(request, thread_id, requested)
     last_event_id = validate_stream_id(
         request.headers.get("last-event-id") or None,
         "Invalid last-event-id: must be a valid Redis stream ID",
     )
 
-    # The SDKs send ``stream_mode``: once per mode, or as one JSON array from
-    # JS SDKs before 1.12.
-    params = request.query_params
-    values = params.getlist("stream_modes") or params.getlist("stream_mode")
-    stream_modes = [
-        mode.strip()
-        for value in values
-        if value
-        for item in parse_stream_mode_param(value)
-        for mode in str(item).split(",")
-    ] or ["run_modes"]
+    stream_modes = requested or ["run_modes"]
     for mode in stream_modes:
         if mode not in get_args(ThreadStreamMode):
             raise HTTPException(status_code=422, detail=f"Invalid stream mode: {mode}")
@@ -723,3 +771,8 @@ threads_routes: list[BaseRoute] = [
         methods=["GET"],
     ),
 ]
+
+if FF_TRANSCRIPT_API:
+    from server.api.api.transcript import transcript_routes
+
+    threads_routes.extend(transcript_routes)

@@ -317,6 +317,10 @@ def _normalize_state_message(value: dict[str, Any]) -> dict[str, Any]:
     # We only forward a non-empty record to keep the common (empty) case minimal.
     if _is_record(value.get("response_metadata")) and value["response_metadata"]:
         message["response_metadata"] = value["response_metadata"]
+    # Same for ``additional_kwargs``: it carries app-authored metadata (e.g.
+    # attachments written onto a message mid-run) that ``/state`` returns too.
+    if additional_kwargs:
+        message["additional_kwargs"] = additional_kwargs
 
     if msg_type == "tool":
         if isinstance(value.get("tool_call_id"), str):

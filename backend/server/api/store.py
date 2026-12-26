@@ -2,10 +2,10 @@ import asyncio
 import importlib.util
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from random import choice
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from langgraph.graph import StateGraph
@@ -14,14 +14,14 @@ from langgraph.store.base import BaseStore
 
 from server.api import config, timing
 from server.api.asyncio import as_asynccontextmanager
-from server.api.encryption.middleware import (
-    decrypt_response,
-    encrypt_request,
-)
+from server.api.encryption import get_encryption
+from server.api.encryption.custom import ModelType
 from server.api.encryption.shared import ENCRYPTION_CONTEXT_KEY
-from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
+from server.api.serde import Fragment, json_loads
 from server.api.timing import profiled_import
 from server.api.utils.config import run_in_executor
+from server.runtime.encryption import decrypt_fields, encryption_fields
+from server.runtime.store import Store
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -40,22 +40,52 @@ async def get_store() -> BaseStore:
             return store
         return STORE_STACK.store
     else:
-        from server.runtime.store import Store  # noqa: PLC0415
-
         return Store()
 
 
-# Go core encrypts the postgres built-in store, and custom stores own their data
-# format and remain plaintext here; only the in-memory store is encrypted here.
-def _bypass_store_encryption() -> bool:
-    return IS_POSTGRES_OR_GRPC_BACKEND or CUSTOM_STORE is not None
-
-
+# Go core encrypts the built-in store, and custom stores own their data format
+# and remain plaintext here. Custom-store values written with an encryption
+# context marker are still decrypted on read.
 def _bypass_store_decryption(item: dict[str, Any]) -> bool:
     if CUSTOM_STORE is None:
-        return IS_POSTGRES_OR_GRPC_BACKEND
+        return True
     value = item.get("value")
     return not isinstance(value, dict) or ENCRYPTION_CONTEXT_KEY not in value
+
+
+async def decrypt_response(
+    obj: Mapping[str, Any],
+    model_type: ModelType,
+    *,
+    plaintext_from_core: bool,
+) -> dict[str, Any]:
+    """Decrypt runtime-owned fields, or return Go-decrypted data unchanged."""
+    if plaintext_from_core:
+        return obj
+
+    encryption_instance = get_encryption()
+    if encryption_instance is None:
+        # Even without encryption, the error field is stored as bytes (bytea column)
+        # and must be parsed to return as a dict in the API response.
+        error = obj.get("error")
+        if isinstance(error, bytes | memoryview | Fragment):
+            result = dict(obj)
+            error_bytes = cast(
+                "bytes | Fragment",
+                bytes(error) if isinstance(error, memoryview) else error,
+            )
+            result["error"] = json_loads(error_bytes)
+            return result
+        return obj
+
+    field_names = encryption_fields(model_type)
+    result = dict(obj)
+    for field_name in field_names:
+        value = result.get(field_name)
+        if isinstance(value, (bytes, bytearray, memoryview, str, Fragment)):
+            result[field_name] = json_loads(value)
+    await decrypt_fields(result, model_type, field_names, encryption_instance)
+    return result
 
 
 async def _decrypt_store_item(item: Any) -> dict[str, Any]:
@@ -75,18 +105,7 @@ async def put_item(
     index: bool | list[str] | None,
     ttl: float | None,
 ) -> None:
-    payload = await encrypt_request(
-        {"value": value},
-        "store",
-        plaintext_for_core=_bypass_store_encryption(),
-    )
-    await (await get_store()).aput(
-        namespace,
-        key,
-        payload["value"],
-        index=index,
-        ttl=ttl,
-    )
+    await (await get_store()).aput(namespace, key, value, index=index, ttl=ttl)
 
 
 async def get_item(

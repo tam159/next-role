@@ -1,3 +1,5 @@
+import dataclasses
+from collections import deque
 from collections.abc import Mapping
 from collections.abc import Sequence as SequenceType
 from typing import Any, Literal, cast
@@ -26,6 +28,40 @@ from server.grpc_common.conversion.value import (
     value_to_proto,
 )
 from server.grpc_common.proto import checkpointer_pb2, engine_common_pb2
+
+_SKIPPABLE_CONTAINER_TYPES = (
+    list,
+    dict,
+    set,
+    frozenset,
+    deque,
+    bytes,
+    bytearray,
+)
+_NON_SKIPPABLE_TYPES = (str, int, float, bool, type)
+
+try:
+    from langgraph.checkpoint.serde.types import _DeltaSnapshot
+
+    _DELTA_SNAPSHOT_TYPES: tuple[type[Any], ...] = (_DeltaSnapshot,)
+except ImportError:
+    _DELTA_SNAPSHOT_TYPES = ()
+
+
+def _is_skippable_unchanged_value(v: Any) -> bool:
+    """Return True when ``v`` is guaranteed not to inline in Go checkpoints."""
+    if isinstance(v, _SKIPPABLE_CONTAINER_TYPES):
+        return True
+    if isinstance(v, tuple):
+        return not isinstance(v, _DELTA_SNAPSHOT_TYPES)
+    if v is None or isinstance(v, _NON_SKIPPABLE_TYPES):
+        return False
+    return (
+        dataclasses.is_dataclass(v)
+        or callable(getattr(v, "model_dump", None))
+        or callable(getattr(v, "dict", None))
+    )
+
 
 SOURCE_MAP: dict[
     Literal["input", "loop", "update", "fork"] | None,
@@ -76,7 +112,11 @@ def checkpoint_from_proto(
     )
 
 
-def checkpoint_to_proto(checkpoint: Checkpoint) -> engine_common_pb2.Checkpoint:
+def checkpoint_to_proto(
+    checkpoint: Checkpoint,
+    *,
+    new_versions: Mapping[str, Any] | None = None,
+) -> engine_common_pb2.Checkpoint:
     checkpoint_proto = engine_common_pb2.Checkpoint()
     # Set core checkpoint fields
     checkpoint_proto.id = checkpoint["id"]
@@ -101,6 +141,14 @@ def checkpoint_to_proto(checkpoint: Checkpoint) -> engine_common_pb2.Checkpoint:
     # msgpack. Routing empty TASKS through sends_to_proto would store `missing`
     # instead of msgpack `[]` and break checkpoint compatibility snapshots.
     for k, v in checkpoint["channel_values"].items():
+        # Skip unchanged non-inline blobs; keep TASKS so Send validation still runs.
+        if (
+            new_versions is not None
+            and k not in new_versions
+            and k != TASKS
+            and _is_skippable_unchanged_value(v)
+        ):
+            continue
         if k == TASKS:
             v = coerce_tasks_value(v)
             if isinstance(v, list):

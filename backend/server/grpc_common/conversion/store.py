@@ -358,13 +358,12 @@ def _format_dt(dt: datetime) -> str:
     return dt.isoformat()
 
 
-async def vectors_for_put_op(
+def _extract_put_texts(
     op: PutOp,
     index_config: IndexConfig,
-    embeddings: Embeddings,
-) -> list[store_pb2.VectorValue]:
+) -> tuple[list[str], list[str]]:
     if op.index is False or op.value is None:
-        return []
+        return [], []
 
     value = op.value
     if op.index is None:
@@ -383,35 +382,22 @@ async def vectors_for_put_op(
             pathname = f"{path}.{i}" if len(extracted) > 1 else path
             pathnames.append(pathname)
             texts.append(text)
+    return pathnames, texts
 
-    if not texts:
-        return []
 
-    vectors = await embeddings.aembed_documents(texts)
+def _build_put_vectors(
+    pathnames: Sequence[str],
+    vectors: Sequence[Sequence[float]],
+) -> list[store_pb2.VectorValue]:
     return [
         store_pb2.VectorValue(valuePath=pathname, embedding=vector)
         for pathname, vector in zip(pathnames, vectors, strict=False)
     ]
 
 
-async def query_embedding_for_search_op(
-    op: SearchOp,
+def _resolve_search_vector_params(
     index_config: IndexConfig,
-    embeddings: Embeddings,
-) -> store_pb2.VectorSearch | None:
-    """Embed a SearchOp's natural-language query for semantic search.
-
-    Returns None when the op has no query (a plain filter/pagination search).
-    Distance params are read from the index config and sent alongside the
-    embedding so the Go store stays stateless.
-    """
-    if not op.query:
-        return None
-
-    vectors = await embeddings.aembed_documents([op.query])
-    if not vectors:
-        return None
-
+) -> tuple[Any, int, Any]:
     cfg = cast("dict[str, Any]", index_config)
     distance_type = cfg.get("distance_type", "cosine")
     vectors_per_doc = cfg.get("__estimated_num_vectors", 1)
@@ -428,12 +414,106 @@ async def query_embedding_for_search_op(
             "(only 'vector' and 'halfvec')",
         )
 
-    return store_pb2.VectorSearch(
-        query_embedding=vectors[0],
-        distance_type=_DISTANCE_TYPE_BY_NAME[distance_type],
-        vectors_per_doc=vectors_per_doc,
-        vector_type=_VECTOR_TYPE_BY_NAME[vector_type],
+    return (
+        _DISTANCE_TYPE_BY_NAME[distance_type],
+        vectors_per_doc,
+        _VECTOR_TYPE_BY_NAME[vector_type],
     )
+
+
+def _build_vector_search(
+    query_embedding: Sequence[float],
+    params: tuple[Any, int, Any],
+) -> store_pb2.VectorSearch:
+    distance_type, vectors_per_doc, vector_type = params
+    return store_pb2.VectorSearch(
+        query_embedding=query_embedding,
+        distance_type=distance_type,
+        vectors_per_doc=vectors_per_doc,
+        vector_type=vector_type,
+    )
+
+
+async def vectors_for_put_op(
+    op: PutOp,
+    index_config: IndexConfig,
+    embeddings: Embeddings,
+) -> list[store_pb2.VectorValue]:
+    pathnames, texts = _extract_put_texts(op, index_config)
+    if not texts:
+        return []
+
+    vectors = await embeddings.aembed_documents(texts)
+    return _build_put_vectors(pathnames, vectors)
+
+
+async def query_embedding_for_search_op(
+    op: SearchOp,
+    index_config: IndexConfig,
+    embeddings: Embeddings,
+) -> store_pb2.VectorSearch | None:
+    """Embed a SearchOp's natural-language query for semantic search.
+
+    Returns None when the op has no query (a plain filter/pagination search).
+    Distance params are read from the index config and sent alongside the
+    embedding so the Go store stays stateless.
+    """
+    if not op.query:
+        return None
+
+    params = _resolve_search_vector_params(index_config)
+    vectors = await embeddings.aembed_documents([op.query])
+    if not vectors:
+        return None
+
+    return _build_vector_search(vectors[0], params)
+
+
+async def ops_to_proto(
+    ops: Sequence[Op],
+    index_config: IndexConfig | None,
+    embeddings: Embeddings | None,
+) -> list[store_pb2.Op]:
+    """Convert store ops to protos, coalescing all embedding texts into one call."""
+    if index_config is None or embeddings is None:
+        return [op_to_proto(op) for op in ops]
+
+    all_texts: list[str] = []
+    put_slices: dict[int, tuple[int, int, list[str]]] = {}
+    search_offsets: dict[int, int] = {}
+    search_params: tuple[Any, int, Any] | None = None
+
+    for idx, op in enumerate(ops):
+        if isinstance(op, PutOp) and op.value is not None and op.index is not False:
+            pathnames, texts = _extract_put_texts(op, index_config)
+            if texts:
+                put_slices[idx] = (len(all_texts), len(texts), pathnames)
+                all_texts.extend(texts)
+        elif isinstance(op, SearchOp) and op.query:
+            if search_params is None:
+                search_params = _resolve_search_vector_params(index_config)
+            search_offsets[idx] = len(all_texts)
+            all_texts.append(op.query)
+
+    all_vectors = await embeddings.aembed_documents(all_texts) if all_texts else []
+
+    proto_ops: list[store_pb2.Op] = []
+    for idx, op in enumerate(ops):
+        if idx in put_slices:
+            start, count, pathnames = put_slices[idx]
+            vectors = _build_put_vectors(pathnames, all_vectors[start : start + count])
+            proto_ops.append(op_to_proto(op, vectors=vectors))
+        elif idx in search_offsets:
+            offset = search_offsets[idx]
+            search_vector = (
+                _build_vector_search(all_vectors[offset], search_params)
+                if search_params is not None and offset < len(all_vectors)
+                else None
+            )
+            proto_ops.append(op_to_proto(op, search_vector=search_vector))
+        else:
+            proto_ops.append(op_to_proto(op))
+    return proto_ops
 
 
 def normalize_index_config(

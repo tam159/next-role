@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
+import anyio
 import httpx
 import jsonschema_rs
 import mcp_types as types
@@ -13,6 +14,8 @@ from mcp.shared.exceptions import MCPError
 from starlette.exceptions import HTTPException
 
 from server.api.api.mcp._constants import (
+    ABANDONED_RUN_CANCEL_SECONDS,
+    ABANDONED_RUN_STOP_SECONDS,
     BREAKPOINT_MESSAGE,
     FINISHED_CALL_TTL_MINUTES,
     PAUSED_CALL_TTL_MINUTES,
@@ -21,9 +24,9 @@ from server.api.api.mcp._outcome import Failed, Paused, RunOutcome, parse_outcom
 from server.api.api.mcp._request_state import Binding, InvalidRequestState
 from server.api.config import THREAD_TTL
 from server.api.models.run import create_valid_run
+from server.api.runtime.retry import retry_db
 from server.api.validation import RunCreateStateful, sanitize_and_validate
 from server.runtime.database import connect
-from server.runtime.retry import retry_db
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping
@@ -38,6 +41,11 @@ if TYPE_CHECKING:
     from server.api.schema import Interrupt
 
 logger = structlog.stdlib.get_logger(__name__)
+
+
+@dataclass(slots=True)
+class _Attempt:
+    failed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +140,56 @@ class CallThread:
             return False
         return True
 
+    async def cancel_runs(self) -> bool:
+        """Cancel the thread's active runs; False if the cancels didn't all land."""
+        active: list[str] = []
+        attempts: list[_Attempt] = []
+        with anyio.move_on_after(ABANDONED_RUN_CANCEL_SECONDS) as cancelling:
+            async with self._best_effort(
+                "Could not list an abandoned MCP call's runs",
+            ) as listing:
+                attempts.append(listing)
+                runs = await self.client.runs.list(self.thread_id, headers=self.headers)
+                active = [r["run_id"] for r in runs if r["status"] in ("pending", "running")]
+            for run_id in active:
+                async with self._best_effort(
+                    "Could not cancel an abandoned MCP call's run",
+                ) as cancel:
+                    attempts.append(cancel)
+                    await self.client.runs.cancel(
+                        self.thread_id,
+                        run_id,
+                        headers=self.headers,
+                    )
+        if cancelling.cancelled_caught:
+            await logger.awarning(
+                "Could not cancel an abandoned MCP call's runs in time",
+                thread_id=self.thread_id,
+                timeout_seconds=ABANDONED_RUN_CANCEL_SECONDS,
+            )
+            return False
+        if any(attempt.failed for attempt in attempts):
+            return False
+        # Every cancel is recorded by now, so giving up on a run that is slow to
+        # stop still stops it.
+        with anyio.move_on_after(ABANDONED_RUN_STOP_SECONDS) as stopping:
+            for run_id in active:
+                async with self._best_effort(
+                    "Could not wait for an abandoned MCP call's run",
+                ):
+                    await self.client.runs.join(
+                        self.thread_id,
+                        run_id,
+                        headers=self.headers,
+                    )
+        if stopping.cancelled_caught:
+            await logger.awarning(
+                "An abandoned MCP call's run did not stop in time",
+                thread_id=self.thread_id,
+                timeout_seconds=ABANDONED_RUN_STOP_SECONDS,
+            )
+        return True
+
     async def delete(self) -> None:
         async with self._best_effort("Could not delete a finished MCP call's thread"):
             await self.client.threads.delete(self.thread_id, headers=self.headers)
@@ -149,11 +207,13 @@ class CallThread:
         return Binding.stored((await self.get())["metadata"])
 
     @asynccontextmanager
-    async def _best_effort(self, failure: str) -> AsyncIterator[None]:
+    async def _best_effort(self, failure: str) -> AsyncIterator[_Attempt]:
+        attempt = _Attempt()
         try:
-            yield
+            yield attempt
         except httpx.HTTPStatusError as error:
             if error.response.status_code != HTTPStatus.NOT_FOUND:
+                attempt.failed = True
                 await logger.awarning(
                     failure,
                     thread_id=self.thread_id,

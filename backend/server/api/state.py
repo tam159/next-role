@@ -8,11 +8,10 @@ from langgraph.constants import TASKS
 from langgraph.pregel import Pregel
 from langgraph.types import Interrupt, StateSnapshot
 
-from server.api.feature_flags import USE_NEW_INTERRUPTS
 from server.api.js.base import RemoteInterrupt
 
 if typing.TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 
     from langchain_core.runnables.config import RunnableConfig
 
@@ -53,12 +52,9 @@ def runnable_config_to_checkpoint(
 def patch_interrupt(
     interrupt: Interrupt | RemoteInterrupt | dict,
 ) -> InterruptSchema | DeprecatedInterrupt:
-    """Convert a langgraph interrupt (v0 or v1) to standard interrupt schema.
+    """Convert a langgraph interrupt to the standard interrupt schema.
 
-    In v0.4 and v0.5, interrupt_id is a property on the langgraph.types.Interrupt object,
-    so we reconstruct the type in order to access the id, with compatibility for the new
-    v0.6 interrupt format as well. `response_schema` is optional; older langgraph releases
-    do not set it.
+    `response_schema` is optional; older langgraph releases do not set it.
     """
 
     # This is coming from JS, which already contains the interrupt ID.
@@ -69,33 +65,17 @@ def patch_interrupt(
             return interrupt.raw
         return {"id": id, **interrupt.raw}
 
-    if USE_NEW_INTERRUPTS:
-        response_schema = (
-            interrupt.get("response_schema")
-            if isinstance(interrupt, dict)
-            else getattr(interrupt, "response_schema", None)
-        )
-        interrupt = Interrupt(**interrupt) if isinstance(interrupt, dict) else interrupt
+    response_schema = (
+        interrupt.get("response_schema")
+        if isinstance(interrupt, dict)
+        else getattr(interrupt, "response_schema", None)
+    )
+    interrupt = Interrupt(**interrupt) if isinstance(interrupt, dict) else interrupt
 
-        patched: InterruptSchema = {"id": interrupt.id, "value": interrupt.value}
-        if response_schema is not None:
-            patched["response_schema"] = response_schema
-        return patched
-    else:
-        if isinstance(interrupt, dict):
-            # interrupt_id is a deprecated property on Interrupt and should not be used for initialization
-            # id is the new field we use for identification, also not supported on init for old versions
-            interrupt.pop("interrupt_id", None)
-            interrupt.pop("id", None)
-            interrupt = Interrupt(**interrupt)
-
-        return {
-            "id": interrupt.interrupt_id if hasattr(interrupt, "interrupt_id") else None,
-            "value": interrupt.value,
-            "resumable": interrupt.resumable,
-            "ns": interrupt.ns,
-            "when": interrupt.when,
-        }
+    patched: InterruptSchema = {"id": interrupt.id, "value": interrupt.value}
+    if response_schema is not None:
+        patched["response_schema"] = response_schema
+    return patched
 
 
 def state_snapshot_to_thread_state(state: StateSnapshot) -> ThreadState:
@@ -255,7 +235,7 @@ async def read_state_history(
     filter: dict[str, typing.Any] | None = None,
     before: RunnableConfig | None = None,
     incremental: bool = False,
-) -> AsyncIterator[StateSnapshot]:
+) -> AsyncGenerator[StateSnapshot]:
     """Yield up to ``limit`` history entries, loading only what returning
     ``value_keys`` needs when the read can be narrowed.
 

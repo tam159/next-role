@@ -10,23 +10,16 @@ from typing import Any, Generic, Literal, TypedDict, TypeVar, cast
 
 import meteorjson
 
-from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
-from server.api.utils.cache import LRUCache
+from server.api.grpc.ops.cache import cache_get as _cache_get
+from server.api.grpc.ops.cache import cache_set as _cache_set
 
-MAX_CACHE_TTL = timedelta(hours=24)
-
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops.cache import cache_get as _cache_get
-    from server.api.grpc.ops.cache import cache_set as _cache_set
-else:
-    _CACHE: LRUCache[bytes] = LRUCache(ttl=MAX_CACHE_TTL.total_seconds())
-
-    async def _cache_get(key: str) -> bytes | None:
-        return await _CACHE.get(key)
-
-    async def _cache_set(key: str, value: bytes, ttl: timedelta | None = None) -> None:
-        ttl = _clamp_ttl(ttl)
-        _CACHE.set(key, value, ttl=ttl.total_seconds())
+# What an entry gets when its caller names no ttl or max_age.
+DEFAULT_CACHE_TTL = timedelta(hours=24)
+# The longest a caller may ask an entry to be kept.
+MAX_CACHE_TTL = timedelta(days=7)
+# The longest an swr() entry may live: its marker outlives it by
+# DEFAULT_CACHE_TTL, and the marker too must fit under MAX_CACHE_TTL.
+SWR_MAX_AGE = MAX_CACHE_TTL - DEFAULT_CACHE_TTL
 
 
 logger = logging.getLogger(__name__)
@@ -119,8 +112,8 @@ async def cache_set(key: str, value: Any, ttl: timedelta | None = None) -> None:
     Args:
         key: The cache key.
         value: The value to cache (must be serializable to JSON).
-        ttl: Optional time-to-live.  Capped at MAX_CACHE_TTL (24 hours by default);
-            `None` or zero defaults to MAX_CACHE_TTL.
+        ttl: Optional time-to-live. `None` or zero defaults to DEFAULT_CACHE_TTL
+            (24 hours); longer values are capped at MAX_CACHE_TTL (7 days).
     """
     ttl = _clamp_ttl(ttl)
     await _cache_set(key, meteorjson.dumps(value), ttl)
@@ -187,16 +180,17 @@ async def swr(
         fresh_for: How long a cached value is considered fresh (no revalidation).
             Defaults to ``timedelta(0)`` so every access triggers a background
             revalidate while still returning the cached value instantly. Values
-            above :data:`MAX_CACHE_TTL` are clamped to the backend maximum.
+            above :data:`SWR_MAX_AGE` (6 days) are clamped to it.
         max_age: Total lifetime of a cached entry before it's considered
             expired rather than stale. After this, the next access blocks on
-            the loader. Defaults to :data:`MAX_CACHE_TTL` (24 h by default).
-            Values above :data:`MAX_CACHE_TTL` are clamped to the backend
-            maximum. The full entry is physically stored for `max_age`, so a
+            the loader. Defaults to :data:`DEFAULT_CACHE_TTL` (24 h).
+            Values above :data:`SWR_MAX_AGE` (6 days) are clamped to it.
+            The full entry is physically stored for `max_age`, so a
             short `max_age` doesn't pin a large payload in the backend for
             longer than it's needed; a small marker without the payload is
-            kept for the backend's max TTL so `swr` can still classify a
-            later access as `"expired"` instead of missing it entirely.
+            kept for :data:`DEFAULT_CACHE_TTL` past the entry so `swr` can
+            still classify a later access as `"expired"` instead of missing
+            it entirely.
         model: Optional Pydantic model class. When provided, values are
             serialized via ``model_dump(mode="json")`` before storage and
             deserialized via ``model.model_validate()`` on read.
@@ -212,7 +206,7 @@ async def swr(
       immediately and trigger a best-effort background refresh
     - expired (age >= max_age): await ``loader()``, store the value, return it
     """
-    resolved_fresh_for = min(fresh_for, MAX_CACHE_TTL)
+    resolved_fresh_for = min(fresh_for, SWR_MAX_AGE)
     resolved_max_age = _resolve_swr_max_age(max_age)
     fresh_for_ms, max_age_ms = _validate_swr_windows(
         resolved_fresh_for,
@@ -273,18 +267,18 @@ async def swr(
 
 
 def _clamp_ttl(ttl: timedelta | None) -> timedelta:
-    """Normalise caller-supplied TTL: None/0 -> MAX, >MAX -> MAX."""
+    """Normalise caller-supplied TTL: None/0 -> DEFAULT, >MAX -> MAX."""
     if ttl is None or ttl <= timedelta(0):
-        return MAX_CACHE_TTL
+        return DEFAULT_CACHE_TTL
     return min(ttl, MAX_CACHE_TTL)
 
 
 def _resolve_swr_max_age(max_age: timedelta | None) -> timedelta:
     if max_age is None:
-        return MAX_CACHE_TTL
+        return DEFAULT_CACHE_TTL
     if max_age <= _DELTA_ZERO:
         return max_age
-    return min(max_age, MAX_CACHE_TTL)
+    return min(max_age, SWR_MAX_AGE)
 
 
 def _swr_cache_key(key: str) -> str:
@@ -377,10 +371,11 @@ async def _cache_swr_entry(cache_key: str, value: Any, max_age: timedelta) -> No
     marker: _SWRMarker = {"v": _SWR_SCHEMA_VERSION, "stored_at_ms": stored_at_ms}
     # The full payload expires at max_age, so a short max_age doesn't pin a
     # large value in the backend longer than it's needed. The marker carries
-    # no payload, so it's cheap to keep around for the backend's own max ttl
-    # regardless of max_age - see swr()'s cache_get(cache_key) is None branch.
+    # no payload, so it's cheap to keep for DEFAULT_CACHE_TTL past the entry;
+    # SWR_MAX_AGE keeps that sum under the backend's cap, so the marker always
+    # outlives the entry - see swr()'s cache_get(cache_key) is None branch.
     await cache_set(cache_key, entry, ttl=max_age)
-    await cache_set(_swr_marker_key(cache_key), marker)
+    await cache_set(_swr_marker_key(cache_key), marker, ttl=max_age + DEFAULT_CACHE_TTL)
 
 
 async def _write_swr_value(cache_key: str, value: Any, max_age: timedelta) -> None:

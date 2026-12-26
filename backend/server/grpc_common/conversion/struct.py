@@ -27,11 +27,8 @@ def _replace_surrogates(o: Any) -> Any:
     """Recursively replace lone-surrogate codepoints (meteorjson rejects them).
 
     Mirrors ``_sanitise`` in ``server.grpc_common.serde`` so metadata
-    encode falls back gracefully instead of raising. Without this,
-    fixtures that intentionally embed surrogates (e.g.
-    ``test_thread_copy``'s ``"surrogate"`` field on
-    ``langgraph==0.4.10`` which mirrors input into metadata) crash the
-    whole put.
+    encode falls back gracefully instead of raising, so metadata carrying
+    a lone surrogate doesn't crash the whole put.
     """
     if isinstance(o, str):
         return _SURROGATE_RE.sub("?", o) if _SURROGATE_RE.search(o) else o
@@ -52,7 +49,10 @@ def raw_map_from_dict(d: Mapping[str, Any]) -> Mapping[str, bytes]:
             # that the in-process Python ``Checkpointer.aput`` happily
             # stores via its own serde. Sanitize and retry rather than
             # failing the entire put.
-            out[k] = meteorjson.dumps(_replace_surrogates(v), default=_default_serializer)
+            out[k] = meteorjson.dumps(
+                _replace_surrogates(v),
+                default=_default_serializer,
+            )
     return out
 
 

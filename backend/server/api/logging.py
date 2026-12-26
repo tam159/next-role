@@ -161,6 +161,36 @@ class JSONRenderer:
         return json_dumpb(event_dict).decode()
 
 
+# Exported logs leave the deployment, so they must not carry exception text,
+# which can include run inputs and outputs. Log calls put exception text in
+# `error` or `reason`, and can pass `export_event` as a safe replacement for
+# an event that embeds it.
+EXPORT_EVENT_KEY = "export_event"
+_EXPORT_DROPPED_KEYS = ("exception", "exc_info", "stack", "error", "reason")
+
+
+def redact_for_export(
+    logger: logging.Logger,
+    method_name: str,
+    event_dict: EventDict,
+) -> EventDict:
+    export_event = event_dict.pop(EXPORT_EVENT_KEY, None)
+    if export_event is not None:
+        event_dict["event"] = export_event
+    for key in _EXPORT_DROPPED_KEYS:
+        event_dict.pop(key, None)
+    return event_dict
+
+
+def drop_export_event(
+    logger: logging.Logger,
+    method_name: str,
+    event_dict: EventDict,
+) -> EventDict:
+    event_dict.pop(EXPORT_EVENT_KEY, None)
+    return event_dict
+
+
 # same as Formatter, but always uses JSONRenderer. Used by OTLP log handler for self hosted logging
 class OTLPFormatter(structlog.stdlib.ProcessorFormatter):
     def __init__(self, *args, **kwargs) -> None:
@@ -178,6 +208,7 @@ class OTLPFormatter(structlog.stdlib.ProcessorFormatter):
             processors=[
                 structlog.stdlib.ProcessorFormatter.remove_processors_meta,
                 AddLoggingContext(),
+                redact_for_export,
                 JSONRenderer(),
             ],
             foreign_pre_chain=shared_processors,
@@ -224,6 +255,7 @@ class Formatter(structlog.stdlib.ProcessorFormatter):
             processors=[
                 structlog.stdlib.ProcessorFormatter.remove_processors_meta,
                 AddLoggingContext(),
+                drop_export_event,
                 renderer,
             ],
             foreign_pre_chain=shared_processors,

@@ -1406,6 +1406,7 @@ class Thread(_message.Message):
     TTL_FIELD_NUMBER: _builtins.int
     PRIORITY_FIELD_NUMBER: _builtins.int
     FAIRNESS_GROUP_FIELD_NUMBER: _builtins.int
+    STREAM_BOUNDS_FIELD_NUMBER: _builtins.int
     status: _enum_thread_status_pb2.ThreadStatus.ValueType
     extracted_json: _builtins.bytes
     """Extracted values from JSONB columns, populated when extract is specified in search.
@@ -1438,6 +1439,12 @@ class Thread(_message.Message):
     def ttl(self) -> Global___ThreadTTLInfo:
         """TTL information, only present when include_ttl is requested."""
 
+    @_builtins.property
+    def stream_bounds(self) -> Global___ThreadStreamBounds:
+        """Where the thread's event stream stands, only present when include_stream_bounds is
+        requested.
+        """
+
     def __init__(
         self,
         *,
@@ -1455,10 +1462,11 @@ class Thread(_message.Message):
         ttl: Global___ThreadTTLInfo | None = ...,
         priority: _builtins.int | None = ...,
         fairness_group: _builtins.str | None = ...,
+        stream_bounds: Global___ThreadStreamBounds | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_extracted_json", b"_extracted_json", "_fairness_group", b"_fairness_group", "_priority", b"_priority", "_ttl", b"_ttl", "config", b"config", "created_at", b"created_at", "error", b"error", "extracted_json", b"extracted_json", "fairness_group", b"fairness_group", "metadata", b"metadata", "priority", b"priority", "state_updated_at", b"state_updated_at", "thread_id", b"thread_id", "ttl", b"ttl", "updated_at", b"updated_at", "values", b"values"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_extracted_json", b"_extracted_json", "_fairness_group", b"_fairness_group", "_priority", b"_priority", "_stream_bounds", b"_stream_bounds", "_ttl", b"_ttl", "config", b"config", "created_at", b"created_at", "error", b"error", "extracted_json", b"extracted_json", "fairness_group", b"fairness_group", "metadata", b"metadata", "priority", b"priority", "state_updated_at", b"state_updated_at", "stream_bounds", b"stream_bounds", "thread_id", b"thread_id", "ttl", b"ttl", "updated_at", b"updated_at", "values", b"values"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_extracted_json", b"_extracted_json", "_fairness_group", b"_fairness_group", "_priority", b"_priority", "_ttl", b"_ttl", "config", b"config", "created_at", b"created_at", "error", b"error", "extracted_json", b"extracted_json", "fairness_group", b"fairness_group", "interrupts", b"interrupts", "metadata", b"metadata", "priority", b"priority", "state_updated_at", b"state_updated_at", "status", b"status", "thread_id", b"thread_id", "ttl", b"ttl", "updated_at", b"updated_at", "values", b"values"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_extracted_json", b"_extracted_json", "_fairness_group", b"_fairness_group", "_priority", b"_priority", "_stream_bounds", b"_stream_bounds", "_ttl", b"_ttl", "config", b"config", "created_at", b"created_at", "error", b"error", "extracted_json", b"extracted_json", "fairness_group", b"fairness_group", "interrupts", b"interrupts", "metadata", b"metadata", "priority", b"priority", "state_updated_at", b"state_updated_at", "status", b"status", "stream_bounds", b"stream_bounds", "thread_id", b"thread_id", "ttl", b"ttl", "updated_at", b"updated_at", "values", b"values"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__extracted_json: _TypeAlias = _typing.Literal["extracted_json"]  # noqa: Y015
     _WhichOneofArgType__extracted_json: _TypeAlias = _typing.Literal["_extracted_json", b"_extracted_json"]  # noqa: Y015
@@ -1466,6 +1474,8 @@ class Thread(_message.Message):
     _WhichOneofArgType__fairness_group: _TypeAlias = _typing.Literal["_fairness_group", b"_fairness_group"]  # noqa: Y015
     _WhichOneofReturnType__priority: _TypeAlias = _typing.Literal["priority"]  # noqa: Y015
     _WhichOneofArgType__priority: _TypeAlias = _typing.Literal["_priority", b"_priority"]  # noqa: Y015
+    _WhichOneofReturnType__stream_bounds: _TypeAlias = _typing.Literal["stream_bounds"]  # noqa: Y015
+    _WhichOneofArgType__stream_bounds: _TypeAlias = _typing.Literal["_stream_bounds", b"_stream_bounds"]  # noqa: Y015
     _WhichOneofReturnType__ttl: _TypeAlias = _typing.Literal["ttl"]  # noqa: Y015
     _WhichOneofArgType__ttl: _TypeAlias = _typing.Literal["_ttl", b"_ttl"]  # noqa: Y015
     @_typing.overload
@@ -1474,6 +1484,8 @@ class Thread(_message.Message):
     def WhichOneof(self, oneof_group: _WhichOneofArgType__fairness_group) -> _WhichOneofReturnType__fairness_group | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__priority) -> _WhichOneofReturnType__priority | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__stream_bounds) -> _WhichOneofReturnType__stream_bounds | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__ttl) -> _WhichOneofReturnType__ttl | None: ...
 
@@ -1536,8 +1548,14 @@ class GetThreadRequest(_message.Message):
     FILTERS_FIELD_NUMBER: _builtins.int
     INCLUDE_TTL_FIELD_NUMBER: _builtins.int
     READ_MASK_FIELD_NUMBER: _builtins.int
+    INCLUDE_STREAM_BOUNDS_FIELD_NUMBER: _builtins.int
+    INCLUDE_RUN_OFFSETS_FIELD_NUMBER: _builtins.int
     include_ttl: _builtins.bool
     """When true, include TTL information in the response."""
+    include_stream_bounds: _builtins.bool
+    """When true, include the thread's stream bounds in the response."""
+    include_run_offsets: _builtins.bool
+    """With include_stream_bounds, also include each run's first stored event."""
     @_builtins.property
     def thread_id(self) -> Global___UUID: ...
     @_builtins.property
@@ -1556,15 +1574,25 @@ class GetThreadRequest(_message.Message):
         filters: _abc.Iterable[Global___AuthFilter] | None = ...,
         include_ttl: _builtins.bool | None = ...,
         read_mask: _field_mask_pb2.FieldMask | None = ...,
+        include_stream_bounds: _builtins.bool | None = ...,
+        include_run_offsets: _builtins.bool | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_include_ttl", b"_include_ttl", "_read_mask", b"_read_mask", "include_ttl", b"include_ttl", "read_mask", b"read_mask", "thread_id", b"thread_id"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_include_run_offsets", b"_include_run_offsets", "_include_stream_bounds", b"_include_stream_bounds", "_include_ttl", b"_include_ttl", "_read_mask", b"_read_mask", "include_run_offsets", b"include_run_offsets", "include_stream_bounds", b"include_stream_bounds", "include_ttl", b"include_ttl", "read_mask", b"read_mask", "thread_id", b"thread_id"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_include_ttl", b"_include_ttl", "_read_mask", b"_read_mask", "filters", b"filters", "include_ttl", b"include_ttl", "read_mask", b"read_mask", "thread_id", b"thread_id"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_include_run_offsets", b"_include_run_offsets", "_include_stream_bounds", b"_include_stream_bounds", "_include_ttl", b"_include_ttl", "_read_mask", b"_read_mask", "filters", b"filters", "include_run_offsets", b"include_run_offsets", "include_stream_bounds", b"include_stream_bounds", "include_ttl", b"include_ttl", "read_mask", b"read_mask", "thread_id", b"thread_id"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__include_run_offsets: _TypeAlias = _typing.Literal["include_run_offsets"]  # noqa: Y015
+    _WhichOneofArgType__include_run_offsets: _TypeAlias = _typing.Literal["_include_run_offsets", b"_include_run_offsets"]  # noqa: Y015
+    _WhichOneofReturnType__include_stream_bounds: _TypeAlias = _typing.Literal["include_stream_bounds"]  # noqa: Y015
+    _WhichOneofArgType__include_stream_bounds: _TypeAlias = _typing.Literal["_include_stream_bounds", b"_include_stream_bounds"]  # noqa: Y015
     _WhichOneofReturnType__include_ttl: _TypeAlias = _typing.Literal["include_ttl"]  # noqa: Y015
     _WhichOneofArgType__include_ttl: _TypeAlias = _typing.Literal["_include_ttl", b"_include_ttl"]  # noqa: Y015
     _WhichOneofReturnType__read_mask: _TypeAlias = _typing.Literal["read_mask"]  # noqa: Y015
     _WhichOneofArgType__read_mask: _TypeAlias = _typing.Literal["_read_mask", b"_read_mask"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__include_run_offsets) -> _WhichOneofReturnType__include_run_offsets | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__include_stream_bounds) -> _WhichOneofReturnType__include_stream_bounds | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__include_ttl) -> _WhichOneofReturnType__include_ttl | None: ...
     @_typing.overload
@@ -1638,22 +1666,30 @@ class DeleteThreadRequest(_message.Message):
     THREAD_ID_FIELD_NUMBER: _builtins.int
     FILTERS_FIELD_NUMBER: _builtins.int
     SYNC_CHECKPOINT_DELETE_FIELD_NUMBER: _builtins.int
+    DELETED_BY_RUN_ID_FIELD_NUMBER: _builtins.int
     sync_checkpoint_delete: _builtins.bool
     """Delete checkpoints synchronously, bypassing deferred deletion."""
     @_builtins.property
     def thread_id(self) -> Global___UUID: ...
     @_builtins.property
     def filters(self) -> _containers.RepeatedCompositeFieldContainer[Global___AuthFilter]: ...
+    @_builtins.property
+    def deleted_by_run_id(self) -> Global___UUID:
+        """The run whose own worker deletes the thread, as a stateless run does when it ends.
+        Its worker isn't told to stop; the thread's other running runs are.
+        """
+
     def __init__(
         self,
         *,
         thread_id: Global___UUID | None = ...,
         filters: _abc.Iterable[Global___AuthFilter] | None = ...,
         sync_checkpoint_delete: _builtins.bool = ...,
+        deleted_by_run_id: Global___UUID | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["thread_id", b"thread_id"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["deleted_by_run_id", b"deleted_by_run_id", "thread_id", b"thread_id"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["filters", b"filters", "sync_checkpoint_delete", b"sync_checkpoint_delete", "thread_id", b"thread_id"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["deleted_by_run_id", b"deleted_by_run_id", "filters", b"filters", "sync_checkpoint_delete", b"sync_checkpoint_delete", "thread_id", b"thread_id"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     def WhichOneof(self, oneof_group: _Never) -> None: ...
 
@@ -1723,6 +1759,7 @@ class SearchThreadsRequest(_message.Message):
     CREATED_BEFORE_FIELD_NUMBER: _builtins.int
     STATE_UPDATED_AFTER_FIELD_NUMBER: _builtins.int
     STATE_UPDATED_BEFORE_FIELD_NUMBER: _builtins.int
+    METADATA_ANY_JSON_FIELD_NUMBER: _builtins.int
     metadata_json: _builtins.bytes
     values_json: _builtins.bytes
     status: _enum_thread_status_pb2.ThreadStatus.ValueType
@@ -1732,6 +1769,8 @@ class SearchThreadsRequest(_message.Message):
     sort_order: Global___SortOrder.ValueType
     exclude_metadata_json: _builtins.bytes
     """Exclude threads whose metadata contains any of these objects (JSON array of objects)."""
+    metadata_any_json: _builtins.bytes
+    """Only include threads whose metadata contains at least one of these objects (JSON array of objects)."""
     @_builtins.property
     def filters(self) -> _containers.RepeatedCompositeFieldContainer[Global___AuthFilter]: ...
     @_builtins.property
@@ -1775,10 +1814,11 @@ class SearchThreadsRequest(_message.Message):
         created_before: _timestamp_pb2.Timestamp | None = ...,
         state_updated_after: _timestamp_pb2.Timestamp | None = ...,
         state_updated_before: _timestamp_pb2.Timestamp | None = ...,
+        metadata_any_json: _builtins.bytes | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_created_after", b"_created_after", "_created_before", b"_created_before", "_exclude_metadata_json", b"_exclude_metadata_json", "_limit", b"_limit", "_metadata_json", b"_metadata_json", "_offset", b"_offset", "_sort_by", b"_sort_by", "_sort_order", b"_sort_order", "_state_updated_after", b"_state_updated_after", "_state_updated_before", b"_state_updated_before", "_status", b"_status", "_values_json", b"_values_json", "created_after", b"created_after", "created_before", b"created_before", "exclude_metadata_json", b"exclude_metadata_json", "limit", b"limit", "metadata_json", b"metadata_json", "offset", b"offset", "sort_by", b"sort_by", "sort_order", b"sort_order", "state_updated_after", b"state_updated_after", "state_updated_before", b"state_updated_before", "status", b"status", "values_json", b"values_json"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_created_after", b"_created_after", "_created_before", b"_created_before", "_exclude_metadata_json", b"_exclude_metadata_json", "_limit", b"_limit", "_metadata_any_json", b"_metadata_any_json", "_metadata_json", b"_metadata_json", "_offset", b"_offset", "_sort_by", b"_sort_by", "_sort_order", b"_sort_order", "_state_updated_after", b"_state_updated_after", "_state_updated_before", b"_state_updated_before", "_status", b"_status", "_values_json", b"_values_json", "created_after", b"created_after", "created_before", b"created_before", "exclude_metadata_json", b"exclude_metadata_json", "limit", b"limit", "metadata_any_json", b"metadata_any_json", "metadata_json", b"metadata_json", "offset", b"offset", "sort_by", b"sort_by", "sort_order", b"sort_order", "state_updated_after", b"state_updated_after", "state_updated_before", b"state_updated_before", "status", b"status", "values_json", b"values_json"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_created_after", b"_created_after", "_created_before", b"_created_before", "_exclude_metadata_json", b"_exclude_metadata_json", "_limit", b"_limit", "_metadata_json", b"_metadata_json", "_offset", b"_offset", "_sort_by", b"_sort_by", "_sort_order", b"_sort_order", "_state_updated_after", b"_state_updated_after", "_state_updated_before", b"_state_updated_before", "_status", b"_status", "_values_json", b"_values_json", "created_after", b"created_after", "created_before", b"created_before", "exclude_metadata_json", b"exclude_metadata_json", "extract", b"extract", "filters", b"filters", "ids", b"ids", "limit", b"limit", "metadata_json", b"metadata_json", "offset", b"offset", "select", b"select", "sort_by", b"sort_by", "sort_order", b"sort_order", "state_updated_after", b"state_updated_after", "state_updated_before", b"state_updated_before", "status", b"status", "values_json", b"values_json"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_created_after", b"_created_after", "_created_before", b"_created_before", "_exclude_metadata_json", b"_exclude_metadata_json", "_limit", b"_limit", "_metadata_any_json", b"_metadata_any_json", "_metadata_json", b"_metadata_json", "_offset", b"_offset", "_sort_by", b"_sort_by", "_sort_order", b"_sort_order", "_state_updated_after", b"_state_updated_after", "_state_updated_before", b"_state_updated_before", "_status", b"_status", "_values_json", b"_values_json", "created_after", b"created_after", "created_before", b"created_before", "exclude_metadata_json", b"exclude_metadata_json", "extract", b"extract", "filters", b"filters", "ids", b"ids", "limit", b"limit", "metadata_any_json", b"metadata_any_json", "metadata_json", b"metadata_json", "offset", b"offset", "select", b"select", "sort_by", b"sort_by", "sort_order", b"sort_order", "state_updated_after", b"state_updated_after", "state_updated_before", b"state_updated_before", "status", b"status", "values_json", b"values_json"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__created_after: _TypeAlias = _typing.Literal["created_after"]  # noqa: Y015
     _WhichOneofArgType__created_after: _TypeAlias = _typing.Literal["_created_after", b"_created_after"]  # noqa: Y015
@@ -1788,6 +1828,8 @@ class SearchThreadsRequest(_message.Message):
     _WhichOneofArgType__exclude_metadata_json: _TypeAlias = _typing.Literal["_exclude_metadata_json", b"_exclude_metadata_json"]  # noqa: Y015
     _WhichOneofReturnType__limit: _TypeAlias = _typing.Literal["limit"]  # noqa: Y015
     _WhichOneofArgType__limit: _TypeAlias = _typing.Literal["_limit", b"_limit"]  # noqa: Y015
+    _WhichOneofReturnType__metadata_any_json: _TypeAlias = _typing.Literal["metadata_any_json"]  # noqa: Y015
+    _WhichOneofArgType__metadata_any_json: _TypeAlias = _typing.Literal["_metadata_any_json", b"_metadata_any_json"]  # noqa: Y015
     _WhichOneofReturnType__metadata_json: _TypeAlias = _typing.Literal["metadata_json"]  # noqa: Y015
     _WhichOneofArgType__metadata_json: _TypeAlias = _typing.Literal["_metadata_json", b"_metadata_json"]  # noqa: Y015
     _WhichOneofReturnType__offset: _TypeAlias = _typing.Literal["offset"]  # noqa: Y015
@@ -1812,6 +1854,8 @@ class SearchThreadsRequest(_message.Message):
     def WhichOneof(self, oneof_group: _WhichOneofArgType__exclude_metadata_json) -> _WhichOneofReturnType__exclude_metadata_json | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__limit) -> _WhichOneofReturnType__limit | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__metadata_any_json) -> _WhichOneofReturnType__metadata_any_json | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__metadata_json) -> _WhichOneofReturnType__metadata_json | None: ...
     @_typing.overload
@@ -1864,11 +1908,14 @@ class CountThreadsRequest(_message.Message):
     CREATED_BEFORE_FIELD_NUMBER: _builtins.int
     STATE_UPDATED_AFTER_FIELD_NUMBER: _builtins.int
     STATE_UPDATED_BEFORE_FIELD_NUMBER: _builtins.int
+    METADATA_ANY_JSON_FIELD_NUMBER: _builtins.int
     metadata_json: _builtins.bytes
     values_json: _builtins.bytes
     status: _enum_thread_status_pb2.ThreadStatus.ValueType
     exclude_metadata_json: _builtins.bytes
     """Exclude threads whose metadata contains any of these objects (JSON array of objects)."""
+    metadata_any_json: _builtins.bytes
+    """Only include threads whose metadata contains at least one of these objects (JSON array of objects)."""
     @_builtins.property
     def filters(self) -> _containers.RepeatedCompositeFieldContainer[Global___AuthFilter]: ...
     @_builtins.property
@@ -1893,10 +1940,11 @@ class CountThreadsRequest(_message.Message):
         created_before: _timestamp_pb2.Timestamp | None = ...,
         state_updated_after: _timestamp_pb2.Timestamp | None = ...,
         state_updated_before: _timestamp_pb2.Timestamp | None = ...,
+        metadata_any_json: _builtins.bytes | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_created_after", b"_created_after", "_created_before", b"_created_before", "_exclude_metadata_json", b"_exclude_metadata_json", "_metadata_json", b"_metadata_json", "_state_updated_after", b"_state_updated_after", "_state_updated_before", b"_state_updated_before", "_status", b"_status", "_values_json", b"_values_json", "created_after", b"created_after", "created_before", b"created_before", "exclude_metadata_json", b"exclude_metadata_json", "metadata_json", b"metadata_json", "state_updated_after", b"state_updated_after", "state_updated_before", b"state_updated_before", "status", b"status", "values_json", b"values_json"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_created_after", b"_created_after", "_created_before", b"_created_before", "_exclude_metadata_json", b"_exclude_metadata_json", "_metadata_any_json", b"_metadata_any_json", "_metadata_json", b"_metadata_json", "_state_updated_after", b"_state_updated_after", "_state_updated_before", b"_state_updated_before", "_status", b"_status", "_values_json", b"_values_json", "created_after", b"created_after", "created_before", b"created_before", "exclude_metadata_json", b"exclude_metadata_json", "metadata_any_json", b"metadata_any_json", "metadata_json", b"metadata_json", "state_updated_after", b"state_updated_after", "state_updated_before", b"state_updated_before", "status", b"status", "values_json", b"values_json"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_created_after", b"_created_after", "_created_before", b"_created_before", "_exclude_metadata_json", b"_exclude_metadata_json", "_metadata_json", b"_metadata_json", "_state_updated_after", b"_state_updated_after", "_state_updated_before", b"_state_updated_before", "_status", b"_status", "_values_json", b"_values_json", "created_after", b"created_after", "created_before", b"created_before", "exclude_metadata_json", b"exclude_metadata_json", "filters", b"filters", "metadata_json", b"metadata_json", "state_updated_after", b"state_updated_after", "state_updated_before", b"state_updated_before", "status", b"status", "values_json", b"values_json"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_created_after", b"_created_after", "_created_before", b"_created_before", "_exclude_metadata_json", b"_exclude_metadata_json", "_metadata_any_json", b"_metadata_any_json", "_metadata_json", b"_metadata_json", "_state_updated_after", b"_state_updated_after", "_state_updated_before", b"_state_updated_before", "_status", b"_status", "_values_json", b"_values_json", "created_after", b"created_after", "created_before", b"created_before", "exclude_metadata_json", b"exclude_metadata_json", "filters", b"filters", "metadata_any_json", b"metadata_any_json", "metadata_json", b"metadata_json", "state_updated_after", b"state_updated_after", "state_updated_before", b"state_updated_before", "status", b"status", "values_json", b"values_json"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__created_after: _TypeAlias = _typing.Literal["created_after"]  # noqa: Y015
     _WhichOneofArgType__created_after: _TypeAlias = _typing.Literal["_created_after", b"_created_after"]  # noqa: Y015
@@ -1904,6 +1952,8 @@ class CountThreadsRequest(_message.Message):
     _WhichOneofArgType__created_before: _TypeAlias = _typing.Literal["_created_before", b"_created_before"]  # noqa: Y015
     _WhichOneofReturnType__exclude_metadata_json: _TypeAlias = _typing.Literal["exclude_metadata_json"]  # noqa: Y015
     _WhichOneofArgType__exclude_metadata_json: _TypeAlias = _typing.Literal["_exclude_metadata_json", b"_exclude_metadata_json"]  # noqa: Y015
+    _WhichOneofReturnType__metadata_any_json: _TypeAlias = _typing.Literal["metadata_any_json"]  # noqa: Y015
+    _WhichOneofArgType__metadata_any_json: _TypeAlias = _typing.Literal["_metadata_any_json", b"_metadata_any_json"]  # noqa: Y015
     _WhichOneofReturnType__metadata_json: _TypeAlias = _typing.Literal["metadata_json"]  # noqa: Y015
     _WhichOneofArgType__metadata_json: _TypeAlias = _typing.Literal["_metadata_json", b"_metadata_json"]  # noqa: Y015
     _WhichOneofReturnType__state_updated_after: _TypeAlias = _typing.Literal["state_updated_after"]  # noqa: Y015
@@ -1920,6 +1970,8 @@ class CountThreadsRequest(_message.Message):
     def WhichOneof(self, oneof_group: _WhichOneofArgType__created_before) -> _WhichOneofReturnType__created_before | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__exclude_metadata_json) -> _WhichOneofReturnType__exclude_metadata_json | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__metadata_any_json) -> _WhichOneofReturnType__metadata_any_json | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__metadata_json) -> _WhichOneofReturnType__metadata_json | None: ...
     @_typing.overload
@@ -2085,6 +2137,70 @@ class StreamThreadRequest(_message.Message):
     def WhichOneof(self, oneof_group: _WhichOneofArgType__last_event_id) -> _WhichOneofReturnType__last_event_id | None: ...
 
 Global___StreamThreadRequest: _TypeAlias = StreamThreadRequest  # noqa: Y015
+
+@_typing.final
+class ThreadStreamBounds(_message.Message):
+    """Where a thread's event stream stands. Each id is unset when unknown."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    @_typing.final
+    class RunOffsetsEntry(_message.Message):
+        DESCRIPTOR: _descriptor.Descriptor
+
+        KEY_FIELD_NUMBER: _builtins.int
+        VALUE_FIELD_NUMBER: _builtins.int
+        key: _builtins.str
+        value: _builtins.str
+        def __init__(
+            self,
+            *,
+            key: _builtins.str = ...,
+            value: _builtins.str = ...,
+        ) -> None: ...
+        _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+        def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+        _ClearFieldArgType: _TypeAlias = _typing.Literal["key", b"key", "value", b"value"]  # noqa: Y015
+        def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+        def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+    OLDEST_FIELD_NUMBER: _builtins.int
+    LATEST_FIELD_NUMBER: _builtins.int
+    RUN_OFFSETS_FIELD_NUMBER: _builtins.int
+    oldest: _builtins.str
+    """The oldest event still stored. A position before it can't be resumed."""
+    latest: _builtins.str
+    """The newest id issued: the newest stored event or, once those expired,
+    the last event sent to readers.
+    """
+    @_builtins.property
+    def run_offsets(self) -> _containers.ScalarMap[_builtins.str, _builtins.str]:
+        """Run id -> the id of the run's first event. Read after latest, so a run
+        missing here has no event at or before latest. Only present when
+        include_run_offsets is requested.
+        """
+
+    def __init__(
+        self,
+        *,
+        oldest: _builtins.str | None = ...,
+        latest: _builtins.str | None = ...,
+        run_offsets: _abc.Mapping[_builtins.str, _builtins.str] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_latest", b"_latest", "_oldest", b"_oldest", "latest", b"latest", "oldest", b"oldest"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_latest", b"_latest", "_oldest", b"_oldest", "latest", b"latest", "oldest", b"oldest", "run_offsets", b"run_offsets"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__latest: _TypeAlias = _typing.Literal["latest"]  # noqa: Y015
+    _WhichOneofArgType__latest: _TypeAlias = _typing.Literal["_latest", b"_latest"]  # noqa: Y015
+    _WhichOneofReturnType__oldest: _TypeAlias = _typing.Literal["oldest"]  # noqa: Y015
+    _WhichOneofArgType__oldest: _TypeAlias = _typing.Literal["_oldest", b"_oldest"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__latest) -> _WhichOneofReturnType__latest | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__oldest) -> _WhichOneofReturnType__oldest | None: ...
+
+Global___ThreadStreamBounds: _TypeAlias = ThreadStreamBounds  # noqa: Y015
 
 @_typing.final
 class GetThreadStorageRequest(_message.Message):
@@ -2356,6 +2472,7 @@ class Run(_message.Message):
     LANGSMITH_SESSION_NAME_FIELD_NUMBER: _builtins.int
     CANCEL_REASON_FIELD_NUMBER: _builtins.int
     PRIORITY_FIELD_NUMBER: _builtins.int
+    REFUSED_RESUME_FIELD_NUMBER: _builtins.int
     status: _enum_run_status_pb2.RunStatus.ValueType
     multitask_strategy: _enum_multitask_strategy_pb2.MultitaskStrategy.ValueType
     langsmith_session_name: _builtins.str
@@ -2363,6 +2480,8 @@ class Run(_message.Message):
     """Why the run was cancelled, when it was. Server-generated, never user input."""
     priority: _builtins.int
     """Queue priority level, from -5 (most urgent) to 5; a lower level runs first."""
+    refused_resume: _builtins.bool
+    """Set when strict resume refused the run's answer before anything ran."""
     @_builtins.property
     def run_id(self) -> Global___UUID: ...
     @_builtins.property
@@ -2392,10 +2511,11 @@ class Run(_message.Message):
         langsmith_session_name: _builtins.str | None = ...,
         cancel_reason: _builtins.str | None = ...,
         priority: _builtins.int = ...,
+        refused_resume: _builtins.bool = ...,
     ) -> None: ...
     _HasFieldArgType: _TypeAlias = _typing.Literal["_cancel_reason", b"_cancel_reason", "_langsmith_session_name", b"_langsmith_session_name", "assistant_id", b"assistant_id", "cancel_reason", b"cancel_reason", "created_at", b"created_at", "kwargs", b"kwargs", "langsmith_session_name", b"langsmith_session_name", "metadata", b"metadata", "run_id", b"run_id", "thread_id", b"thread_id", "updated_at", b"updated_at"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_cancel_reason", b"_cancel_reason", "_langsmith_session_name", b"_langsmith_session_name", "assistant_id", b"assistant_id", "cancel_reason", b"cancel_reason", "created_at", b"created_at", "kwargs", b"kwargs", "langsmith_session_name", b"langsmith_session_name", "metadata", b"metadata", "multitask_strategy", b"multitask_strategy", "priority", b"priority", "run_id", b"run_id", "status", b"status", "thread_id", b"thread_id", "updated_at", b"updated_at"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_cancel_reason", b"_cancel_reason", "_langsmith_session_name", b"_langsmith_session_name", "assistant_id", b"assistant_id", "cancel_reason", b"cancel_reason", "created_at", b"created_at", "kwargs", b"kwargs", "langsmith_session_name", b"langsmith_session_name", "metadata", b"metadata", "multitask_strategy", b"multitask_strategy", "priority", b"priority", "refused_resume", b"refused_resume", "run_id", b"run_id", "status", b"status", "thread_id", b"thread_id", "updated_at", b"updated_at"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__cancel_reason: _TypeAlias = _typing.Literal["cancel_reason"]  # noqa: Y015
     _WhichOneofArgType__cancel_reason: _TypeAlias = _typing.Literal["_cancel_reason", b"_cancel_reason"]  # noqa: Y015
@@ -3098,7 +3218,35 @@ class CancelAcceptedBeforeResponse(_message.Message):
 Global___CancelAcceptedBeforeResponse: _TypeAlias = CancelAcceptedBeforeResponse  # noqa: Y015
 
 @_typing.final
+class RunSearchCursor(_message.Message):
+    """A run's position in the search order, created_at DESC then run_id DESC."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    CREATED_AT_FIELD_NUMBER: _builtins.int
+    RUN_ID_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def created_at(self) -> _timestamp_pb2.Timestamp: ...
+    @_builtins.property
+    def run_id(self) -> Global___UUID: ...
+    def __init__(
+        self,
+        *,
+        created_at: _timestamp_pb2.Timestamp | None = ...,
+        run_id: Global___UUID | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["created_at", b"created_at", "run_id", b"run_id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["created_at", b"created_at", "run_id", b"run_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___RunSearchCursor: _TypeAlias = RunSearchCursor  # noqa: Y015
+
+@_typing.final
 class SearchRunsRequest(_message.Message):
+    """Runs come back newest first, ties on created_at broken by the larger run_id."""
+
     DESCRIPTOR: _descriptor.Descriptor
 
     THREAD_ID_FIELD_NUMBER: _builtins.int
@@ -3107,6 +3255,7 @@ class SearchRunsRequest(_message.Message):
     OFFSET_FIELD_NUMBER: _builtins.int
     STATUS_FIELD_NUMBER: _builtins.int
     SELECT_FIELD_NUMBER: _builtins.int
+    BEFORE_FIELD_NUMBER: _builtins.int
     limit: _builtins.int
     offset: _builtins.int
     status: _enum_run_status_pb2.RunStatus.ValueType
@@ -3116,6 +3265,12 @@ class SearchRunsRequest(_message.Message):
     def filters(self) -> _containers.RepeatedCompositeFieldContainer[Global___AuthFilter]: ...
     @_builtins.property
     def select(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]: ...
+    @_builtins.property
+    def before(self) -> Global___RunSearchCursor:
+        """Only runs that sort after this position, exclusive. Pass the last run of the
+        previous page to read the next one. Can't be combined with a nonzero offset.
+        """
+
     def __init__(
         self,
         *,
@@ -3125,17 +3280,22 @@ class SearchRunsRequest(_message.Message):
         offset: _builtins.int | None = ...,
         status: _enum_run_status_pb2.RunStatus.ValueType | None = ...,
         select: _abc.Iterable[_builtins.str] | None = ...,
+        before: Global___RunSearchCursor | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_limit", b"_limit", "_offset", b"_offset", "_status", b"_status", "limit", b"limit", "offset", b"offset", "status", b"status", "thread_id", b"thread_id"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_before", b"_before", "_limit", b"_limit", "_offset", b"_offset", "_status", b"_status", "before", b"before", "limit", b"limit", "offset", b"offset", "status", b"status", "thread_id", b"thread_id"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_limit", b"_limit", "_offset", b"_offset", "_status", b"_status", "filters", b"filters", "limit", b"limit", "offset", b"offset", "select", b"select", "status", b"status", "thread_id", b"thread_id"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_before", b"_before", "_limit", b"_limit", "_offset", b"_offset", "_status", b"_status", "before", b"before", "filters", b"filters", "limit", b"limit", "offset", b"offset", "select", b"select", "status", b"status", "thread_id", b"thread_id"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__before: _TypeAlias = _typing.Literal["before"]  # noqa: Y015
+    _WhichOneofArgType__before: _TypeAlias = _typing.Literal["_before", b"_before"]  # noqa: Y015
     _WhichOneofReturnType__limit: _TypeAlias = _typing.Literal["limit"]  # noqa: Y015
     _WhichOneofArgType__limit: _TypeAlias = _typing.Literal["_limit", b"_limit"]  # noqa: Y015
     _WhichOneofReturnType__offset: _TypeAlias = _typing.Literal["offset"]  # noqa: Y015
     _WhichOneofArgType__offset: _TypeAlias = _typing.Literal["_offset", b"_offset"]  # noqa: Y015
     _WhichOneofReturnType__status: _TypeAlias = _typing.Literal["status"]  # noqa: Y015
     _WhichOneofArgType__status: _TypeAlias = _typing.Literal["_status", b"_status"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__before) -> _WhichOneofReturnType__before | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__limit) -> _WhichOneofReturnType__limit | None: ...
     @_typing.overload
@@ -3430,12 +3590,14 @@ class PublishStreamEventRequest(_message.Message):
     """If true, message will be cached with a TTL for resumable streaming"""
     publisher_id: _builtins.str
     """Identifies one publisher, such as one consume call of a run. With seq, it
-    lets the Redis Lua publish scripts drop a retried publish instead of storing
-    and sending it twice. Publishes outside those scripts, such as a plain
-    Pub/Sub publish, ignore both fields. Set both or neither.
+    lets the stream drop a publish whose seq is at or below the last one stored
+    for the publisher on the thread, whether it is a retry or an older event,
+    instead of storing and sending it. Several processes may share a publisher
+    id if they share one seq order. Publishes outside the stream's publish path,
+    such as a plain Pub/Sub publish, ignore both fields. Set both or neither.
     """
     seq: _builtins.int
-    """Increases with each event of the publisher; a retry resends the same seq."""
+    """Orders the publisher's events, and may skip numbers; a retry resends the same seq."""
     @_builtins.property
     def run_id(self) -> Global___UUID:
         """if not set, wildcard (-> threads, but not runs)"""

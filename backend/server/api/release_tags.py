@@ -7,10 +7,17 @@ This module mirrors the tag generation logic from:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+
+@dataclass(frozen=True)
+class PublishTags:
+    regular: list[str]
+    floating: list[str]
 
 
 def _require_non_empty(name: str, value: str) -> str:
@@ -65,17 +72,15 @@ def compute_python_publish_tags(
     ver_patch: str,
     ver_major: str,
     ver_minor: str,
-    latest_on: bool,
     release_channel: str,
     test_mode: bool,
-    gcr_projects: Iterable[str],
     ar_project: str,
     ecr_prefix: str,
     img_api_dh: str,
     img_svr_dh: str,
     fips: bool = False,
     base_image_ar_projects: Iterable[str] = (),
-) -> list[str]:
+) -> PublishTags:
     """Compute Python publish tags with workflow-compatible behavior."""
     py_version = _require_non_empty("py_version", py_version)
     distro = _require_non_empty("distro", distro)
@@ -91,10 +96,6 @@ def compute_python_publish_tags(
     img_svr_dh = _require_non_empty("img_svr_dh", img_svr_dh)
     base_image_projects = _normalize_projects(base_image_ar_projects)
     channel = _release_channel_alias(release_channel)
-
-    projects = _normalize_projects(gcr_projects)
-    if not projects:
-        raise ValueError("gcr_projects must include at least one project")
 
     suf = _python_suffix(distro)
     if fips:
@@ -117,20 +118,17 @@ def compute_python_publish_tags(
     )
 
     if licensed:
-        gcr_name_suffix = "langgraph-api"
         gar_name = f"{ar_project}/langgraph-api"
         # Only publish to ECR for unlicensed images
         ecr_name = None
     else:
-        gcr_name_suffix = "langgraph-api-unlicensed"
         gar_name = f"{ar_project}/langgraph-api-unlicensed"
         ecr_name = f"{ecr_prefix}/langgraph-api-unlicensed"
 
     tags: list[str] = []
+    floating: list[str] = []
     if test_mode:
         test_tag = f"test-{pyfrag}{suf}"
-        for project in projects:
-            tags.append(f"{project}/{gcr_name_suffix}:{test_tag}")
         tags.append(f"{gar_name}:{test_tag}")
         if not licensed:
             for project in base_image_projects:
@@ -139,47 +137,31 @@ def compute_python_publish_tags(
             if ecr_name is None:
                 raise ValueError("ecr_name must be set for unlicensed tags")
             tags.append(f"{ecr_name}:{test_tag}")
-        return _sorted_unique(tags)
+        return PublishTags(_sorted_unique(tags), [])
 
     if licensed:
         tags.append(f"{img_api_dh}:{sha_tag}")
         tags.append(f"{img_api_dh}:{secondary_tag}")
-        if latest_on:
-            tags.append(f"{img_api_dh}:{runtime_alias}")
-
-    for project in projects:
-        tags.append(f"{project}/{gcr_name_suffix}:{sha_tag}")
-        tags.append(f"{project}/{gcr_name_suffix}:{secondary_tag}")
-        if latest_on:
-            tags.append(f"{project}/{gcr_name_suffix}:{runtime_alias}")
+        floating.append(f"{img_api_dh}:{runtime_alias}")
 
     tags.append(f"{gar_name}:{secondary_tag}")
-    if latest_on:
-        tags.append(f"{gar_name}:{runtime_alias}")
+    floating.append(f"{gar_name}:{runtime_alias}")
     if not licensed:
         for project in base_image_projects:
             base_image_gar_name = f"{project}/langgraph-api-unlicensed"
             tags.append(f"{base_image_gar_name}:{secondary_tag}")
-            if latest_on:
-                tags.append(f"{base_image_gar_name}:{runtime_alias}")
+            floating.append(f"{base_image_gar_name}:{runtime_alias}")
         if ecr_name is None:
             raise ValueError("ecr_name must be set for unlicensed tags")
         tags.append(f"{ecr_name}:{secondary_tag}")
-        if latest_on:
-            tags.append(f"{ecr_name}:{runtime_alias}")
+        floating.append(f"{ecr_name}:{runtime_alias}")
 
     if licensed and is_stable_channel:
         tags.append(f"{img_svr_dh}:{ver_patch}-{pyfrag}{suf}")
-        for project in projects:
-            tags.append(f"{project}/langgraph-server:{ver_patch}-{pyfrag}{suf}")
-        if latest_on:
-            tags.append(f"{img_svr_dh}:{ver_major}-{pyfrag}{suf}")
-            tags.append(f"{img_svr_dh}:{ver_minor}-{pyfrag}{suf}")
-            for project in projects:
-                tags.append(f"{project}/langgraph-server:{ver_major}-{pyfrag}{suf}")
-                tags.append(f"{project}/langgraph-server:{ver_minor}-{pyfrag}{suf}")
+        floating.append(f"{img_svr_dh}:{ver_major}-{pyfrag}{suf}")
+        floating.append(f"{img_svr_dh}:{ver_minor}-{pyfrag}{suf}")
 
-    return _sorted_unique(tags)
+    return PublishTags(_sorted_unique(tags), _sorted_unique(floating))
 
 
 def compute_js_publish_tags(
@@ -189,16 +171,14 @@ def compute_js_publish_tags(
     licensed: bool,
     sha: str,
     ver_patch: str,
-    latest_on: bool,
     release_channel: str,
     test_mode: bool,
-    gcr_projects: Iterable[str],
     ar_project: str,
     ecr_prefix: str,
     img_js_dh: str,
     fips: bool = False,
     base_image_ar_projects: Iterable[str] = (),
-) -> list[str]:
+) -> PublishTags:
     """Compute JS publish tags with workflow-compatible behavior."""
     node_version = _require_non_empty("node_version", node_version)
     if fips and tag_suffix != "wolfi":
@@ -210,10 +190,6 @@ def compute_js_publish_tags(
     img_js_dh = _require_non_empty("img_js_dh", img_js_dh)
     base_image_projects = _normalize_projects(base_image_ar_projects)
     channel = _release_channel_alias(release_channel)
-
-    projects = _normalize_projects(gcr_projects)
-    if not projects:
-        raise ValueError("gcr_projects must include at least one project")
 
     suffix = f"-{tag_suffix}" if tag_suffix else ""
     if fips:
@@ -240,49 +216,54 @@ def compute_js_publish_tags(
     )
 
     tags: list[str] = []
+    floating: list[str] = []
     if test_mode:
         test_tag = f"test-node{node_version}{suffix}"
-        for project in projects:
-            tags.append(f"{project}/{repo_base}:{test_tag}")
         tags.append(f"{ar_project}/{repo_base}:{test_tag}")
         if not licensed:
             for project in base_image_projects:
                 tags.append(f"{project}/{repo_base}:{test_tag}")
             tags.append(f"{ecr_prefix}/{repo_base}:{test_tag}")
-        return _sorted_unique(tags)
+        return PublishTags(_sorted_unique(tags), [])
 
     if licensed:
         tags.append(f"{img_js_dh}:{sha_tag}")
         tags.append(f"{img_js_dh}:{secondary_tag}")
-        if latest_on:
-            tags.append(f"{img_js_dh}:{runtime_alias}")
-
-    for project in projects:
-        tags.append(f"{project}/{repo_base}:{sha_tag}")
-        if latest_on:
-            tags.append(f"{project}/{repo_base}:{runtime_alias}")
-            tags.append(f"{project}/{repo_base}:{secondary_tag}")
-        else:
-            tags.append(f"{project}/{repo_base}:{secondary_tag}")
+        floating.append(f"{img_js_dh}:{runtime_alias}")
 
     gar_name = f"{ar_project}/{repo_base}"
-    if latest_on:
-        tags.append(f"{gar_name}:{runtime_alias}")
-        tags.append(f"{gar_name}:{secondary_tag}")
-    else:
-        tags.append(f"{gar_name}:{secondary_tag}")
+    tags.append(f"{gar_name}:{secondary_tag}")
+    floating.append(f"{gar_name}:{runtime_alias}")
 
     if not licensed:
         for project in base_image_projects:
             base_image_gar_name = f"{project}/{repo_base}"
             tags.append(f"{base_image_gar_name}:{secondary_tag}")
-            if latest_on:
-                tags.append(f"{base_image_gar_name}:{runtime_alias}")
+            floating.append(f"{base_image_gar_name}:{runtime_alias}")
         ecr_name = f"{ecr_prefix}/{repo_base}"
-        if latest_on:
-            tags.append(f"{ecr_name}:{runtime_alias}")
-            tags.append(f"{ecr_name}:{secondary_tag}")
-        else:
-            tags.append(f"{ecr_name}:{secondary_tag}")
+        tags.append(f"{ecr_name}:{secondary_tag}")
+        floating.append(f"{ecr_name}:{runtime_alias}")
 
-    return _sorted_unique(tags)
+    return PublishTags(_sorted_unique(tags), _sorted_unique(floating))
+
+
+def floating_tag_sources(
+    *,
+    regular: Iterable[str],
+    floating: Iterable[str],
+    version: str,
+) -> list[tuple[str, str]]:
+    """Pair each floating tag with its versioned tag in the same repository."""
+    version = _require_non_empty("version", version)
+    pinned: dict[str, str] = {}
+    for tag in regular:
+        repo, _, name = tag.rpartition(":")
+        if name.startswith(f"{version}-"):
+            pinned[repo] = tag
+    pairs: list[tuple[str, str]] = []
+    for tag in sorted(set(floating)):
+        repo = tag.rpartition(":")[0]
+        if repo not in pinned:
+            raise ValueError(f"No {version} tag in {repo} to point {tag} at")
+        pairs.append((tag, pinned[repo]))
+    return pairs

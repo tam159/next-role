@@ -21,7 +21,18 @@ from server.api.grpc.client import close_shared_client
 from server.api.grpc.ops import Runs, Threads
 from server.api.metrics_otlp import (
     COUNTER_FAILED_TO_FETCH_RUNS,
+    COUNTER_GRAPH_RECURSION_LIMIT_ERROR,
     COUNTER_RUN_ABANDONED_BY_SHUTDOWN,
+    COUNTER_RUN_ATTEMPT_STARTED,
+    COUNTER_RUN_CANCELED_BY_REQUEST,
+    COUNTER_RUN_DRAINED,
+    COUNTER_RUN_EXCEED_MAX_ATTEMPTS_AT_START,
+    COUNTER_RUN_EXCEED_MAX_DRAINS_AT_START,
+    COUNTER_RUN_FAILED_AFTER_RETRY,
+    COUNTER_RUN_FAILED_RETRIABLE,
+    COUNTER_RUN_SET_STATUS_ERROR,
+    COUNTER_RUN_SUCCESS,
+    COUNTER_STREAMING_DATA_LOSS,
     LATENCY_RUN_QUEUE_WAIT_TIME_1ST_ATTEMPT,
     LATENCY_RUN_QUEUE_WAIT_TIME_RETRY_ATTEMPT,
     get_otlp_metrics_reporter,
@@ -187,6 +198,53 @@ async def shutdown_queue(
     )
 
 
+def _seed_run_counters() -> None:
+    """Export zero for each run counter series the worker can increment."""
+    reporter = get_otlp_metrics_reporter()
+    for metric in (
+        COUNTER_RUN_SUCCESS,
+        COUNTER_RUN_ATTEMPT_STARTED,
+        COUNTER_RUN_FAILED_RETRIABLE,
+        COUNTER_RUN_EXCEED_MAX_ATTEMPTS_AT_START,
+        COUNTER_RUN_EXCEED_MAX_DRAINS_AT_START,
+        COUNTER_RUN_ABANDONED_BY_SHUTDOWN,
+        COUNTER_RUN_SET_STATUS_ERROR,
+        COUNTER_GRAPH_RECURSION_LIMIT_ERROR,
+        COUNTER_FAILED_TO_FETCH_RUNS,
+        COUNTER_STREAMING_DATA_LOSS,
+    ):
+        reporter.inc_counter(metric, 0)
+    for status in ("rollback", "interrupted"):
+        reporter.inc_counter(
+            COUNTER_RUN_CANCELED_BY_REQUEST,
+            0,
+            attributes={"status": status},
+        )
+    for temporary in (False, True):
+        reporter.inc_counter(
+            COUNTER_RUN_DRAINED,
+            0,
+            attributes={"temporary": temporary},
+        )
+    reporter.inc_counter(
+        COUNTER_RUN_FAILED_AFTER_RETRY,
+        0,
+        attributes={"status": "timeout", "error_category": "timeout"},
+    )
+    for category in (
+        "timeout",
+        "recursion_limit",
+        "internal",
+        "user_graph_error",
+        "user_code_execution",
+    ):
+        reporter.inc_counter(
+            COUNTER_RUN_FAILED_AFTER_RETRY,
+            0,
+            attributes={"status": "error", "error_category": category},
+        )
+
+
 async def queue():
     # Avoid impact of cyclic imports
     from server.api import graph, webhook, worker  # noqa: PLC0415
@@ -196,6 +254,7 @@ async def queue():
 
     concurrency = config.N_JOBS_PER_WORKER
     reporter = get_otlp_metrics_reporter()
+    _seed_run_counters()
     loop = asyncio.get_running_loop()
     # when not using isolated event loops the queue is used to limit concurrency
     # where every task checks out a token before running, and returns it when done

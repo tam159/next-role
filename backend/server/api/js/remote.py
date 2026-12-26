@@ -842,9 +842,9 @@ async def _get_passthrough_checkpointer():
     from server.api import _checkpointer as api_checkpointer  # noqa: PLC0415
 
     checkpointer = await api_checkpointer.get_checkpointer()
-    # The in-memory runtime returns the saver Python graphs share, so swap the
-    # serde on a copy; the copy still shares the saved data. Other runtimes
-    # return a fresh saver per call.
+    # An InMemorySaver is shared with Python graphs, so swap the serde on a
+    # copy; the copy still shares the saved data. Other savers are fresh per
+    # call.
     if isinstance(checkpointer, InMemorySaver):
         checkpointer = copy.copy(checkpointer)
     # This checkpointer does not attempt to revive LC-objects.

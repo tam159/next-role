@@ -129,19 +129,22 @@ async def auth_client(
 ) -> AsyncGenerator[JsonHttpClient, None]:
     """Get the auth http client."""
     url = base_url if base_url is not None else LANGSMITH_AUTH_ENDPOINT
+    try:
+        found = not _client.client.is_closed
+    except NameError:
+        found = False
     # pytest does something funny with event loops,
     # so we can't use a global pool for tests
-    if url.startswith("http://localhost"):
+    # A deployment's authorization endpoint can differ from its control-plane auth endpoint.
+    if url.startswith("http://localhost") or (
+        found and _client.client.base_url != httpx.URL(url.rstrip("/") + "/")
+    ):
         client = create_client(base_url=url)
         try:
             yield client
         finally:
             await client.client.aclose()
     else:
-        try:
-            found = bool(not _client.client.is_closed)
-        except NameError:
-            found = False
         if found:
             yield _client
         else:

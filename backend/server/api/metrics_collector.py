@@ -11,14 +11,12 @@ metric group self-gates so it lands on the right process:
   process (``N_JOBS_PER_WORKER == 0``) has no workers and skips them.
 - **queue depth** (``num_pending_runs``/``num_running_runs``) — a single global
   value from ``Runs.stats`` (a gRPC call to the Go core). Emitted by the **API
-  process only** (``not IS_QUEUE_ENTRYPOINT``) on the **postgres** runtime; inmem
-  skips the DB round-trip entirely.
-- **Postgres + Redis pool stats** — recorded on **both** processes (postgres
-  runtime only), each reporting its own pools via ``meta_pool_stats()``, which
-  merges the local Python pools with the Go-core pools. Redis stats in particular
-  come from the local Python pool — the Go core omits them unless it has a
-  non-cluster redis client — so a Go-core-only source would drop them. inmem has
-  no real Postgres/Redis pools, so nothing is reported.
+  process only** (``not IS_QUEUE_ENTRYPOINT``).
+- **Postgres + Redis pool stats** — recorded on **both** processes, each
+  reporting its own pools via ``meta_pool_stats()``, which merges the local
+  Python pools with the Go-core pools. Redis stats in particular come from the
+  local Python pool — the Go core omits them unless it has a non-cluster redis
+  client — so a Go-core-only source would drop them.
 
 The two pool request counters are cumulative, so we push the delta since the
 previous sample (OTLP counters are additive).
@@ -36,7 +34,7 @@ import structlog
 
 from server.api import config
 from server.api.api.meta import meta_pool_stats
-from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
+from server.api.grpc.ops import Runs
 from server.api.metrics_otlp import (
     COUNTER_PG_POOL_REQUESTS_ERRORS,
     COUNTER_PG_POOL_REQUESTS_QUEUED,
@@ -57,13 +55,8 @@ from server.api.metrics_otlp import (
     GAUGE_WORKERS_MAX,
     get_otlp_metrics_reporter,
 )
+from server.api.runtime.metrics import get_metrics
 from server.runtime.database import connect
-from server.runtime.metrics import get_metrics
-
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops import Runs
-else:
-    from server.runtime.ops import Runs
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -100,10 +93,9 @@ async def _collect_queue_and_workers(reporter) -> None:
         )
 
     # Queue depth is read from the run table via Runs.stats (a gRPC call to the
-    # Go core on postgres). Emitted by the API process only — the queue worker
-    # (IS_QUEUE_ENTRYPOINT) skips it. inmem skips the DB round-trip and reports
-    # nothing.
-    if IS_POSTGRES_OR_GRPC_BACKEND and not config.IS_QUEUE_ENTRYPOINT:
+    # Go core). Emitted by the API process only — the queue worker
+    # (IS_QUEUE_ENTRYPOINT) skips it.
+    if not config.IS_QUEUE_ENTRYPOINT:
         async with connect() as conn:
             stats = await Runs.stats(conn)
         reporter.record_gauge(GAUGE_NUM_PENDING_RUNS, stats["n_pending"])
@@ -201,12 +193,10 @@ async def _collect_once(prev_counters: dict[str, int]) -> None:
             exc_info=exc,
         )
 
-    # Postgres/Redis pools live in the Go core (no real pools on inmem).
-    if IS_POSTGRES_OR_GRPC_BACKEND:
-        try:
-            await _collect_pool(reporter, prev_counters)
-        except Exception as exc:
-            await logger.awarning("metrics collector: pool sample failed", exc_info=exc)
+    try:
+        await _collect_pool(reporter, prev_counters)
+    except Exception as exc:
+        await logger.awarning("metrics collector: pool sample failed", exc_info=exc)
 
 
 async def collector_loop() -> None:

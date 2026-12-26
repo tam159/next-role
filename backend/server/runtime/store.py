@@ -1,4 +1,8 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from langgraph_runtime_inmem.store import *  # noqa: F403
+    from server.api.runtime.store import *  # noqa: F403
+else:
+    from server.runtime import _alias
+
+    _alias(__name__)

@@ -61,7 +61,9 @@ def get_configurable_headers(headers: Mapping[str, str]) -> dict[str, str]:
                     baggage_key, baggage_value = item.split("=", 1)
                     if baggage_key == LANGSMITH_METADATA and baggage_key not in configurable:
                         try:
-                            metadata = meteorjson.loads(urllib.parse.unquote(baggage_value))
+                            metadata = meteorjson.loads(
+                                urllib.parse.unquote(baggage_value),
+                            )
                         except meteorjson.JSONDecodeError:
                             metadata = None
                         if not isinstance(metadata, dict):

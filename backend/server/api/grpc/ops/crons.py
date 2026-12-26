@@ -241,11 +241,12 @@ class Crons(Authenticated):
                 assistant_request_data,
             )
 
-        # Thread-scoped auth filters (only when thread_id is provided)
+        # Thread-scoped auth filters (only when thread_id is provided). The
+        # ThreadsRead value carries no cron metadata, for the same reason as
+        # the AssistantsRead value above.
         thread_filters: list[Any] = []
         if thread_id is not None:
             thread_request_data = Auth.types.ThreadsRead(thread_id=thread_id)
-            thread_request_data["metadata"] = metadata
             thread_filters = await Threads.handle_event(
                 ctx,
                 "read",

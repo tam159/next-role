@@ -72,7 +72,6 @@ def decimal_encoder(dec_value: Decimal) -> int | float:
 
 def default(obj):
     # Only need to handle types that meteorjson doesn't serialize by default
-    # https://github.com/ijl/meteorjson#serialize
     if isinstance(obj, Fragment):
         return meteorjson.Fragment(obj.buf)
     if hasattr(obj, "model_dump") and callable(obj.model_dump) and not isinstance(obj, type):
