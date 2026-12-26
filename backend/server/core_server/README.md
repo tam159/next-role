@@ -22,6 +22,7 @@ Design notes — why the queue, streams, and checkpoints work the way they do �
 | `queue.py` | per-thread ticket queue: scores, enqueue, claim, long-poll |
 | `streamer.py` | event streams: one Lua publish (replay cache + live channel + structural log), replay, subscribe |
 | `control.py` | cancel signals and worker heartbeats |
+| `runstatus.py` | `run_status` events: every status change of a run, in commit order |
 | `checkpoint.py` | checkpoints / blobs / writes, delta-channel history, deletion and copy |
 | `convert.py` | protobuf ↔ row conversion and the auth-filter → SQL translation |
 | `servers/*.py` | gRPC handlers and their SQL |
@@ -57,6 +58,7 @@ POST /threads/{t}/runs/stream
   Runs.Publish                  one Lua script: XADD thread:{t}:cache, PUBLISH to the live channel,
                                 and XADD thread:{t}:events:v2 for structural events
   Threads.SetJointStatus        run → success/error/…, thread → idle/interrupted/error, next ticket
+  (each status change above)    run_status {run_id, status} on the thread's stream
   Runs.MarkDone                 control=done, stream gets control/done → readers stop
 ```
 

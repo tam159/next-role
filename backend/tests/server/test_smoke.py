@@ -114,8 +114,17 @@ def test_store_roundtrip() -> None:
 
 
 @_requires_anonymous_access
-async def test_thread_event_stream_survives_idle() -> None:
-    """The v2 thread stream is connection-scoped — it must stay open while idle.
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        # What the UI holds open for the whole thread.
+        ("GET", "stream?stream_mode=lifecycle", None),
+        # Deprecated v2 protocol, kept for older clients.
+        ("POST", "stream/events", {"channels": ["lifecycle"]}),
+    ],
+)
+async def test_thread_event_stream_survives_idle(method, path, body) -> None:
+    """A thread stream is connection-scoped — it must stay open while idle.
 
     Regression: core-server's Threads.Stream once self-terminated ~2s after a
     thread had no active runs, silently killing the UI's long-lived SSE after
@@ -129,9 +138,9 @@ async def test_thread_event_stream_survives_idle() -> None:
         thread_id = created.json()["thread_id"]
         try:
             async with client.stream(
-                "POST",
-                f"/threads/{thread_id}/stream/events",
-                json={"channels": ["lifecycle"]},
+                method,
+                f"/threads/{thread_id}/{path}",
+                json=body,
             ) as response:
                 assert response.status_code == 200
                 closed_early = False
