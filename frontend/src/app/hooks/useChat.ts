@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useStream } from "@langchain/react";
+import { useStream, useSubmissionQueue } from "@langchain/react";
 import { type Assistant } from "@langchain/langgraph-sdk";
 import { BaseMessage, HumanMessage } from "@langchain/core/messages";
+import { v7 as uuidv7 } from "@langchain/core/utils/uuid";
 import { A2UI_REPLY_KEY, type A2uiReply } from "@/app/lib/a2ui";
 import type { TodoItem, ToolApprovalInterruptData } from "@/app/types/types";
 import { useClient } from "@/providers/ClientProvider";
@@ -15,10 +16,12 @@ import {
   writeAgentFile,
   type AgentFile,
 } from "@/app/lib/agentFiles";
+import { requestSteer } from "@/app/lib/steering";
 import { deleteAgentFile } from "@/app/lib/uploadFiles";
 import { getConfig, isModelOverrideEnabled } from "@/lib/config";
 import { useSubagentRuns } from "@/app/hooks/useSubagentRuns";
 import { quotaRefusalMessage } from "@/app/hooks/useUsage";
+import { extractStringFromMessageContent } from "@/app/utils/utils";
 import { toast } from "sonner";
 import { mutate as mutateGlobal } from "swr";
 
@@ -43,6 +46,17 @@ export type StateType = {
   };
 };
 
+/** Graph steps a run may take. One turn of the agent (model, tools, hooks) is five. */
+const RECURSION_LIMIT = 125;
+
+/** A message sent while the agent was working, waiting for its turn. */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  /** The user asked to send it now: the agent reads it after its current step. */
+  isSteering: boolean;
+}
+
 export function useChat({
   activeAssistant,
   onHistoryRevalidate,
@@ -52,6 +66,13 @@ export function useChat({
 }) {
   const [threadId, setThreadId] = useQueryState("threadId");
   const client = useClient();
+  const [shownThreadId, setShownThreadId] = useState(threadId);
+  const [engineEpoch, setEngineEpoch] = useState(0);
+
+  // Composer input state, lifted out of ChatInterface so any surface (paperclip,
+  // Workspace > Files Upload, future drag-drop) can append a note in one place.
+  const [input, setInput] = useState("");
+  const [focusComposerNonce, setFocusComposerNonce] = useState(0);
 
   // The stream runtime handles reattach-to-in-flight-runs and thread
   // hydration automatically (no reconnectOnMount / fetchStateHistory), and
@@ -61,6 +82,9 @@ export function useChat({
   const stream = useStream<StateType, ToolApprovalInterruptData>({
     assistantId: activeAssistant?.assistant_id || "",
     client: client ?? undefined,
+    // Never sent (`client` carries its own headers), but a change recreates
+    // the stream engine. See `engineEpoch` below.
+    defaultHeaders: { "x-engine-epoch": String(engineEpoch) },
     // Until the assistant resolves, assistantId is "". Hold the thread back;
     // the assistantId change recreates the stream engine, which then loads
     // this thread.
@@ -71,6 +95,63 @@ export function useChat({
     onCreated: () => onHistoryRevalidate?.(),
     onCompleted: () => onHistoryRevalidate?.(),
   });
+  // A message sent during a run becomes a pending run on the server, which
+  // starts it once the current one ends.
+  const queue = useSubmissionQueue(stream);
+
+  // An engine that switches threads cancels the messages it queued on the one
+  // it leaves. Opening the next thread in a new engine keeps them queued.
+  if (threadId !== shownThreadId) {
+    setShownThreadId(threadId);
+    if (shownThreadId !== null && queue.size > 0) setEngineEpoch(engineEpoch + 1);
+  }
+
+  // Ids of the messages the user asked to send now.
+  const [steeredIds, setSteeredIds] = useState<ReadonlySet<string>>(new Set());
+  const requestedRunsRef = useRef(new Set<string>());
+
+  // Split the queue into what still waits and what the active run already took:
+  // a taken message shows in the conversation, but the SDK keeps listing it.
+  const { queuedMessages, takenRunIds } = useMemo(() => {
+    const shownIds = new Set(stream.messages.map(({ id }) => id));
+    const waiting: (QueuedMessage & { messageId?: string })[] = [];
+    const taken: string[] = [];
+    for (const { id, values } of queue.entries) {
+      const message = values?.messages?.at(-1);
+      // Answers to an interrupt can queue too; those carry no message.
+      if (!message) continue;
+      if (message.id && shownIds.has(message.id)) {
+        taken.push(id);
+        continue;
+      }
+      waiting.push({
+        id,
+        messageId: message.id,
+        text: extractStringFromMessageContent(message),
+        isSteering: message.id != null && steeredIds.has(message.id),
+      });
+    }
+    return { queuedMessages: waiting, takenRunIds: taken };
+  }, [queue, stream.messages, steeredIds]);
+
+  useEffect(() => {
+    // Its run was cancelled when it was taken, so this only drops the entry.
+    for (const id of takenRunIds) queue.cancel(id).catch(() => {});
+  }, [queue, takenRunIds]);
+
+  useEffect(() => {
+    if (!threadId) return;
+    for (const { id, messageId, isSteering } of queuedMessages) {
+      if (!isSteering || requestedRunsRef.current.has(id)) continue;
+      requestedRunsRef.current.add(id);
+      requestSteer(client, threadId, id).catch(() => {
+        requestedRunsRef.current.delete(id);
+        setSteeredIds((ids) => new Set([...ids].filter((steered) => steered !== messageId)));
+        toast.error("Couldn't send your message now. It's still queued.");
+      });
+    }
+  }, [client, threadId, queuedMessages]);
+
   const { subagentRuns, stopTiming } = useSubagentRuns(
     stream.subagents,
     stream.isThreadLoading,
@@ -113,15 +194,20 @@ export function useChat({
   );
 
   const sendMessage = useCallback(
-    (content: string, options?: { a2uiReply?: A2uiReply }) => {
+    (content: string, options?: { a2uiReply?: A2uiReply; sendNow?: boolean }) => {
+      // During a run the message waits in the server's queue.
+      const isQueued = stream.isLoading;
       // A new message starts a new turn (resuming an interrupt doesn't).
-      stopTiming();
-      // Optimistic echo is built in: the message renders immediately with a
-      // client-minted id that the server echo reconciles against.
+      if (!isQueued) stopTiming();
+      const id = uuidv7();
+      if (isQueued && options?.sendNow) setSteeredIds((ids) => new Set([...ids, id]));
+      // Optimistic echo is built in: the message renders immediately with its
+      // client-minted id, which the server echo reconciles against.
       void stream.submit(
         {
           messages: [
             new HumanMessage({
+              id,
               content,
               // Answers sent from an A2UI card keep the card's data model,
               // which the card replays when the thread is reopened.
@@ -130,13 +216,18 @@ export function useChat({
           ],
         },
         {
-          config: buildSubmitConfig({ recursion_limit: 100 }),
+          config: buildSubmitConfig({ recursion_limit: RECURSION_LIMIT }),
           // `submit` resolves even when the run is refused; errors only
           // arrive here.
           onError: (error) => {
             // Usage quota refusal (shared deployments only): say why and when,
             // and refresh the composer's quota state so it locks.
             const quotaMessage = quotaRefusalMessage(error);
+            if (isQueued) {
+              // Nothing in the chat shows a message that never got queued.
+              setInput((draft) => draft || content);
+              if (!quotaMessage) toast.error("Couldn't queue your message. Try again.");
+            }
             if (!quotaMessage) return;
             toast.error(quotaMessage);
             void mutateGlobal((key) => Array.isArray(key) && key[1] === "usage");
@@ -367,11 +458,6 @@ export function useChat({
     [refreshFiles]
   );
 
-  // Composer input state, lifted out of ChatInterface so any surface (paperclip,
-  // Workspace > Files Upload, future drag-drop) can append a note in one place.
-  const [input, setInput] = useState("");
-  const [focusComposerNonce, setFocusComposerNonce] = useState(0);
-
   const appendUploadNote = useCallback((filenames: string[]) => {
     if (filenames.length === 0) return;
     const note = `Uploaded: ${filenames.join(", ")}\n`;
@@ -396,9 +482,47 @@ export function useChat({
     [stream, buildSubmitConfig, onHistoryRevalidate]
   );
 
+  // Stops everything: queued messages go back to the composer. They have to
+  // leave the queue first, or the server starts the next one as the run ends.
   const stopStream = useCallback(() => {
+    if (queue.size === 0) {
+      void stream.stop();
+      return;
+    }
+    const texts = queuedMessages.map(({ text }) => text);
+    setInput((draft) => [...texts, draft].filter((text) => text.trim()).join("\n\n"));
+    void queue
+      .clear()
+      .catch(() => {})
+      .then(() => stream.stop());
+  }, [stream, queue, queuedMessages]);
+
+  // The agent reads these after its current step, in the run already going.
+  // Earlier messages go along, so the order they were sent in holds.
+  const sendQueuedNow = useCallback(
+    (id?: string) => {
+      const last = id ? queuedMessages.findIndex((message) => message.id === id) : undefined;
+      if (last === -1) return;
+      const now = queuedMessages.slice(0, last === undefined ? undefined : last + 1);
+      setSteeredIds((ids) => new Set([...ids, ...now.flatMap(({ messageId }) => messageId ?? [])]));
+    },
+    [queuedMessages]
+  );
+
+  // For when the current step takes too long to wait for. Ends only the current
+  // run, keeping the steps it finished, so the server starts the next queued
+  // message. Submitting it again with `multitaskStrategy: "interrupt"` would
+  // cancel the rest of the queue too.
+  const interruptForQueued = useCallback(() => {
     void stream.stop();
   }, [stream]);
+
+  const removeQueued = useCallback(
+    (id: string) => {
+      queue.cancel(id).catch(() => toast.error("Couldn't remove the queued message."));
+    },
+    [queue]
+  );
 
   return {
     stream,
@@ -422,6 +546,10 @@ export function useChat({
     interrupts: stream.interrupts,
     sendMessage,
     stopStream,
+    queuedMessages,
+    sendQueuedNow,
+    interruptForQueued,
+    removeQueued,
     resumeInterrupt,
     // Subagent discovery map, keyed by the `task` tool-call id that spawned
     // each subagent. Content (nested tool calls) is fetched lazily via the

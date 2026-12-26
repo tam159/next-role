@@ -13,9 +13,11 @@ import { useClient } from "@/providers/ClientProvider";
 // Everything between the SDK's discovery and the rendered card is real —
 // including SubagentDiscovery, whose timestamps are what these tests are about.
 // Only the stream handle around it and useChat's unrelated I/O are stubbed.
+const emptyQueue = vi.hoisted(() => ({ entries: [], size: 0 }));
 vi.mock("@langchain/react", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useStream: vi.fn(),
+  useSubmissionQueue: () => emptyQueue,
   useToolCalls: vi.fn(),
   useMessages: vi.fn(),
 }));

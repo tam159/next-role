@@ -136,7 +136,12 @@ async def authorize_create_run(
     """
     _stamp_owner(cast("dict[str, Any]", value), ctx.user.identity)
     run_id = value.get("run_id")
-    verdict = await usage.check_and_record_run(ctx.user.identity, str(run_id) if run_id else None)
+    thread_id = value.get("thread_id")
+    verdict = await usage.check_and_record_run(
+        ctx.user.identity,
+        str(run_id) if run_id else None,
+        str(thread_id) if thread_id else None,
+    )
     if not verdict.allowed:
         headers = {}
         if verdict.resets_at is not None:

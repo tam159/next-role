@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { toast } from "sonner";
@@ -17,12 +17,16 @@ import { ChatInterface } from "./ChatInterface";
 const sendMessage = vi.fn();
 const stopStream = vi.fn();
 const resumeInterrupt = vi.fn();
+const sendQueuedNow = vi.fn();
+const interruptForQueued = vi.fn();
+const removeQueued = vi.fn();
 const refreshFiles = vi.fn(async () => {});
 const appendUploadNote = vi.fn();
 
 const ctx: {
   messages: BaseMessage[];
   isLoading: boolean;
+  queuedMessages: { id: string; text: string; isSteering: boolean }[];
   isThreadLoading: boolean;
   files: Record<string, string>;
   filesReady: boolean;
@@ -31,6 +35,7 @@ const ctx: {
 } = {
   messages: [],
   isLoading: false,
+  queuedMessages: [],
   isThreadLoading: false,
   files: {},
   filesReady: true,
@@ -51,6 +56,10 @@ function useMockChatContext() {
     interrupts: ctx.interrupts,
     sendMessage,
     stopStream,
+    queuedMessages: ctx.queuedMessages,
+    sendQueuedNow,
+    interruptForQueued,
+    removeQueued,
     resumeInterrupt,
     input,
     setInput,
@@ -130,6 +139,7 @@ beforeEach(() => {
   usageState.usage = null;
   ctx.messages = [];
   ctx.isLoading = false;
+  ctx.queuedMessages = [];
   ctx.isThreadLoading = false;
   ctx.files = {};
   ctx.filesReady = true;
@@ -193,6 +203,77 @@ describe("ChatInterface", () => {
     await user.click(screen.getByRole("button", { name: "Stop" }));
     expect(stopStream).toHaveBeenCalledTimes(1);
     expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("queues a message typed while streaming, with Stop still at hand", async () => {
+    const user = userEvent.setup();
+    ctx.isLoading = true;
+    renderChat();
+    expect(screen.queryByRole("button", { name: "Queue message" })).not.toBeInTheDocument();
+
+    await user.type(composer(), "focus on Acme");
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Queue message" }));
+
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith("focus on Acme");
+    expect(stopStream).not.toHaveBeenCalled();
+    expect(composer()).toHaveValue("");
+  });
+
+  it("lists queued messages and offers Send now on the next one only", async () => {
+    const user = userEvent.setup();
+    ctx.isLoading = true;
+    ctx.queuedMessages = [
+      { id: "q1", text: "focus on Acme", isSteering: false },
+      { id: "q2", text: "then draft a letter", isSteering: false },
+    ];
+    renderChat();
+
+    const [first, second] = within(
+      screen.getByRole("list", { name: "Queued messages" })
+    ).getAllByRole("listitem");
+    expect(first).toHaveTextContent("focus on Acme");
+    expect(within(second).queryByRole("button", { name: "Send now" })).not.toBeInTheDocument();
+
+    await user.click(within(first).getByRole("button", { name: "Send now" }));
+    expect(sendQueuedNow).toHaveBeenCalledExactlyOnceWith("q1");
+    expect(within(first).queryByRole("button", { name: "Interrupt" })).not.toBeInTheDocument();
+
+    await user.click(within(second).getByRole("button", { name: "Remove queued message" }));
+    expect(removeQueued).toHaveBeenCalledExactlyOnceWith("q2");
+  });
+
+  it("offers to interrupt once a message waits for the current step", async () => {
+    const user = userEvent.setup();
+    ctx.isLoading = true;
+    ctx.queuedMessages = [
+      { id: "q1", text: "focus on Acme", isSteering: true },
+      { id: "q2", text: "then draft a letter", isSteering: false },
+    ];
+    renderChat();
+
+    const [first, second] = within(
+      screen.getByRole("list", { name: "Queued messages" })
+    ).getAllByRole("listitem");
+    expect(first).toHaveTextContent("Sending after the current step");
+    expect(within(first).queryByRole("button", { name: "Send now" })).not.toBeInTheDocument();
+    expect(within(second).getByRole("button", { name: "Send now" })).toBeInTheDocument();
+
+    await user.click(within(first).getByRole("button", { name: "Interrupt" }));
+    expect(interruptForQueued).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["Meta", "Control"])("sends the queue and the draft now on %s+Enter", async (key) => {
+    const user = userEvent.setup();
+    ctx.isLoading = true;
+    renderChat();
+
+    await user.type(composer(), "focus on Acme");
+    await user.keyboard(`{${key}>}{Enter}{/${key}}`);
+
+    expect(sendQueuedNow).toHaveBeenCalledExactlyOnceWith();
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith("focus on Acme", { sendNow: true });
+    expect(composer()).toHaveValue("");
   });
 
   it("renders one ChatMessage per human/AI message, in order", () => {

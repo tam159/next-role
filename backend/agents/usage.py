@@ -313,12 +313,15 @@ FROM usage_ledger
 WHERE kind = 'llm' AND created_at > now() - interval '1 day'
 """
 
-# Runs the server still considers in flight for this owner. The one-hour bound
-# keeps a run orphaned by a crash from locking its owner out forever.
+# This owner's other threads with a run in flight. A thread runs one run at a
+# time, so a message queued behind the run on its own thread adds no parallel
+# run. The one-hour bound keeps a run orphaned by a crash from locking its owner
+# out forever.
 _ACTIVE_SQL = """
-SELECT count(*) FROM run
+SELECT count(DISTINCT thread_id) FROM run
 WHERE status IN ('pending', 'running')
   AND metadata ->> 'owner' = %(owner)s
+  AND thread_id IS DISTINCT FROM %(thread_id)s::uuid
   AND created_at > now() - interval '1 hour'
 """
 
@@ -349,12 +352,19 @@ async def _connect() -> psycopg.AsyncConnection:
     return conn
 
 
-async def _load_stats(conn: psycopg.AsyncConnection, owner: str, *, active: bool) -> UsageStats:
+async def _load_stats(
+    conn: psycopg.AsyncConnection,
+    owner: str,
+    *,
+    active: bool,
+    thread_id: str | None = None,
+) -> UsageStats:
     row = await (await conn.execute(_STATS_SQL, {"owner": owner})).fetchone()
     global_row = await (await conn.execute(_GLOBAL_SQL)).fetchone()
     active_runs = 0
     if active:
-        active_row = await (await conn.execute(_ACTIVE_SQL, {"owner": owner})).fetchone()
+        params = {"owner": owner, "thread_id": thread_id}
+        active_row = await (await conn.execute(_ACTIVE_SQL, params)).fetchone()
         active_runs = int(active_row[0]) if active_row else 0
     if row is None or global_row is None:  # aggregates always return a row
         return UsageStats(active_runs=active_runs)
@@ -373,8 +383,15 @@ async def _load_stats(conn: psycopg.AsyncConnection, owner: str, *, active: bool
     )
 
 
-async def check_and_record_run(owner: str, run_id: str | None) -> Verdict:
+async def check_and_record_run(
+    owner: str,
+    run_id: str | None,
+    thread_id: str | None = None,
+) -> Verdict:
     """Gate a new run for ``owner``; on success, count it. No-op when disabled.
+
+    ``thread_id`` is the thread the run is for, if any: runs already on it don't
+    count towards the concurrency limit, since the new one queues behind them.
 
     The per-owner advisory lock serializes concurrent creates (two tabs, a
     double click), so a burst cannot slip past the run limit together.
@@ -384,7 +401,12 @@ async def check_and_record_run(owner: str, run_id: str | None) -> Verdict:
         return Verdict(allowed=True)
     async with await _connect() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"usage:{owner}",))
-        stats = await _load_stats(conn, owner, active=settings.max_concurrent_runs > 0)
+        stats = await _load_stats(
+            conn,
+            owner,
+            active=settings.max_concurrent_runs > 0,
+            thread_id=thread_id,
+        )
         verdict = evaluate(stats, settings)
         if verdict.allowed:
             await conn.execute(

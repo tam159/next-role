@@ -216,24 +216,24 @@ def _ctx(identity: str) -> auth.Auth.types.AuthContext:
 async def test_create_run_stamps_owner_and_returns_the_owner_filter(monkeypatch):
     seen = {}
 
-    async def allow(owner, run_id):
-        seen.update(owner=owner, run_id=run_id)
+    async def allow(owner, run_id, thread_id):
+        seen.update(owner=owner, run_id=run_id, thread_id=thread_id)
         return Verdict(allowed=True)
 
     monkeypatch.setattr(usage, "check_and_record_run", allow)
-    value: Any = {"run_id": "run-1", "metadata": {}}
+    value: Any = {"run_id": "run-1", "thread_id": "thread-1", "metadata": {}}
 
     result = await auth.authorize_create_run(ctx=_ctx("user-1"), value=value)
 
     assert result == {"owner": "user-1"}
     assert value["metadata"]["owner"] == "user-1"
-    assert seen == {"owner": "user-1", "run_id": "run-1"}
+    assert seen == {"owner": "user-1", "run_id": "run-1", "thread_id": "thread-1"}
 
 
 async def test_create_run_over_quota_is_a_429_with_retry_after(monkeypatch):
     resets_at = datetime.now(UTC) + timedelta(hours=2)
 
-    async def deny(owner, run_id):
+    async def deny(owner, run_id, thread_id):
         return Verdict(
             allowed=False,
             reason="runs_day",

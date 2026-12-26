@@ -17,9 +17,11 @@ import { toast } from "sonner";
 import type { AgentFileSources } from "@/app/config/agentFiles";
 import { useChat } from "@/app/hooks/useChat";
 
+const emptyQueue = vi.hoisted(() => ({ entries: [], size: 0 }));
 vi.mock("@langchain/react", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useStream: vi.fn(),
+  useSubmissionQueue: () => emptyQueue,
 }));
 vi.mock("nuqs", () => ({ useQueryState: vi.fn() }));
 vi.mock("@/providers/ClientProvider", () => ({ useClient: vi.fn() }));
@@ -177,7 +179,7 @@ describe("sendMessage", () => {
     expect(options).toMatchObject({
       config: {
         tags: ["prod"],
-        recursion_limit: 100,
+        recursion_limit: 125,
         configurable: {
           base_key: "base",
           main_agent_model: "claude-big",
@@ -227,7 +229,7 @@ describe("sendMessage", () => {
     const [, options] = stream.submit.mock.calls[0];
     expect(options.config).toEqual({
       tags: ["prod"],
-      recursion_limit: 100,
+      recursion_limit: 125,
       configurable: { base_key: "base", main_agent_model: null, subagent_model: null },
     });
   });

@@ -21,7 +21,10 @@ vi.mock("@/app/lib/agentFiles", () => ({
 
 const assistant = { assistant_id: "asst-1", graph_id: "career_agent" } as Assistant;
 const THREAD = "0197c000-0000-7000-8000-000000000001";
+const OTHER_THREAD = "0197c000-0000-7000-8000-000000000009";
 const RUN = "0197c000-0000-7000-8000-000000000002";
+/** Ids the server gives queued runs, in order. */
+const QUEUED = ["0197c000-0000-7000-8000-000000000003", "0197c000-0000-7000-8000-000000000004"];
 const taskArgs = { subagent_type: "hiring-recon", description: "Research Acme" };
 const human = { type: "human", id: "h1", content: "Prep me" };
 const taskCall = {
@@ -55,6 +58,9 @@ function eventStream() {
         controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
         await new Promise((resolve) => setTimeout(resolve, 20));
       }),
+    /** Fails the body when its request is aborted, as `fetch` does. */
+    abortWith: (signal: AbortSignal | null | undefined) =>
+      signal?.addEventListener("abort", () => controller.error(signal.reason)),
     end: () =>
       act(async () => {
         controller.close();
@@ -69,6 +75,12 @@ let activeRuns: unknown[];
 let runStream: ReturnType<typeof eventStream>;
 let startRun: () => Response;
 let started: Record<string, unknown>[];
+let queuedRuns: { run_id: string; created_at: string; kwargs: Record<string, unknown> }[];
+let refuseQueued: Response | null;
+let cancelled: string[];
+let joined: string[];
+let steered: string[];
+let refuseSteer: boolean;
 let chat: ReturnType<typeof useChat>;
 
 /** The Agent Server routes the engine calls. */
@@ -80,12 +92,45 @@ async function server(input: RequestInfo | URL, init?: RequestInit): Promise<Res
   }
   if (pathname.endsWith("/runs/stream") && method === "POST") {
     started.push(JSON.parse(String(init?.body)));
+    runStream.abortWith(init?.signal);
     return startRun();
+  }
+  if (pathname.endsWith("/runs") && method === "POST") {
+    if (refuseQueued) return refuseQueued;
+    const body = JSON.parse(String(init?.body));
+    expect(body.multitask_strategy).toBe("enqueue");
+    const run = {
+      run_id: QUEUED[queuedRuns.length],
+      thread_id: THREAD,
+      status: "pending",
+      created_at: `2026-07-01T10:00:0${queuedRuns.length}Z`,
+      kwargs: { input: body.input },
+    };
+    queuedRuns.push(run);
+    return json(run);
+  }
+  if (pathname === "/store/items" && method === "PUT") {
+    if (refuseSteer) return json({ detail: "down" }, 500);
+    const { namespace, key } = JSON.parse(String(init?.body));
+    expect(namespace).toEqual(["steering", THREAD]);
+    steered.push(key);
+    return json({});
+  }
+  const cancel = /\/runs\/([^/]+)\/cancel$/.exec(pathname);
+  if (cancel) {
+    cancelled.push(cancel[1]);
+    return json({});
+  }
+  const queuedStream = /\/runs\/([^/]+)\/stream$/.exec(pathname);
+  if (queuedStream && QUEUED.includes(queuedStream[1])) {
+    joined.push(queuedStream[1]);
+    return eventStream().response;
   }
   if (pathname.endsWith(`/runs/${RUN}/stream`)) return runStream.response;
   if (pathname.endsWith(`/runs/${RUN}`)) return json(activeRuns[0] ?? {});
   if (pathname.endsWith("/runs")) {
-    return json(searchParams.get("status") === "running" ? activeRuns : []);
+    if (searchParams.get("status") === "running") return json(activeRuns);
+    return json(pathname.includes(THREAD) ? queuedRuns : []);
   }
   if (pathname.endsWith("/history")) return json([]);
   if (pathname.endsWith("/state")) {
@@ -117,13 +162,14 @@ function Chat() {
 }
 
 async function openPage() {
-  render(<Chat />);
+  const page = render(<Chat />);
   await waitFor(() => expect(chat.isThreadLoading).toBe(false));
+  return page;
 }
 
-async function send() {
+async function send(text = "Prep me") {
   await act(async () => {
-    chat.sendMessage("Prep me");
+    chat.sendMessage(text);
     await new Promise((resolve) => setTimeout(resolve, 20));
   });
 }
@@ -152,6 +198,12 @@ beforeEach(() => {
   pending = [];
   activeRuns = [];
   started = [];
+  queuedRuns = [];
+  refuseQueued = null;
+  cancelled = [];
+  joined = [];
+  steered = [];
+  refuseSteer = false;
   runStream = eventStream();
   startRun = () => runStream.response;
   vi.mocked(toast.error).mockClear();
@@ -278,5 +330,154 @@ describe("useChat on the real stream engine", () => {
 
     expect(await screen.findByText("Complete")).toBeInTheDocument();
     expect(screen.queryByText(DURATION)).not.toBeInTheDocument();
+  });
+});
+
+describe("messages sent during a run, on the real stream engine", () => {
+  const queuedTexts = () => chat.queuedMessages.map(({ text }) => text);
+
+  async function openWithQueue(...texts: string[]) {
+    const page = await openPage();
+    await send();
+    await runStream.send("metadata", { run_id: RUN });
+    for (const text of texts) await send(text);
+    await waitFor(() => expect(queuedTexts()).toEqual(texts));
+    return page;
+  }
+
+  it("queues them on the server and starts the next one when the run ends", async () => {
+    await openWithQueue("Focus on Acme", "Then draft a letter");
+    expect(started).toHaveLength(1);
+    expect(joined).toEqual([]);
+
+    await runStream.end();
+
+    await waitFor(() => expect(joined).toEqual([QUEUED[0]]));
+    expect(queuedTexts()).toEqual(["Then draft a letter"]);
+    expect(cancelled).toEqual([]);
+  });
+
+  /** The active run takes a queued message: its values now include it. */
+  const takeMessage = (index: number) =>
+    runStream.send("values", {
+      messages: [human, ...(queuedRuns[index].kwargs.input as { messages: unknown[] }).messages],
+    });
+
+  it("sends one now into the run already going, without ending it", async () => {
+    await openWithQueue("Focus on Acme", "Then draft a letter");
+
+    await act(async () => chat.sendQueuedNow(QUEUED[0]));
+
+    await waitFor(() => expect(steered).toEqual([QUEUED[0]]));
+    expect(chat.queuedMessages.map(({ isSteering }) => isSteering)).toEqual([true, false]);
+    expect(cancelled).toEqual([]);
+
+    await takeMessage(0);
+
+    await waitFor(() => expect(queuedTexts()).toEqual(["Then draft a letter"]));
+    expect(chat.messages.at(-1)?.content).toBe("Focus on Acme");
+    expect(chat.isLoading).toBe(true);
+    expect(cancelled).not.toContain(RUN);
+
+    // The taken one must not be joined as a run of its own later.
+    await runStream.end();
+    await waitFor(() => expect(joined).toEqual([QUEUED[1]]));
+  });
+
+  it("sends earlier messages along, so they keep their order", async () => {
+    await openWithQueue("Focus on Acme", "Then draft a letter");
+
+    await act(async () => chat.sendQueuedNow(QUEUED[1]));
+
+    await waitFor(() => expect(steered).toEqual(QUEUED));
+  });
+
+  it("queues and sends a message now in one go", async () => {
+    await openWithQueue();
+    await act(async () => chat.sendMessage("Focus on Acme", { sendNow: true }));
+
+    await waitFor(() => expect(steered).toEqual([QUEUED[0]]));
+    expect(started).toHaveLength(1);
+  });
+
+  it("starts it as its own run when the current one ends without taking it", async () => {
+    await openWithQueue("Focus on Acme");
+    await act(async () => chat.sendQueuedNow());
+    await waitFor(() => expect(steered).toEqual([QUEUED[0]]));
+
+    await runStream.end();
+
+    await waitFor(() => expect(joined).toEqual([QUEUED[0]]));
+  });
+
+  it("leaves it queued when the request to send it now fails", async () => {
+    refuseSteer = true;
+    await openWithQueue("Focus on Acme");
+    await act(async () => chat.sendQueuedNow());
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(chat.queuedMessages).toMatchObject([{ text: "Focus on Acme", isSteering: false }]);
+  });
+
+  it("interrupts for the next one by ending only the current run", async () => {
+    await openWithQueue("Focus on Acme", "Then draft a letter");
+
+    await act(async () => chat.interruptForQueued());
+
+    await waitFor(() => expect(joined).toEqual([QUEUED[0]]));
+    expect(cancelled).toEqual([RUN]);
+    expect(queuedTexts()).toEqual(["Then draft a letter"]);
+  });
+
+  it("removes one without touching the run", async () => {
+    await openWithQueue("Focus on Acme", "Then draft a letter");
+
+    await act(async () => chat.removeQueued(QUEUED[0]));
+
+    expect(cancelled).toEqual([QUEUED[0]]);
+    expect(queuedTexts()).toEqual(["Then draft a letter"]);
+    expect(chat.isLoading).toBe(true);
+  });
+
+  it("puts them back in the composer on Stop, before the run ends", async () => {
+    await openWithQueue("Focus on Acme", "Then draft a letter");
+    act(() => chat.setInput("a draft"));
+
+    await act(async () => chat.stopStream());
+
+    await waitFor(() => expect(cancelled).toEqual([...QUEUED, RUN]));
+    expect(chat.input).toBe("Focus on Acme\n\nThen draft a letter\n\na draft");
+    expect(queuedTexts()).toEqual([]);
+    expect(joined).toEqual([]);
+  });
+
+  it("keeps them queued when another thread is opened", async () => {
+    const page = await openWithQueue("Focus on Acme");
+
+    vi.mocked(useQueryState).mockReturnValue([OTHER_THREAD, vi.fn()] as never);
+    await act(async () => page.rerender(<Chat />));
+    await waitFor(() => expect(chat.isThreadLoading).toBe(false));
+    expect(queuedTexts()).toEqual([]);
+    expect(cancelled).toEqual([]);
+
+    activeRuns = [{ run_id: RUN, thread_id: THREAD, status: "running", kwargs: {} }];
+    runStream = eventStream();
+    vi.mocked(useQueryState).mockReturnValue([THREAD, vi.fn()] as never);
+    await act(async () => page.rerender(<Chat />));
+    await waitFor(() => expect(queuedTexts()).toEqual(["Focus on Acme"]));
+    expect(cancelled).toEqual([]);
+  });
+
+  it("gives the text back when the server refuses to queue it", async () => {
+    const detail = "You've used all 10 runs for the last 24 hours.";
+    refuseQueued = json({ detail }, 429);
+    await openPage();
+    await send();
+    await runStream.send("metadata", { run_id: RUN });
+    await send("Focus on Acme");
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledExactlyOnceWith(detail));
+    expect(chat.input).toBe("Focus on Acme");
+    expect(queuedTexts()).toEqual([]);
   });
 });

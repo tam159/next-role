@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { ChatMessage } from "@/app/components/ChatMessage";
 import { LogoMark } from "@/app/components/LogoMark";
+import { QueuedMessages } from "@/app/components/QueuedMessages";
 import { ToolApprovalInterrupt } from "@/app/components/ToolApprovalInterrupt";
 import type { ToolCall } from "@/app/types/types";
 import { approvalQueueNote, useInterruptApprovals } from "@/app/hooks/useInterruptApprovals";
@@ -44,6 +45,11 @@ import { cn } from "@/lib/utils";
 interface ChatInterfaceProps {
   assistant: Assistant | null;
 }
+
+const SEND_NOW_KEYS =
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent)
+    ? "⌘+Enter"
+    : "Ctrl+Enter";
 
 // Empty-state suggestion chips. Clicking fills the composer.
 const CAREER_SUGGESTIONS = [
@@ -172,6 +178,10 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
     interrupts,
     sendMessage,
     stopStream,
+    queuedMessages,
+    sendQueuedNow,
+    interruptForQueued,
+    removeQueued,
     resumeInterrupt,
     input,
     setInput,
@@ -202,7 +212,8 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
   const { usage } = useUsage(isLoading);
   const quotaBlocked = Boolean(usage?.blocked);
 
-  const submitDisabled = isLoading || !assistant || reviewPending || quotaBlocked;
+  // Not locked during a run: a message sent then waits in the queue.
+  const submitDisabled = !assistant || reviewPending || quotaBlocked;
 
   // Focus the textarea (with cursor at end) whenever a sibling surface — e.g.
   // Workspace > Files Upload — appended an "Uploaded: ..." note. Skip the
@@ -245,22 +256,29 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
         e.preventDefault();
       }
       const messageText = input.trim();
-      if (!messageText || isLoading || submitDisabled) return;
+      if (!messageText || submitDisabled) return;
       sendMessage(messageText);
       setInput("");
     },
-    [input, isLoading, sendMessage, setInput, submitDisabled]
+    [input, sendMessage, setInput, submitDisabled]
   );
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (submitDisabled) return;
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        handleSubmit();
+      if (e.key !== "Enter" || e.shiftKey) return;
+      e.preventDefault();
+      if (isLoading && (e.metaKey || e.ctrlKey)) {
+        // Everything waiting goes now, with the draft behind it.
+        sendQueuedNow();
+        const messageText = input.trim();
+        if (messageText) sendMessage(messageText, { sendNow: true });
+        setInput("");
+        return;
       }
+      handleSubmit();
     },
-    [handleSubmit, submitDisabled]
+    [handleSubmit, input, isLoading, sendMessage, sendQueuedNow, setInput, submitDisabled]
   );
 
   const fillSuggestion = useCallback(
@@ -619,7 +637,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
                     stream={stream}
                     subagentRuns={subagentRuns}
                     cardReply={reply}
-                    canAnswerCard={reply === undefined && !submitDisabled}
+                    canAnswerCard={reply === undefined && !isLoading && !submitDisabled}
                     onCardReply={sendCardReply}
                   />
                 );
@@ -668,6 +686,12 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
               Waiting for your review — approve, edit, or reject the pending command to continue.
             </div>
           )}
+          <QueuedMessages
+            messages={queuedMessages}
+            onSendNow={sendQueuedNow}
+            onInterrupt={interruptForQueued}
+            onRemove={removeQueued}
+          />
           <div className="flex flex-col overflow-hidden rounded-[18px] border border-primary bg-surface-raised shadow-lg shadow-black/5 transition-colors focus-within:border-brand-strong focus-within:ring-2 focus-within:ring-brand-accent/30">
             <form onSubmit={handleSubmit} className="flex flex-col">
               <textarea
@@ -700,7 +724,9 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
                     </button>
                   )}
                   <span className="truncate text-xs text-tertiary">
-                    Enter to send · Shift+Enter for newline
+                    {isLoading
+                      ? `Enter to queue · ${SEND_NOW_KEYS} to send now`
+                      : "Enter to send · Shift+Enter for newline"}
                     {usage?.runs_left_today != null && !quotaBlocked && (
                       <>
                         {" · "}
@@ -711,22 +737,34 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
                     )}
                   </span>
                 </div>
-                <button
-                  type={isLoading ? "button" : "submit"}
-                  onClick={isLoading ? stopStream : handleSubmit}
-                  disabled={!isLoading && !canSend}
-                  aria-label={isLoading ? "Stop" : "Send"}
-                  className={cn(
-                    "grid size-9 shrink-0 place-items-center rounded-full transition-colors",
-                    isLoading
-                      ? "bg-destructive text-white hover:bg-destructive/90"
-                      : canSend
-                        ? "bg-brand-accent text-on-accent hover:bg-brand-accent-hover"
-                        : "bg-border2 text-tertiary"
+                <div className="flex shrink-0 items-center gap-2">
+                  {(!isLoading || canSend) && (
+                    <button
+                      type="submit"
+                      disabled={!canSend}
+                      aria-label={isLoading ? "Queue message" : "Send"}
+                      title={isLoading ? "Queue message" : undefined}
+                      className={cn(
+                        "grid size-9 place-items-center rounded-full transition-colors",
+                        canSend
+                          ? "bg-brand-accent text-on-accent hover:bg-brand-accent-hover"
+                          : "bg-border2 text-tertiary"
+                      )}
+                    >
+                      <ArrowUp size={18} />
+                    </button>
                   )}
-                >
-                  {isLoading ? <Square size={14} /> : <ArrowUp size={18} />}
-                </button>
+                  {isLoading && (
+                    <button
+                      type="button"
+                      onClick={stopStream}
+                      aria-label="Stop"
+                      className="grid size-9 place-items-center rounded-full bg-destructive text-white transition-colors hover:bg-destructive/90"
+                    >
+                      <Square size={14} />
+                    </button>
+                  )}
+                </div>
               </div>
             </form>
           </div>
