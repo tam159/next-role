@@ -62,7 +62,7 @@ src/
 The normal path is the root [Quick Start](../README.md#quick-start) — `docker compose up -d` runs everything, and source edits hot-reload into the container. To run the frontend directly on the host instead:
 
 ```bash
-nvm use              # Node 24 (.nvmrc)
+nvm use              # Node 26 (.nvmrc)
 pnpm install
 pnpm dev             # Turbopack dev server
 ```
