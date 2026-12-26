@@ -7,6 +7,7 @@
 * [Bulk-Delete Dialog Shows Full Paths](19_bulk_delete_dialog_full_paths.md) - The bulk-delete confirmation lists full virtual paths keyed by path, fixing duplicate-basename React key collisions and ambiguous rows.
 * [Career-agent Stages 3–5 — recon, tailor, coach, battlecard](04_initialize_subagents.md) - Ship workflow stages 3–5: hiring-recon, resume-tailor, and interview-coach subagents plus the interview-battlecard skill.
 * [Career-Agent Workflow Orchestration](08_agent_workflow.md) - Canonical v2 reference for the 5-stage workflow: skills-based subagents, parallel Stage 4, and the YAML→PDF resume pipeline end-to-end.
+* [Chat Message Queue & Steering — send now without cutting work off](36_message_queue_and_steering.md) - Messages sent while the agent works queue on the server by default; Send now has the main agent read one after its current step or subagent, inside the same run, while a separate Interrupt cuts that step off and Stop hands queued text back to the composer.
 * [Chat Streaming Throttle](05_chat_streaming_throttle.md) - 80 ms hot-window render throttle and identity-stable caches that kept the chat surface responsive while parallel subagents streamed long tool args.
 * [Collapsible Threads Panel](24_collapsible_threads_panel.md) - One always-mounted Threads panel — docked on desktop, overlay on mobile — replaces the drawer/dock split; pinning is just persistence.
 * [Color-coded Workspace File Cards](09_file_category_colors.md) - Tint each Workspace file card's icon by its root folder so users can spot the right artifact at a glance.
