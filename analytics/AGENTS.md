@@ -30,7 +30,7 @@ any new extracted field. Review `transforms.py` first on any extraction change.
   self-aliases) — never widen the exclude list to silence one line.
 - **Tests**: `uv run pytest` from `analytics/`.
 - **Version lockstep**: `dagster-*` integration libs (0.29.x) exact-pin dagster core (1.13.x) — bump
-  together; `dbt-core` stays `<1.11` until `dbt-clickhouse` raises its ceiling; Python ceiling
+  together; `dbt-core` stays `<1.13` until `dagster-dbt` raises its ceiling; Python ceiling
   `<3.14` comes from dagster-dbt.
 
 ## Layout
