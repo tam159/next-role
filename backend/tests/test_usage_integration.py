@@ -71,3 +71,30 @@ async def test_metered_spend_blocks_the_next_run(owner):
     report = await usage.usage_report(owner)
     assert report["reason"] == "usd_day"
     assert report["runs_left_today"] == 1
+
+
+async def test_a_message_queued_on_its_own_thread_is_not_a_parallel_run(owner):
+    busy, other = str(uuid.uuid4()), str(uuid.uuid4())
+    # A temp table shadows the real `run`, so no worker picks these rows up.
+    async with (
+        await psycopg.AsyncConnection.connect(usage._conninfo(), autocommit=True) as conn,  # noqa: SLF001
+        conn.transaction(force_rollback=True),
+    ):
+        await conn.execute(
+            "CREATE TEMP TABLE run (thread_id uuid, status text, metadata jsonb, "
+            "created_at timestamptz DEFAULT now())",
+        )
+        for status in ("running", "pending"):
+            await conn.execute(
+                "INSERT INTO run (thread_id, status, metadata) "
+                "VALUES (%s, %s, jsonb_build_object('owner', %s::text))",
+                (busy, status, owner),
+            )
+
+        async def active(thread_id: str | None) -> int:
+            stats = await usage._load_stats(conn, owner, active=True, thread_id=thread_id)  # noqa: SLF001
+            return stats.active_runs
+
+        assert await active(busy) == 0
+        assert await active(other) == 1
+        assert await active(None) == 1
