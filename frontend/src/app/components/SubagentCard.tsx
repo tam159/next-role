@@ -43,6 +43,8 @@ import { cn } from "@/lib/utils";
 function mapSnapshotStatus(status: SubagentDiscoverySnapshot["status"]): SubAgent["status"] {
   if (status === "running") return "active";
   if (status === "error") return "error";
+  // No result, and no run streaming that could give one: stopped, or paused.
+  if (status === "incomplete") return "incomplete";
   return "completed";
 }
 
@@ -74,6 +76,13 @@ function getSubAgentStatusMeta(status: SubAgent["status"]) {
         label: "Failed",
         icon: AlertCircle,
         className: "border-destructive/30 bg-destructive/10 text-destructive",
+        iconClassName: "",
+      };
+    case "incomplete":
+      return {
+        label: "Incomplete",
+        icon: StopCircle,
+        className: "border-muted bg-muted/60 text-muted-foreground",
         iconClassName: "",
       };
     default:

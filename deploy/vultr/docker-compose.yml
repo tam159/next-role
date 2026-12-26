@@ -2,7 +2,8 @@
 #
 # Run from the repo root; Compose reads deploy/vultr/.env automatically:
 #   docker compose -f deploy/vultr/docker-compose.yml up -d --build
-#   docker compose -f deploy/vultr/docker-compose.yml run --rm auth-migrate   # once, then after Better Auth upgrades
+#   docker compose -f deploy/vultr/docker-compose.yml run --rm --build auth-migrate   # once, then after Better Auth upgrades
+# Updating a running server: README.md, Part 4, "Deploying an update".
 #
 # Differences from the root (local development) docker-compose.yml:
 #   - production images: no source bind mounts, no hot reload, `next build`;
@@ -94,7 +95,7 @@ services:
       GOOGLE_AUTH_CLIENT_ID: ${GOOGLE_AUTH_CLIENT_ID:-}
       GOOGLE_AUTH_CLIENT_SECRET: ${GOOGLE_AUTH_CLIENT_SECRET:-}
     # Pin the CLI to the better-auth version in frontend/package.json.
-    command: ["pnpm", "dlx", "auth@1.7.29", "migrate", "--config", "src/lib/auth/server.ts", "--yes"]
+    command: ["pnpm", "dlx", "auth@1.7.32", "migrate", "--config", "src/lib/auth/server.ts", "--yes"]
     depends_on:
       postgres:
         condition: service_healthy

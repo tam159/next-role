@@ -9,7 +9,7 @@ SDK_DISTRIBUTION = "mcp"
 # The SDK band this server is written against. The server packages are imported
 # from source here, not installed as a distribution, so the requirement is
 # declared in place; keep it equal to the `mcp` pin in backend/pyproject.toml.
-SDK_REQUIREMENT = "mcp<3,>=2.3.0"
+SDK_REQUIREMENT = "mcp<3,>=2.4.1"
 
 
 @dataclass(frozen=True, slots=True)

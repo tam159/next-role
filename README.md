@@ -111,12 +111,12 @@ docker ps                     # read the 0.0.0.0:<host>->... mappings
 
 | Variable | Required | Purpose |
 | --- | :---: | --- |
-| `ANTHROPIC_API_KEY` | ✅ | Default main + subagent models |
+| `GOOGLE_API_KEY` | ✅ | Default main + subagent models |
 | `TAVILY_API_KEY` or `TINYFISH_API_KEY` | ✅ | Web research (`hiring-recon`, JD-from-URL) — whichever provider `WEB_SEARCH_PROVIDER` selects |
 | `WEB_SEARCH_PROVIDER` | preset | Web research provider: `tavily` (default) or `tinyfish` — see below |
 | `LLAMA_CLOUD_API_KEY` | ✅ | Document parsing (LlamaParse) |
 | `POSTGRES_PASSWORD` | ✅ | Local Postgres password |
-| `OPENAI_API_KEY` / `GOOGLE_API_KEY` | ⬜ | Alternative providers (swap at runtime) |
+| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | ⬜ | Alternative providers (swap at runtime) |
 | `OPENAI_API_BASE` | ⬜ | Self-hosted / Azure / LM Studio endpoint |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_DEFAULT_REGION` | ⬜ | AWS Bedrock models |
 | `LANGCHAIN_API_KEY` + `LANGCHAIN_TRACING_V2=true` | ⬜ | LangSmith tracing (recommended) |
@@ -154,7 +154,7 @@ Secrets live only in `.env` (gitignored); `gitleaks` runs on every commit.
 
 Models are swappable **at runtime** — no rebuild. Open the in-app **Configuration** dialog and set **Main agent** / **Subagents** to a `<provider>:<model>` string (e.g. `openai:gpt-6.1-terra`); leave blank to use the defaults. Settings persist in your browser's local storage.
 
-**Recommended:** Claude Sonnet 5.x, GPT-6.x, or Gemini 3.x — e.g. `anthropic:claude-sonnet-5-5`, `openai:gpt-6.1-terra`, `google_genai:gemini-3.8-flash`.
+**Recommended:** Gemini Helium / 4.x, Claude Sonnet 5.x, or GPT-6.x — e.g. `google_genai:gemini-helium`, `anthropic:claude-sonnet-5-5`, `openai:gpt-6.1-terra`.
 
 **Run it for free or fully local:**
 
@@ -286,18 +286,23 @@ NextRole runs **zero-login single-user by default** — `docker compose up` and 
 **Enable it** — set these in `.env`, then `docker compose up -d frontend backend`:
 
 1. `AUTH_ENABLED=true` and `BETTER_AUTH_SECRET=$(openssl rand -base64 32)`.
-2. Create the Better Auth tables once (it owns `user` / `session` / `account` / `jwks`, separate from `backend/storage/migrations/`). Pin the CLI (`auth` on npm) to the `better-auth` version in `frontend/package.json`:
+2. Create the Better Auth tables once (it owns `user` / `session` / `account` / `verification` / `jwks`, separate from `backend/storage/migrations/`). Pin the CLI (`auth` on npm) to the `better-auth` version in `frontend/package.json`. Inside the running `frontend` container (reuses its `.env` credentials; `--yes` is required because the container sets `CI=true`):
+   ```bash
+   docker compose exec frontend pnpm dlx auth@1.7.32 migrate --yes --config src/lib/auth/server.ts
+   ```
+   Or from the host:
    ```bash
    AUTH_DATABASE_URL="postgresql://<POSTGRES_USER>:<POSTGRES_PASSWORD>@localhost:<POSTGRES_LOCAL_PORT>/<POSTGRES_DB>" \
    BETTER_AUTH_SECRET=<same secret> \
-     pnpm --dir frontend dlx auth@1.7.29 migrate --config src/lib/auth/server.ts
+     pnpm --dir frontend dlx auth@1.7.32 migrate --config src/lib/auth/server.ts
    ```
+   If `frontend` already handled an auth request before migrating, run `docker compose restart frontend` — Better Auth caches the earlier `SCHEMA_MISMATCH` error in memory.
    **Upgrading a deployment that already has accounts:** back up the auth tables first (`pg_dump -t '"user"' -t account -t session -t verification -t jwks`). From Better Auth 1.6 the account schema is unchanged; run the `migrate` command above before starting the frontend on the new version. If the deployment ever ran **1.7.0–1.7.2**, it carries a `NOT NULL` `account.issuer` column that 1.7.3+ no longer writes, so every sign-up and account link fails until that column is relaxed. Run the cleanup script first. It is safe while 1.7.2 is still serving, and a no-op where the column never existed:
    ```bash
    docker compose exec -T postgres psql -U <POSTGRES_USER> -d <POSTGRES_DB> -v ON_ERROR_STOP=1 -f - \
      < frontend/scripts/better-auth-1.7.3-relax-account-issuer.sql   # or: psql "$AUTH_DATABASE_URL" -f <script>
    ```
-   The script drops the `(issuer, accountId)` unique index and the `NOT NULL` (the column stays, unused), and aborts (schema untouched) on duplicate `(providerId, accountId)` pairs. Confirm with `pnpm --dir frontend dlx auth@1.7.29 check schema --config src/lib/auth/server.ts` (same env as `migrate`). See [Better Auth's 1.7 upgrade guide](https://better-auth.com/docs/guides/1-7-upgrade-guide#account-identity-keeps-the-provider-key).
+   The script drops the `(issuer, accountId)` unique index and the `NOT NULL` (the column stays, unused), and aborts (schema untouched) on duplicate `(providerId, accountId)` pairs. Confirm with `pnpm --dir frontend dlx auth@1.7.32 check schema --config src/lib/auth/server.ts` (same env as `migrate`). See [Better Auth's 1.7 upgrade guide](https://better-auth.com/docs/guides/1-7-upgrade-guide#account-identity-keeps-the-provider-key).
 3. `LANGGRAPH_AUTH` — turns on backend enforcement. (Login without this is fine for trying the UI, but provides no isolation.) One line:
 
    ```env
@@ -315,7 +320,7 @@ NextRole runs **zero-login single-user by default** — `docker compose up` and 
 - **`REQUIRE_AUTH=true`** — the backend refuses to boot if `LANGGRAPH_AUTH` is missing, so a misconfigured deploy fails loudly instead of serving everyone's data.
 - **HTTPS everywhere** — set `BETTER_AUTH_URL` / `AUTH_JWT_ISSUER` / `AUTH_JWT_AUDIENCE` to the public https origin, and `AUTH_JWKS_URL` to the in-network frontend URL the backend can reach.
 - **Pin CORS** — `CORS_ALLOW_ORIGINS=https://your-frontend.example` (the default `*` is local-only).
-- **Block the unauthenticated meta routes** at the ingress — `/metrics` leaks thread/run counts; also `/docs`, `/openapi.json`, `/info`.
+- **Block the unauthenticated meta routes** at the ingress — `/metrics` leaks thread/run counts; also `/docs`, `/openapi.json`. `/info` exposes the server version, but the frontend reads its `stream_namespaces` and `stream_lifecycle` flags: return only those (see `deploy/vultr/Caddyfile`). Blocking it works too, but every run then streams all subagent events to the page.
 - **Gate MCP / A2A** — authentication-only today (no per-resource authz), so disable via `LANGGRAPH_HTTP` `"disable_mcp": true` / `"disable_a2a": true` until audited.
 - **Close the Studio backdoors** — never set `LANGSMITH_LANGGRAPH_API_VARIANT=local_dev` in production; `disable_studio_auth: true` (above) closes the header-based one.
 - **Reverse proxy** must never forward a client-controlled root_path (the in-process `/noauth` loopback bypass stays internal-only).

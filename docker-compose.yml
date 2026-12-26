@@ -302,6 +302,10 @@ services:
       # users.d/analytics-agent.xml via `from_env`. Always defined (an
       # undefined variable fails ClickHouse's config load, not just the user).
       CLICKHOUSE_AGENT_PASSWORD: ${CLICKHOUSE_AGENT_PASSWORD:-}
+      # Docker's VM sets transparent huge pages to "always", which makes
+      # jemalloc's sparsely used reservations resident and counts them against
+      # the memory cap.
+      MALLOC_CONF: thp:never
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - ./analytics/clickhouse/config.d/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro

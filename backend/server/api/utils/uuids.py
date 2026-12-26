@@ -14,14 +14,6 @@ from uuid_utils.compat import uuid7 as _uuid_utils_uuid7
 if typing.TYPE_CHECKING:
     from uuid import UUID
 
-_NANOS_PER_SECOND: typing.Final = 1_000_000_000
-
-
-def _to_timestamp_and_nanos(nanoseconds: int) -> tuple[int, int]:
-    """Split a nanosecond timestamp into seconds and remaining nanoseconds."""
-    seconds, nanos = divmod(nanoseconds, _NANOS_PER_SECOND)
-    return seconds, nanos
-
 
 def uuid7(nanoseconds: int | None = None) -> UUID:
     """Generate a UUID from a Unix timestamp in nanoseconds and random bits.
@@ -45,10 +37,7 @@ def uuid7(nanoseconds: int | None = None) -> UUID:
     # set to 0.
 
     # For now, just delegate to the uuid_utils implementation
-    if nanoseconds is None:
-        return _uuid_utils_uuid7()
-    seconds, nanos = _to_timestamp_and_nanos(nanoseconds)
-    return _uuid_utils_uuid7(timestamp=seconds, nanos=nanos)
+    return _uuid_utils_uuid7(nanoseconds=nanoseconds)
 
 
 __all__ = ["uuid7"]

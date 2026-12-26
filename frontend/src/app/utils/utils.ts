@@ -7,9 +7,25 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/**
+ * The text of a message's `content`: a string, or a list of blocks.
+ *
+ * Not core's `message.text`, which skips bare strings in a list. Gemini replies
+ * have one: `["the reply", { type: "text", text: "", extras: { signature } }]`.
+ */
+export function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (typeof block === "string") return block;
+      return block?.type === "text" && typeof block.text === "string" ? block.text : "";
+    })
+    .join("");
+}
+
 export function extractStringFromMessageContent(message: BaseMessage): string {
-  // Core's `.text` accessor joins string content and `{type: "text"}` blocks.
-  return message.text;
+  return contentText(message.content);
 }
 
 export function extractSubAgentContent(data: unknown): string {

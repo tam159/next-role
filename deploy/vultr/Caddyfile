@@ -19,11 +19,34 @@
 {$API_DOMAIN}:443 {
 	import origin_tls
 
-	# Unauthenticated meta routes: API docs and schema, server info, and
-	# metrics (thread/run counts). /noauth is the server's in-process loopback
-	# prefix and must never be reachable from outside.
-	@blocked path /docs /docs/* /openapi.json /info /metrics /metrics/* /noauth /noauth/*
+	# Unauthenticated meta routes: API docs and schema, and metrics (thread/run
+	# counts). /noauth is the server's in-process loopback prefix and must never
+	# be reachable from outside.
+	@blocked path /docs /docs/* /openapi.json /metrics /metrics/* /noauth /noauth/*
 	respond @blocked 404
+
+	# The frontend's LangGraph SDK reads /info to learn how the server can
+	# stream subagents. Answer with only the two flags it reads, so the server
+	# version and the rest stay private. The backend still serves the CORS
+	# preflight and headers. Keep the flags true to what the backend reports.
+	handle /info {
+		@other not method GET OPTIONS
+		respond @other 404
+
+		@preflight method OPTIONS
+		reverse_proxy @preflight backend:8000
+
+		reverse_proxy backend:8000 {
+			@ok status 200
+			handle_response @ok {
+				copy_response_headers {
+					include Access-Control-Allow-Origin Access-Control-Expose-Headers Vary
+				}
+				header Content-Type application/json
+				respond `{"flags":{"stream_namespaces":true,"stream_lifecycle":true}}` 200
+			}
+		}
+	}
 
 	reverse_proxy backend:8000 {
 		# Stream SSE run events as they are produced.

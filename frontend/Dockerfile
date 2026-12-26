@@ -5,9 +5,11 @@
 #        deploy/vultr/docker-compose.yml. NEXT_PUBLIC_* values are inlined at
 #        build time, so they arrive as build args, not runtime env.
 
-FROM node:24-alpine AS deps
+FROM node:26-alpine AS deps
 WORKDIR /deps/next-role/frontend
-RUN corepack enable
+# Node stopped bundling Corepack in 25. It installs the pnpm version that
+# package.json's `packageManager` pins.
+RUN npm install --global corepack@0.37.0 && corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 
@@ -33,7 +35,7 @@ ENV NEXT_PUBLIC_LANGGRAPH_DEPLOYMENT_URL=$NEXT_PUBLIC_LANGGRAPH_DEPLOYMENT_URL \
     NEXT_TELEMETRY_DISABLED=1
 RUN pnpm build
 
-FROM node:24-alpine AS prod
+FROM node:26-alpine AS prod
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 COPY --from=builder --chown=node:node /deps/next-role/frontend/.next/standalone ./

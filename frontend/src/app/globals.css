@@ -553,6 +553,23 @@
   The components layer beats base but still loses to utilities.
 */
 @layer components {
+  /*
+    A2UI basic-catalog controls are custom elements without a shadow root, so
+    the forms reset in the base layer reaches the radios and checkboxes inside
+    an agent-built card and leaves them as borderless white discs. Give them
+    back the browser's own drawing, tinted with the accent; `color-scheme`
+    (set on <html> by next-themes) already handles light and dark.
+  */
+  .a2ui-host input:where([type="radio"], [type="checkbox"]) {
+    appearance: auto;
+    accent-color: var(--brand-accent);
+    cursor: pointer;
+  }
+
+  .a2ui-host .a2ui-option-label {
+    cursor: pointer;
+  }
+
   .docx-preview {
     h1,
     h2,

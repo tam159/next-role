@@ -8,6 +8,10 @@ const nextConfig: NextConfig = {
   // `next build` also emits a self-contained server (.next/standalone) for the
   // production image (frontend/Dockerfile `prod` target). No effect on `next dev`.
   output: "standalone",
+  // `next dev` would otherwise write its own instruction blocks into AGENTS.md,
+  // which is hand-maintained here.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
 };
 
 export default nextConfig;

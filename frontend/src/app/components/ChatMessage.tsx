@@ -12,6 +12,8 @@ import type { BaseMessage } from "@langchain/core/messages";
 import type { AnyStream } from "@langchain/react";
 import { ChartCard } from "@/app/components/charts/ChartCard";
 import { CHART_TOOL_NAME } from "@/app/lib/charts";
+import { A2uiToolCard } from "@/app/components/a2ui/A2uiToolCard";
+import { A2UI_TOOL_NAMES, type A2uiReply, type CardReply } from "@/app/lib/a2ui";
 import { extractStringFromMessageContent } from "@/app/utils/utils";
 import { cn } from "@/lib/utils";
 
@@ -32,6 +34,11 @@ interface ChatMessageProps {
   stream: AnyStream;
   /** Subagent timing from useSubagentRuns (owned by useChat). */
   subagentRuns?: ReadonlyMap<string, SubagentRun>;
+  /** The user message that followed this one — an A2UI card's answers. */
+  cardReply?: CardReply;
+  /** Whether an A2UI card in this message can still be answered. */
+  canAnswerCard?: boolean;
+  onCardReply?: (text: string, a2ui: A2uiReply) => void;
 }
 
 export const ChatMessage = React.memo<ChatMessageProps>(
@@ -45,6 +52,9 @@ export const ChatMessage = React.memo<ChatMessageProps>(
     approvals,
     stream,
     subagentRuns,
+    cardReply,
+    canAnswerCard = false,
+    onCardReply,
   }) => {
     const isUser = message.type === "human";
     const messageContent = extractStringFromMessageContent(message);
@@ -69,6 +79,13 @@ export const ChatMessage = React.memo<ChatMessageProps>(
     // answer, not a step toward it, and the tool rail collapses when a run ends.
     const chartToolCalls = useMemo(
       () => toolCalls.filter((toolCall) => toolCall.name === CHART_TOOL_NAME),
+      [toolCalls]
+    );
+
+    // An A2UI card is something to answer, so it sits in the message column
+    // where the reply will follow it.
+    const cardToolCalls = useMemo(
+      () => toolCalls.filter((toolCall) => A2UI_TOOL_NAMES.has(toolCall.name)),
       [toolCalls]
     );
 
@@ -134,6 +151,19 @@ export const ChatMessage = React.memo<ChatMessageProps>(
             <div className="mt-4 flex w-full flex-col gap-4">
               {chartToolCalls.map((toolCall) => (
                 <ChartCard key={toolCall.id} toolCall={toolCall} />
+              ))}
+            </div>
+          )}
+          {!isUser && cardToolCalls.length > 0 && (
+            <div className="mt-4 flex w-full flex-col gap-4">
+              {cardToolCalls.map((toolCall) => (
+                <A2uiToolCard
+                  key={toolCall.id}
+                  toolCall={toolCall}
+                  reply={cardReply}
+                  canAnswer={canAnswerCard}
+                  onReply={onCardReply}
+                />
               ))}
             </div>
           )}

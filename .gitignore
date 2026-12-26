@@ -2,6 +2,7 @@
 .ruff_cache
 CLAUDE.local.md
 .claude/settings.local.json
+.agents/mcp_config.json
 
 # dbt build artifacts (analytics/)
 analytics/dbt/target/

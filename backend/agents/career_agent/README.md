@@ -31,6 +31,9 @@ career_agent/
 │       └── interview-coach/
 │           └── SKILL.md
 ├── tools.py                     # Parsing, extraction, and document rendering tools
+├── a2ui.py                      # show_ui: agent-composed A2UI cards, validated against the catalog
+├── a2ui_catalog/                # Vendored A2UI v0.9 basic-catalog schemas (see its README)
+├── quiz.py                      # Practice-quiz card tool (fixed A2UI layout)
 ├── object_backend.py            # ObjectStoreBackend for binary artifact routes
 ├── object_storage.py            # Virtual-path ↔ object-key mapping and area registry
 ├── scope.py                     # Per-user KV namespaces and object scopes
@@ -63,7 +66,7 @@ subagents=[
     {
         "name": "researcher",
         "description": "Research topics before writing...",
-        "model": "anthropic:claude-sonnet-5-5",
+        "model": "google_genai:gemini-helium",
         "system_prompt": "You are a research assistant. Read the `web-research` skill for the full workflow, then execute it using user inputs.",
         "tools": [web_search],
         "skills": ["skills/researcher/"],
