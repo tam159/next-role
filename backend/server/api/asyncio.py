@@ -67,6 +67,10 @@ async def sleep_if_not_done(delay: float, done: asyncio.Event) -> None:
 
 
 class ValueEvent(asyncio.Event):
+    def __init__(self) -> None:
+        super().__init__()
+        self._cancel_tasks: set[asyncio.Task[Any]] = set()
+
     def set(self, value: Any = True) -> None:
         """Set the internal flag to true. All coroutines waiting for it to
         become set are awakened. Coroutine that call wait() once the flag is
@@ -78,6 +82,8 @@ class ValueEvent(asyncio.Event):
             for fut in self._waiters:
                 if not fut.done():
                     fut.set_result(value)
+            for task in self._cancel_tasks:
+                task.cancel(value)
 
     async def wait(self):
         """Block until the internal flag is set.
@@ -99,38 +105,32 @@ class ValueEvent(asyncio.Event):
 
 async def wait_if_not_done(coro: Coroutine[Any, Any, T], done: ValueEvent) -> T:
     """Wait for the coroutine to finish or the event to be set."""
+    coro_task = asyncio.create_task(coro)
+    if done.is_set():
+        # Cancel before its first step: anext() on a stream with output
+        # waiting returns without suspending, so a stream that never runs
+        # dry would otherwise never see the cancel.
+        coro_task.cancel(done._value)
+    done._cancel_tasks.add(coro_task)
     try:
-        async with asyncio.TaskGroup() as tg:
-            coro_task = tg.create_task(coro)
-            if done.is_set():
-                # Cancel before its first step: anext() on a stream with output
-                # waiting returns without suspending, so a stream that never runs
-                # dry would otherwise never see the cancel.
-                coro_task.cancel(done._value)
-            else:
-                done_task = tg.create_task(done.wait())
-                coro_task.add_done_callback(
-                    lambda _: done_task.cancel("Coro task completed"),
-                )
-                done_task.add_done_callback(lambda _: coro_task.cancel(done._value))
-            try:
-                return await coro_task
-            except asyncio.CancelledError as e:
-                if e.args and asyncio.isfuture(e.args[-1]):
-                    fut = e.args[-1]
-                    await logger.ainfo(
-                        "Awaiting future upon cancellation.",
-                        task=str(fut),
-                    )
-                    await fut
-                    await logger.ainfo("Done awaiting.", task=str(fut))
-                if e.args and isinstance(e.args[0], Exception):
-                    raise e.args[0] from None
-                if isinstance(done._value, Exception):
-                    raise done._value from None
-                raise
-    except ExceptionGroup as e:
-        raise e.exceptions[0] from None
+        try:
+            return await coro_task
+        finally:
+            done._cancel_tasks.remove(coro_task)
+    except asyncio.CancelledError as e:
+        if e.args and asyncio.isfuture(e.args[-1]):
+            fut = e.args[-1]
+            await logger.ainfo(
+                "Awaiting future upon cancellation.",
+                task=str(fut),
+            )
+            await fut
+            await logger.ainfo("Done awaiting.", task=str(fut))
+        if e.args and isinstance(e.args[0], Exception):
+            raise e.args[0] from None
+        if isinstance(done._value, Exception):
+            raise done._value from None
+        raise
 
 
 PENDING_TASKS = set()

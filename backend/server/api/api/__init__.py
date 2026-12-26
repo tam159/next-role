@@ -39,16 +39,15 @@ from server.api.config import (
 )
 from server.api.feature_flags import (
     FF_V2_EVENT_STREAMING,
-    IS_POSTGRES_OR_GRPC_BACKEND,
 )
 from server.api.graph import js_bg_tasks
 from server.api.grpc.client import get_shared_client
 from server.api.js.base import is_js_path
+from server.api.runtime.retry import OVERLOADED_EXCEPTIONS
 from server.api.timing import profiled_import
 from server.api.validation import render_docs_html
 from server.runtime import database as runtime_database
 from server.runtime.database import healthcheck
-from server.runtime.retry import OVERLOADED_EXCEPTIONS
 
 HEALTHCHECK_TIMEOUT_SECONDS = 3.0
 
@@ -77,9 +76,8 @@ async def grpc_healthcheck():
 def _data_dependency_checks() -> dict[str, Callable[[], Awaitable[None]]]:
     """Per-dependency probes, or the combined `healthcheck` as a fallback.
 
-    Both in-repo runtimes provide `dependency_checks`. `langgraph_runtime`
-    resolves its backend from LANGGRAPH_RUNTIME_EDITION at import time, and an
-    out-of-tree edition (`community`) is not pinned here, so it may not.
+    Both in-repo runtimes provide `dependency_checks`; the fallback covers a
+    runtime package older than this server.
     """
     checks = getattr(runtime_database, "dependency_checks", None)
     if checks is None:
@@ -109,8 +107,7 @@ async def ok(request: Request, *, disabled: bool = False):
         checks["js_runtime"] = js_healthcheck
 
     # Check `core-api` server health
-    if IS_POSTGRES_OR_GRPC_BACKEND:
-        checks["core_api"] = grpc_healthcheck
+    checks["core_api"] = grpc_healthcheck
 
     results = await asyncio.gather(
         *(

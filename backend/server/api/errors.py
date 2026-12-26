@@ -9,6 +9,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from server.api.js.errors import RemoteException
+from server.api.runtime.retry import OVERLOADED_EXCEPTIONS
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -99,8 +100,6 @@ async def overloaded_error_handler(request, exc: ValueError):
 
 def app_exception_handlers() -> dict:
     """The exception handlers shared by the server app and the operator routes."""
-    # Imported here because the runtime imports this module while it loads.
-    from server.runtime.retry import OVERLOADED_EXCEPTIONS  # noqa: PLC0415
 
     return {
         HTTPException: http_exception_handler,
@@ -110,6 +109,15 @@ def app_exception_handlers() -> dict:
         jsonschema_rs.ValidationError: validation_error_handler,
         RemoteException: remote_exception_handler,
     } | {exc: overloaded_error_handler for exc in OVERLOADED_EXCEPTIONS}
+
+
+class DispatchDisconnectedError(Exception):
+    """The executor lost its Dispatch RPC before the run finished."""
+
+    def __init__(self):
+        super().__init__(
+            "Execution connection to the orchestrator was lost. The run may be retried.",
+        )
 
 
 class UserInterrupt(Exception):

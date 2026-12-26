@@ -20,4 +20,4 @@ Layout mirrors the Go module (`github.com/langchain-ai/langgraph-api/core`):
     background.py    internal/background          sweepers
 """
 
-__version__ = "0.19.1"
+__version__ = "0.20.7"

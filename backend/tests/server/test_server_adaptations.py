@@ -67,25 +67,63 @@ def test_logging_config_points_at_the_local_formatter() -> None:
 
 def test_postgres_edition_routes_to_the_in_repo_runtime(run_server_python) -> None:
     result = run_server_python(
-        "import sys, server.runtime, server.runtime_postgres as rp\n"
-        "import server.api.runtime.lifespan as shared\n"
-        "assert sys.modules['server.runtime.database'] is rp.database\n"
-        "assert sys.modules['server.runtime.checkpoint'] is rp.checkpoint\n"
-        "assert sys.modules['server.runtime.store'] is rp.store\n"
-        # the edition package has no lifespan/retry/metrics: the shared ones are used
-        "assert sys.modules['server.runtime.lifespan'] is shared\n"
-        "assert 'server.runtime.retry' in sys.modules\n"
-        "assert 'server.runtime.metrics' in sys.modules\n",
+        "import server.runtime_postgres as rp\n"
+        "from server.runtime import checkpoint, database, encryption, routes, store\n"
+        "assert database is rp.database\n"
+        "assert checkpoint is rp.checkpoint\n"
+        "assert encryption is rp.encryption\n"
+        "assert routes is rp.routes\n"
+        "assert store is rp.store\n",
     )
     assert result.returncode == 0, result.stderr
 
 
 def test_missing_edition_is_a_clear_error(run_server_python) -> None:
     result = run_server_python(
-        "import os; os.environ.pop('LANGGRAPH_RUNTIME_EDITION'); import server.runtime",
+        "import os; os.environ.pop('LANGGRAPH_RUNTIME_EDITION'); import server.runtime.database",
     )
     assert result.returncode != 0
     assert "LANGGRAPH_RUNTIME_EDITION environment variable is not set" in result.stderr
+
+
+def test_unknown_edition_is_a_clear_error(run_server_python) -> None:
+    result = run_server_python(
+        "import server.runtime.database",
+        LANGGRAPH_RUNTIME_EDITION="community",
+    )
+    assert result.returncode != 0
+    assert "Unknown runtime edition 'community'" in result.stderr
+
+
+# --- module names matched as strings ---------------------------------------------
+
+
+def test_platform_failures_are_classified_as_internal(run_server_python) -> None:
+    # The classifier matches traceback module names, which an import rename misses:
+    # with stale names every platform failure would count as the graph's own error.
+    result = run_server_python(
+        "from server.api.run_error_category import run_error_category\n"
+        "from server.grpc_common.conversion.struct import struct_from_dict\n"
+        "try:\n"
+        "    struct_from_dict(object())\n"
+        "except Exception as e:\n"
+        "    assert run_error_category(e) == 'internal', run_error_category(e)\n"
+        "else:\n"
+        "    raise SystemExit('expected a failure')\n",
+    )
+    assert result.returncode == 0, result.stderr
+
+
+# --- optional subsystems stay off -------------------------------------------------
+
+
+def test_transcript_api_and_harness_are_off_by_default(run_server_python) -> None:
+    result = run_server_python(
+        "import server.api.config as c, server.api.feature_flags as ff\n"
+        "assert ff.FF_TRANSCRIPT_API is False\n"
+        "assert c.HARNESS_COMMAND is None\n",
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_persistence_defaults_go_through_the_core(run_server_python) -> None:

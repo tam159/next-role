@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, cast, get_args
 from uuid import UUID, uuid4
 
-import orjson
+import meteorjson
 import structlog
 
 from server.api.command import INTERRUPT_ID_RE, keyed_by_interrupt_id
@@ -392,7 +392,7 @@ class ThreadRunManager:
     @staticmethod
     def _is_run_done_metadata(message: bytes, run_id: str) -> bool:
         try:
-            data = orjson.loads(message)
+            data = meteorjson.loads(message)
         except Exception:
             return False
         return (
@@ -992,7 +992,7 @@ class ThreadRunManager:
 
     def _make_send(self) -> Callable[[str], Awaitable[None] | None]:
         async def send(payload: str) -> None:
-            parsed = orjson.loads(payload)
+            parsed = meteorjson.loads(payload)
             self._seq = max(self._seq, parsed.get("seq", self._seq))
             sink = self._send_event
             if sink is None:

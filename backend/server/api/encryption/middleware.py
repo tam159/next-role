@@ -29,13 +29,11 @@ from server.api.encryption.custom import (
 from server.api.encryption.shared import (
     BLOB_ENCRYPTION_CONTEXT_KEY,
     ENCRYPTION_CONTEXT_KEY,
-    get_encryption,
     strip_encryption_metadata,
 )
-from server.api.serde import Fragment, json_loads
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
 # Only import EncryptionContext at module load if encryption is configured
 # This avoids requiring langgraph-sdk>=0.2.14 for users who don't use encryption
@@ -283,66 +281,3 @@ async def decrypt_json_if_needed(
         else "custom_with_aes_migration",
     )
     return decrypted
-
-
-async def decrypt_response(
-    obj: Mapping[str, Any],
-    model_type: ModelType,
-    *,
-    plaintext_from_core: bool,
-) -> dict[str, Any]:
-    """Decrypt runtime-owned fields, or return Go-decrypted data unchanged."""
-    if plaintext_from_core:
-        return obj
-
-    encryption_instance = get_encryption()
-    if encryption_instance is None:
-        # Even without encryption, the error field is stored as bytes (bytea column)
-        # and must be parsed to return as a dict in the API response.
-        error = obj.get("error")
-        if isinstance(error, bytes | memoryview | Fragment):
-            result = dict(obj)
-            error_bytes = cast(
-                "bytes | Fragment",
-                bytes(error) if isinstance(error, memoryview) else error,
-            )
-            result["error"] = json_loads(error_bytes)
-            return result
-        return obj
-
-    from server.runtime.encryption import (  # noqa: PLC0415
-        decrypt_fields,
-        encryption_fields,
-    )
-
-    field_names = encryption_fields(model_type)
-    result = dict(obj)
-    for field_name in field_names:
-        value = result.get(field_name)
-        if isinstance(value, (bytes, bytearray, memoryview, str, Fragment)):
-            result[field_name] = json_loads(value)
-    await decrypt_fields(result, model_type, field_names, encryption_instance)
-    return result
-
-
-async def encrypt_request(
-    data: Mapping[str, Any],
-    model_type: ModelType,
-    *,
-    plaintext_for_core: bool,
-) -> dict[str, Any]:
-    """Encrypt runtime-owned fields, or leave data plaintext for Go."""
-    if plaintext_for_core:
-        return data
-
-    encryption_instance = get_encryption()
-    if encryption_instance is None:
-        return data
-
-    from server.runtime.encryption import (  # noqa: PLC0415
-        encrypt_fields,
-        encryption_fields,
-    )
-
-    field_names = encryption_fields(model_type)
-    return await encrypt_fields(data, model_type, field_names, encryption_instance)

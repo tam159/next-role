@@ -1,11 +1,8 @@
-"""Route discovery facade for runtime packages.
+from typing import TYPE_CHECKING
 
-This module discovers and exposes internal routes from the active runtime.
-Routes are loaded based on MIGRATIONS_PATH which determines the runtime type.
-"""
+if TYPE_CHECKING:
+    from server.api.runtime.routes import *  # noqa: F403
+else:
+    from server.runtime import _alias
 
-from collections.abc import Callable
-
-from starlette.routing import Route
-
-get_internal_routes: Callable[[], list[Route]] | None = None
+    _alias(__name__)

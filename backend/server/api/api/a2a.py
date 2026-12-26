@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, cast
 
-import orjson
+import meteorjson
 import structlog
 from langgraph_sdk.client import LangGraphClient, get_client
 from starlette.datastructures import Headers
@@ -1450,8 +1450,8 @@ def _tool_result_a2ui_parts(message: object, a2ui: A2UIContext) -> list[dict[str
         return []
     content = message.get("content")
     try:
-        data = orjson.loads(content) if isinstance(content, str) else content
-    except orjson.JSONDecodeError:
+        data = meteorjson.loads(content) if isinstance(content, str) else content
+    except meteorjson.JSONDecodeError:
         logger.warning("Dropping non-JSON A2UI tool result", tool=message.get("name"))
         return []
     return replace(a2ui, drop_invalid=True).parts_per_message(
@@ -1844,8 +1844,8 @@ async def handle_post_request(request: ApiRequest, assistant_id: str) -> Respons
     body = await request.body()
 
     try:
-        message = orjson.loads(body)
-    except orjson.JSONDecodeError:
+        message = meteorjson.loads(body)
+    except meteorjson.JSONDecodeError:
         # JSON-RPC 2.0: Parse error (-32700) - Invalid JSON was received
         return create_jsonrpc_error_response(
             ERROR_CODE_PARSE_ERROR,
@@ -2020,7 +2020,7 @@ def create_error_response(message: str, status_code: int) -> Response:
         JSON error response
     """
     return Response(
-        content=orjson.dumps({"error": message}),
+        content=meteorjson.dumps({"error": message}),
         status_code=status_code,
         media_type="application/json",
     )
@@ -3497,7 +3497,7 @@ async def handle_agent_card_endpoint(request: ApiRequest) -> Response:
                 },
             }
             return Response(
-                content=orjson.dumps(error_response),
+                content=meteorjson.dumps(error_response),
                 status_code=400,
                 media_type="application/json",
             )
@@ -3514,7 +3514,7 @@ async def handle_agent_card_endpoint(request: ApiRequest) -> Response:
             },
         }
         return Response(
-            content=orjson.dumps(error_response),
+            content=meteorjson.dumps(error_response),
             status_code=400,
             media_type="application/json",
         )
@@ -3527,7 +3527,7 @@ async def handle_agent_card_endpoint(request: ApiRequest) -> Response:
             },
         }
         return Response(
-            content=orjson.dumps(error_response),
+            content=meteorjson.dumps(error_response),
             status_code=500,
             media_type="application/json",
         )
@@ -4276,7 +4276,7 @@ async def handle_assistant_agent_card_endpoint(request: ApiRequest) -> Response:
                 },
             }
             return Response(
-                content=orjson.dumps(error_response),
+                content=meteorjson.dumps(error_response),
                 status_code=400,
                 media_type="application/json",
             )
@@ -4292,7 +4292,7 @@ async def handle_assistant_agent_card_endpoint(request: ApiRequest) -> Response:
             },
         }
         return Response(
-            content=orjson.dumps(error_response),
+            content=meteorjson.dumps(error_response),
             status_code=400,
             media_type="application/json",
         )
@@ -4305,7 +4305,7 @@ async def handle_assistant_agent_card_endpoint(request: ApiRequest) -> Response:
             },
         }
         return Response(
-            content=orjson.dumps(error_response),
+            content=meteorjson.dumps(error_response),
             status_code=500,
             media_type="application/json",
         )

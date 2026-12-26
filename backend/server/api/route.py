@@ -2,7 +2,7 @@ import functools
 import inspect
 import typing
 
-import orjson
+import meteorjson
 import structlog
 from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import is_async_callable
@@ -55,7 +55,7 @@ class ApiResponse(JSONResponse):
 
 
 def _json_loads(content: bytearray, schema: SchemaType) -> typing.Any:
-    json_data = orjson.loads(content)
+    json_data = meteorjson.loads(content)
     sanitize_and_validate(json_data, schema)
     return json_data
 
@@ -88,7 +88,7 @@ class ApiRequest(Request):
                     if len(body) > config.JSON_THREAD_POOL_MINIMUM_SIZE_BYTES
                     else _json_loads(body, schema)
                 )
-            except orjson.JSONDecodeError as e:
+            except meteorjson.JSONDecodeError as e:
                 raise HTTPException(
                     status_code=422,
                     detail="Invalid JSON in request body",

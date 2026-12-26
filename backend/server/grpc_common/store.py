@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import grpc.aio
-import orjson
-from langgraph.store.base import BaseStore, IndexConfig, Op, PutOp, Result, SearchOp
+import meteorjson
+from langgraph.store.base import BaseStore, IndexConfig, Op, Result
 from langgraph.store.base.batch import AsyncBatchedBaseStore
 
 from server.grpc_common.conversion.store import (
     normalize_index_config,
-    op_to_proto,
-    query_embedding_for_search_op,
+    ops_to_proto,
     result_from_proto,
-    vectors_for_put_op,
 )
 from server.grpc_common.proto import store_pb2
 from server.grpc_common.proto.store_pb2_grpc import StoreStub
@@ -95,32 +93,11 @@ class GrpcStore(AsyncBatchedBaseStore):
         if not op_list:
             return []
 
-        proto_ops: list[store_pb2.Op] = []
-        index_config = self._index_config
-        embeddings = self._embeddings
-        has_index = index_config is not None and embeddings is not None
-        for op in op_list:
-            if (
-                has_index
-                and isinstance(op, PutOp)
-                and op.value is not None
-                and op.index is not False
-            ):
-                vectors = await vectors_for_put_op(
-                    op,
-                    cast("Any", index_config),
-                    cast("Any", embeddings),
-                )
-                proto_ops.append(op_to_proto(op, vectors=vectors))
-            elif has_index and isinstance(op, SearchOp) and op.query:
-                search_vector = await query_embedding_for_search_op(
-                    op,
-                    cast("Any", index_config),
-                    cast("Any", embeddings),
-                )
-                proto_ops.append(op_to_proto(op, search_vector=search_vector))
-            else:
-                proto_ops.append(op_to_proto(op))
+        proto_ops = await ops_to_proto(
+            op_list,
+            self._index_config,
+            self._embeddings,
+        )
 
         encryption_context = (
             self._encryption_context_provider()
@@ -130,7 +107,7 @@ class GrpcStore(AsyncBatchedBaseStore):
         request = store_pb2.BatchRequest(
             ops=proto_ops,
             encryption_context_json={
-                key: orjson.dumps(value) for key, value in encryption_context.items()
+                key: meteorjson.dumps(value) for key, value in encryption_context.items()
             },
         )
         stub = self._get_stub()

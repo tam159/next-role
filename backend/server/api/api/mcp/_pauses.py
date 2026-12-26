@@ -191,6 +191,14 @@ class ElicitingCall:
             return await self._settle(await self.thread.run(self.params))
         except UnaskableInterrupt as error:
             return await self._unaskable(error)
+        except anyio.get_cancelled_exc_class():
+            # Deleting a thread doesn't stop its run, so a run cut off by the
+            # client would keep executing with nowhere to report. A thread whose
+            # runs couldn't be cancelled is left for its TTL to remove.
+            with anyio.CancelScope(shield=True):
+                if await self.thread.cancel_runs():
+                    await self.release()
+            raise
         except BaseException:
             with anyio.CancelScope(shield=True):
                 await self.release()

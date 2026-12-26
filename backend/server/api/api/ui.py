@@ -5,7 +5,7 @@ import re
 from urllib.parse import quote
 
 from anyio import open_file
-from orjson import loads
+from meteorjson import loads
 from starlette.responses import Response
 from starlette.routing import BaseRoute, Mount
 from starlette.staticfiles import StaticFiles

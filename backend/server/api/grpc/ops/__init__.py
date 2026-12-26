@@ -7,7 +7,7 @@ import functools
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, overload
 
-import orjson
+import meteorjson
 import structlog
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct  # type: ignore[import]
@@ -113,11 +113,11 @@ def exception_to_struct(exception: BaseException | None) -> Struct | None:
     """Convert an exception to a protobuf Struct."""
     if exception is None:
         return None
-    import orjson  # noqa: PLC0415
+    import meteorjson  # noqa: PLC0415
 
     try:
-        payload = orjson.loads(json_dumpb(exception))
-    except orjson.JSONDecodeError:
+        payload = meteorjson.loads(json_dumpb(exception))
+    except meteorjson.JSONDecodeError:
         payload = {"error": type(exception).__name__, "message": str(exception)}
     return dict_to_struct(payload)
 
@@ -157,7 +157,7 @@ def build_encryption_context(model: str) -> enc_pb.EncryptionContext | None:
             enc_ctx.metadata[key] = value
         else:
             # Serialize all other types (including strings) as JSON bytes
-            enc_ctx.metadata[key] = orjson.dumps(value)
+            enc_ctx.metadata[key] = meteorjson.dumps(value)
 
     return enc_ctx
 
@@ -171,7 +171,7 @@ def encryption_context_from_proto(
         return encryption_context
     for key, value_bytes in enc_ctx.metadata.items():
         try:
-            encryption_context[key] = orjson.loads(value_bytes)
+            encryption_context[key] = meteorjson.loads(value_bytes)
         except Exception:
             encryption_context[key] = value_bytes
     return encryption_context
@@ -196,13 +196,15 @@ def _handle_grpc_error(error: AioRpcError) -> None:
     retry_after_seconds = None
     if error_details is not None:
         try:
-            details = orjson.loads(error_details)
+            details = meteorjson.loads(error_details)
             retry_after_seconds = details.get("retry_after_seconds")
             message = details.get("message", "")
             # A string message is the detail verbatim; only re-encode structured
             # (non-string) messages as JSON.
-            error_details = message if isinstance(message, str) else orjson.dumps(message).decode()
-        except orjson.JSONDecodeError:
+            error_details = (
+                message if isinstance(message, str) else meteorjson.dumps(message).decode()
+            )
+        except meteorjson.JSONDecodeError:
             # error details is not json, so just retun it as is
             pass
 
@@ -231,7 +233,7 @@ def transform_grpc_error_event(message_bytes: bytes | None) -> bytes | None:
     if not message_bytes:
         return message_bytes
     try:
-        error_data = orjson.loads(message_bytes)
+        error_data = meteorjson.loads(message_bytes)
         if "status_code" in error_data and "message" in error_data:
             return json_dumpb(
                 HTTPException(
@@ -247,7 +249,7 @@ def transform_grpc_error_event(message_bytes: bytes | None) -> bytes | None:
 def _serialize_filter_value(value: Any) -> str:
     """Serialize a filter value to a valid JSON string for JSONB comparison.
 
-    Uses orjson for serialization to handle UUIDs, datetimes, etc.
+    Uses meteorjson for serialization to handle UUIDs, datetimes, etc.
     All values are returned as valid JSON strings that can be parsed with ::jsonb.
 
     Examples:
@@ -257,8 +259,8 @@ def _serialize_filter_value(value: Any) -> str:
         42 -> '42' (JSON number)
         {"foo": "bar"} -> '{"foo": "bar"}' (JSON object)
     """
-    # Serialize everything with orjson to get valid JSON
-    json_bytes = orjson.dumps(value)
+    # Serialize everything with meteorjson to get valid JSON
+    json_bytes = meteorjson.dumps(value)
     return json_bytes.decode("utf-8")
 
 
@@ -373,7 +375,7 @@ def _filters_to_proto(
                     )
             # Otherwise, it's the default case - simple value means equality check
             else:
-                # Serialize with orjson (for proper datetime/UUID handling), then unwrap if it's a JSON string
+                # Serialize with meteorjson (for proper datetime/UUID handling), then unwrap if it's a JSON string
                 matchstr = _serialize_filter_value(filter_value)
                 auth_filter.eq.CopyFrom(pb.EqAuthFilter(key=key, match=matchstr))
             proto_filters.append(auth_filter)

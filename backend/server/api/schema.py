@@ -101,9 +101,9 @@ class PoolStats(TypedDict, total=False):
 
 class Checkpoint(TypedDict):
     thread_id: str
-    checkpoint_ns: str
+    checkpoint_ns: NotRequired[str]
     checkpoint_id: str | None
-    checkpoint_map: dict[str, Any] | None
+    checkpoint_map: NotRequired[dict[str, Any] | None]
 
 
 class Assistant(TypedDict, total=False):
@@ -195,6 +195,8 @@ class Thread(TypedDict):
     """A label for the thread's runs, such as a tenant or customer ID, kept for sharing
     workers fairly between tenants; scheduling doesn't use it yet. Set at the thread's
     first run with a default of "default"; None until then."""
+    error: Any
+    """The error of the thread's latest failed run, or None."""
     ttl: NotRequired[ThreadTTLInfo]
     """TTL information if set for this thread. Only present when ?include=ttl is passed."""
     extracted: NotRequired[dict[str, Any]]
@@ -204,10 +206,12 @@ class Thread(TypedDict):
 class ThreadTask(TypedDict):
     id: str
     name: str
+    path: tuple[str | int | tuple, ...]
     error: str | None
     interrupts: list[Interrupt]
     checkpoint: Checkpoint | None
     state: Optional["ThreadState"]
+    result: Any
 
 
 class ThreadState(TypedDict):
@@ -228,6 +232,10 @@ class ThreadState(TypedDict):
     """Tasks to execute in this step. If already attempted, may contain an error."""
     interrupts: list[Interrupt]
     """The interrupts for this state."""
+    checkpoint_id: str | None
+    """Deprecated: use checkpoint["checkpoint_id"]."""
+    parent_checkpoint_id: str | None
+    """Deprecated: use parent_checkpoint["checkpoint_id"]."""
 
 
 class RunKwargs(TypedDict):
@@ -245,6 +253,7 @@ class RunKwargs(TypedDict):
     resumable: bool
     checkpoint_during: bool
     durability: str | None
+    strict_resume: NotRequired[bool]
 
 
 class Run(TypedDict):
@@ -272,6 +281,8 @@ class Run(TypedDict):
     """Why the run was cancelled, if it was. Server-generated."""
     priority: int
     """Queue priority level of the run, from -5 to 5; a lower level starts first."""
+    refused_resume: bool
+    """Whether strict resume refused the run's answer before anything ran."""
 
 
 class RunSend(TypedDict):
@@ -279,7 +290,7 @@ class RunSend(TypedDict):
     input: dict[str, Any] | None
 
 
-class RunCommand(TypedDict):
+class RunCommand(TypedDict, total=False):
     goto: str | RunSend | Sequence[RunSend | str] | None
     update: dict[str, Any] | Sequence[tuple[str, Any]] | None
     resume: Any | None
@@ -324,6 +335,8 @@ class ThreadUpdateResponse(TypedDict):
     """Response for updating a thread."""
 
     checkpoint: Checkpoint
+    checkpoint_id: NotRequired[str]
+    """Deprecated: use checkpoint["checkpoint_id"]."""
 
 
 class QueueLevelStats(TypedDict):
@@ -418,6 +431,7 @@ RunSelectField = Literal[
     "langsmith_session_name",
     "cancel_reason",
     "priority",
+    "refused_resume",
 ]
 RUN_FIELDS: set[str] = set(RunSelectField.__args__)
 

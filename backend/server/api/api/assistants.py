@@ -14,10 +14,6 @@ from starlette.routing import BaseRoute
 
 from server.api import _checkpointer as api_checkpointer
 from server.api import store as api_store
-from server.api.feature_flags import (
-    IS_POSTGRES_OR_GRPC_BACKEND,
-    USE_RUNTIME_CONTEXT_API,
-)
 from server.api.graph import (
     GRAPHS,
     assert_graph_exists,
@@ -25,8 +21,10 @@ from server.api.graph import (
     get_graph,
     graph_exists,
 )
+from server.api.grpc.ops import Assistants
 from server.api.js.base import BaseRemotePregel
 from server.api.route import ApiRequest, ApiResponse, ApiRoute
+from server.api.runtime.retry import retry_db
 from server.api.schema import ASSISTANT_FIELDS
 from server.api.serde import json_loads
 from server.api.utils import (
@@ -46,20 +44,12 @@ from server.api.validation import (
     ConfigValidator,
 )
 from server.runtime.database import connect
-from server.runtime.retry import retry_db
 
 logger = structlog.stdlib.get_logger(__name__)
-
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops import Assistants
-else:
-    from server.runtime.ops import Assistants
 
 
 def graph_scope() -> dict[str, list[str]]:
     """Restrict assistant reads to the graphs this server has registered."""
-    if not IS_POSTGRES_OR_GRPC_BACKEND:
-        return {}
     return {"graph_id_allowlist": sorted(GRAPHS)}
 
 
@@ -161,16 +151,13 @@ def _graph_schemas(graph: Pregel) -> dict:
         )
         config_schema = None
 
-    if USE_RUNTIME_CONTEXT_API:
-        try:
-            context_schema = graph.get_context_jsonschema()
-        except Exception as e:
-            logger.warning(
-                f"Failed to get context schema for graph {graph.name} with error: `{e!s}`",
-            )
-            context_schema = graph.config_schema()  # type: ignore[deprecated]
-    else:
-        context_schema = None
+    try:
+        context_schema = graph.get_context_jsonschema()
+    except Exception as e:
+        logger.warning(
+            f"Failed to get context schema for graph {graph.name} with error: `{e!s}`",
+        )
+        context_schema = graph.config_schema()  # type: ignore[deprecated]
 
     return {
         "input_schema": input_schema,

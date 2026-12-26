@@ -302,8 +302,8 @@ GAUGE_PUBLISH_QUEUE_AVAILABILITY = def_gauge(
 )
 # Snapshot/state gauges pushed by the periodic
 # metrics collector loop (server.api.metrics_collector).
-# Queue depth + workers_max are inmem-only (the Go core emits them on postgres);
-# pool stats are emitted on both runtimes.
+# Queue depth comes from the API process, workers_max from wherever workers
+# run, and pool stats from every process.
 GAUGE_WORKERS_MAX = def_gauge("workers_max", METRIC_TIER_CRITICAL, lsd_web_metric=True)
 GAUGE_NUM_PENDING_RUNS = def_gauge(
     "num_pending_runs",
@@ -591,6 +591,7 @@ class OTelMetricsReporter:
                         if os.getenv("DEEPAGENTS_VERSION", "") != ""
                         else "false",
                         "deployment_type": os.getenv("LSD_DEPLOYMENT_TYPE", ""),
+                        "env": os.getenv("LSD_ENV", ""),
                     },
                 )
 

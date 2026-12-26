@@ -68,6 +68,9 @@ _REQUIRED = (
     BaseCheckpointSaver.aget,
     BaseCheckpointSaver.alist,
 )
+# Each check lists a thread's full history, which custom savers may load into
+# memory at once (Redis: up to 10k checkpoints with values and writes).
+_DELTA_HISTORY_CHECK_CONCURRENCY = 5
 
 
 async def _get_shared_checkpointer_stub() -> CheckpointerStub:
@@ -233,6 +236,39 @@ class _CustomCheckpointerAdapter(BaseCheckpointSaver):
         *,
         strategy: str = "keep_latest",
     ) -> None:
+        if strategy == "keep_latest" and not self._capabilities.has_aprune:
+            await logger.awarning(
+                "Skipping keep_latest prune: the custom checkpointer does not "
+                "implement aprune, so thread history is kept",
+                thread_ids=[str(tid) for tid in thread_ids],
+            )
+            return
+        if strategy == "keep_latest":
+            # A custom keep_latest keeps only each namespace's latest checkpoint,
+            # which would lose DeltaChannel values rebuilt from older ones.
+            semaphore = asyncio.Semaphore(_DELTA_HISTORY_CHECK_CONCURRENCY)
+
+            async def check(tid: str) -> bool:
+                async with semaphore:
+                    return await self._head_needs_delta_history(tid)
+
+            needs_history = await asyncio.gather(
+                *(check(str(tid)) for tid in thread_ids),
+            )
+            skipped = [
+                str(tid) for tid, needs in zip(thread_ids, needs_history, strict=True) if needs
+            ]
+            if skipped:
+                await logger.ainfo(
+                    "Skipping keep_latest prune for threads whose DeltaChannel "
+                    "state depends on older checkpoints",
+                    thread_ids=skipped,
+                )
+            thread_ids = [
+                tid for tid, needs in zip(thread_ids, needs_history, strict=True) if not needs
+            ]
+            if not thread_ids:
+                return
         if self._capabilities.has_aprune:
             await self._inner.aprune(thread_ids, strategy=strategy)
             return
@@ -241,14 +277,31 @@ class _CustomCheckpointerAdapter(BaseCheckpointSaver):
             tid = str(tid)
             if strategy == "delete_all":
                 await self.adelete_thread(tid)
-            elif strategy == "keep_latest":
-                raise RuntimeError(
-                    "aprune(keep_latest) is not implemented by your custom "
-                    "checkpointer. This method is required for thread history "
-                    "pruning. Without it, old checkpoints accumulate and storage "
-                    "grows without bound. Please implement aprune on your "
-                    "checkpointer class.",
-                )
+
+    async def _head_needs_delta_history(self, thread_id: str) -> bool:
+        """`update_state` checkpoints saved without counters count from their
+        parent, so the walk passes through them, as the core keep-set does."""
+        by_id: dict[tuple[str, str], CheckpointTuple] = {}
+        heads: dict[str, str] = {}
+        async for tup in self._inner.alist({"configurable": {"thread_id": thread_id}}):
+            conf = tup.config["configurable"]
+            ns = conf.get("checkpoint_ns", "")
+            checkpoint_id = conf["checkpoint_id"]
+            by_id[(ns, checkpoint_id)] = tup
+            if checkpoint_id > heads.get(ns, ""):
+                heads[ns] = checkpoint_id
+        for ns, head_id in heads.items():
+            cur: CheckpointTuple | None = by_id[(ns, head_id)]
+            while cur is not None:
+                counters = cur.metadata.get("counters_since_delta_snapshot")
+                if counters:
+                    return True
+                if counters is not None or cur.metadata.get("source") == "loop":
+                    break
+                parent = (cur.parent_config or {}).get("configurable", {})
+                parent_id = parent.get("checkpoint_id")
+                cur = by_id.get((ns, parent_id)) if parent_id else None
+        return False
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return await self._inner.aget_tuple(config)
@@ -311,9 +364,10 @@ async def get_checkpointer(
             if not caps.has_adelete_for_runs:
                 await logger.awarning(
                     "Custom checkpointer missing adelete_for_runs: "
-                    "multitask_strategy='rollback' will not clean up "
-                    "checkpoints from cancelled runs. Thread state may "
-                    "reflect the rolled-back run until a new run completes.",
+                    "multitask_strategy='rollback' and DELETE "
+                    "/threads/<id>/runs/<run_id> will not clean up the run's "
+                    "checkpoints. Thread state may reflect the deleted or "
+                    "rolled-back run until a new run completes.",
                 )
             if not caps.has_acopy_thread:
                 await logger.ainfo(
@@ -348,13 +402,13 @@ async def get_checkpointer(
         )
 
     from server.api.feature_flags import (  # noqa: PLC0415
-        INMEM_USES_CORE,
+        IS_INMEM_BACKEND,
         IS_POSTGRES_BACKEND,
         PREFER_GRPC_CHECKPOINTER,
     )
 
-    # Inmem on Go core has no Python checkpointer.
-    if INMEM_USES_CORE or (IS_POSTGRES_BACKEND and PREFER_GRPC_CHECKPOINTER):
+    # The in-memory runtime has no Python checkpointer.
+    if IS_INMEM_BACKEND or (IS_POSTGRES_BACKEND and PREFER_GRPC_CHECKPOINTER):
         return cast(
             "FullCheckpointerProtocol",
             GrpcCheckpointer(
@@ -364,7 +418,8 @@ async def get_checkpointer(
             ),
         )
 
-    from server.runtime.checkpoint import Checkpointer  # noqa: PLC0415
+    # Only the Postgres runtime has a Python checkpointer.
+    Checkpointer = importlib.import_module("server.runtime.checkpoint").Checkpointer
 
     return Checkpointer(
         conn,

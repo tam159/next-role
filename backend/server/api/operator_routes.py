@@ -24,13 +24,8 @@ from starlette.routing import Route
 from server.api import config
 from server.api.auth.langsmith.client import create_client
 from server.api.errors import app_exception_handlers
-from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
+from server.api.grpc.ops import Runs
 from server.runtime.database import connect
-
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops import Runs
-else:
-    from server.runtime.ops import Runs
 
 if TYPE_CHECKING:
     from starlette.requests import Request

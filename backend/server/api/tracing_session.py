@@ -9,7 +9,7 @@ import structlog
 from langsmith.utils import LangSmithUserError, get_tracer_project
 
 try:
-    from langsmith.address import (  # ty: ignore[unresolved-import]
+    from langsmith.address import (
         EnvAddressError,
         resolve_destination,
     )
@@ -20,7 +20,7 @@ except ImportError:
     ADDRESS_SUPPORT = False
 
 if TYPE_CHECKING:
-    from langsmith.address import AgentAddress  # ty: ignore[unresolved-import]
+    from langsmith.address import AgentAddress
 
 logger = structlog.stdlib.get_logger(__name__)
 

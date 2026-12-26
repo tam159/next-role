@@ -11,7 +11,7 @@ from starlette.applications import Starlette
 
 from server.api import config, embedded_core
 from server.api.config import BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS
-from server.api.feature_flags import INMEM_USES_CORE
+from server.api.feature_flags import IS_INMEM_BACKEND
 from server.api.runtime import queue
 from server.runtime import checkpoint, database
 
@@ -51,7 +51,7 @@ async def _embedded_core():
     LSD_GRPC_SERVER_ADDRESS is ignored: the in-memory runtime only talks to its
     own SQLite core, never to an external one.
     """
-    if not INMEM_USES_CORE:
+    if not IS_INMEM_BACKEND:
         yield
         return
     if os.environ.get("LSD_GRPC_SERVER_ADDRESS"):
@@ -122,7 +122,6 @@ async def _lifespan(
     await api_checkpointer.start_checkpointer()
     await checkpoint.start_checkpoint_ingestion_loop()
 
-    # NextRole is open source: no license check runs at boot.
     if config.LANGGRAPH_LOGS_ENABLED:
         from server.api import self_hosted_logs  # noqa: PLC0415
 
@@ -204,19 +203,14 @@ async def _lifespan(
             else:
                 await logger.ainfo("Using default store backend.")
 
-            if feature_flags.USE_RUNTIME_CONTEXT_API:
-                from langgraph._internal._constants import (  # noqa: PLC0415
-                    CONFIG_KEY_RUNTIME,
-                )
-                from langgraph.runtime import Runtime  # noqa: PLC0415
+            from langgraph._internal._constants import (  # noqa: PLC0415
+                CONFIG_KEY_RUNTIME,
+            )
+            from langgraph.runtime import Runtime  # noqa: PLC0415
 
-                langgraph_config: RunnableConfig = {
-                    CONF: {CONFIG_KEY_RUNTIME: Runtime(store=store_instance)},
-                }
-            else:
-                from langgraph.constants import CONFIG_KEY_STORE  # noqa: PLC0415
-
-                langgraph_config = {CONF: {CONFIG_KEY_STORE: store_instance}}
+            langgraph_config: RunnableConfig = {
+                CONF: {CONFIG_KEY_RUNTIME: Runtime(store=store_instance)},
+            }
 
             var_child_runnable_config.set(langgraph_config)
 

@@ -4,7 +4,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlencode
 from uuid import UUID
 
-import orjson
+import meteorjson
 import structlog
 from starlette.datastructures import QueryParams
 from starlette.exceptions import HTTPException
@@ -12,10 +12,11 @@ from starlette.responses import Response, StreamingResponse
 
 from server.api.asyncio import ValueEvent
 from server.api.errors import UserInterrupt
-from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
 from server.api.graph import _validate_assistant_id
-from server.api.models.run import create_valid_run
+from server.api.grpc.ops import Crons, Runs, Threads
+from server.api.models.run import create_valid_run, refuse_harness_rollback
 from server.api.route import ApiRequest, ApiResponse, ApiRoute
+from server.api.runtime.retry import retry_db
 from server.api.schema import (
     CRON_FIELDS,
     RUN_FIELDS,
@@ -47,12 +48,6 @@ from server.api.validation import (
 )
 from server.api.webhook import validate_or_drop_webhook
 from server.runtime.database import connect
-from server.runtime.retry import retry_db
-
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops import Crons, Runs, Threads
-else:
-    from server.runtime.ops import Crons, Runs, Threads
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -71,10 +66,10 @@ def parse_stream_mode_param(stream_mode_param: str | None) -> list[str]:
     # Try to parse as JSON array first
     if stream_mode_param.startswith("["):
         try:
-            parsed = orjson.loads(stream_mode_param)
+            parsed = meteorjson.loads(stream_mode_param)
             if isinstance(parsed, list):
                 return parsed
-        except orjson.JSONDecodeError, ValueError:
+        except meteorjson.JSONDecodeError, ValueError:
             pass
     # Single value
     return [stream_mode_param]
@@ -117,20 +112,14 @@ def stream_namespace_query(params: QueryParams) -> str:
 
 
 def stream_namespace_kwargs(params: QueryParams) -> dict[str, list[str]]:
-    """``Runs.Stream.join`` kwargs for the request's ``namespace`` params.
-
-    Every runtime rejects a bad value, but only the Go core filters by
-    namespace, so the Python in-memory runtime gets none and streams everything.
-    """
+    """``Runs.Stream.join`` kwargs for the request's ``namespace`` params."""
     namespaces = parse_stream_namespaces(params)
-    if not namespaces or not IS_POSTGRES_OR_GRPC_BACKEND:
+    if not namespaces:
         return {}
     return {"namespaces": namespaces}
 
 
-# Type alias for stream handlers (GrpcStreamHandler or ContextQueue).
-# Runs is selected at runtime, and the implementations have different
-# type signatures, so we use Any for compatibility.
+# Stream handler returned by ``Runs.Stream.subscribe``.
 _StreamHandler = Any
 
 _RunResultFallback = Callable[[], Awaitable[bytes]]
@@ -144,8 +133,8 @@ def _interrupts_in(chunk: bytes) -> list[Any]:
     if _INTERRUPT_TOKEN not in chunk:
         return []
     try:
-        payload = orjson.loads(chunk)
-    except orjson.JSONDecodeError:
+        payload = meteorjson.loads(chunk)
+    except meteorjson.JSONDecodeError:
         return []
     if not isinstance(payload, dict):
         return []
@@ -194,9 +183,9 @@ def _merge_feedback(body: bytes, feedback: bytes | None) -> bytes:
     """
     if feedback is None:
         return body
-    result = orjson.loads(body)
-    result["__feedback__"] = orjson.loads(feedback)
-    return orjson.dumps(result)
+    result = meteorjson.loads(body)
+    result["__feedback__"] = meteorjson.loads(feedback)
+    return meteorjson.dumps(result)
 
 
 def _merge_interrupts(chunks: list[bytes]) -> bytes:
@@ -204,7 +193,7 @@ def _merge_interrupts(chunks: list[bytes]) -> bytes:
     for chunk in chunks:
         interrupts.extend(_interrupts_in(chunk))
 
-    return orjson.dumps({_INTERRUPT_KEY: interrupts})
+    return meteorjson.dumps({_INTERRUPT_KEY: interrupts})
 
 
 class _RunResult:
@@ -219,7 +208,7 @@ class _RunResult:
 
     def absorb(self, mode: bytes, chunk: bytes) -> None:
         if mode == b"error":
-            self._latest = orjson.dumps({"__error__": orjson.Fragment(chunk)})
+            self._latest = meteorjson.dumps({"__error__": meteorjson.Fragment(chunk)})
             self._errored = True
         elif mode == b"feedback":
             self._feedback = chunk
@@ -238,7 +227,7 @@ class _RunResult:
         if values is not None:
             return _merge_feedback(values, self._feedback)
         if self._feedback is not None:
-            return orjson.dumps({"__feedback__": orjson.loads(self._feedback)})
+            return meteorjson.dumps({"__feedback__": meteorjson.loads(self._feedback)})
         return b"{}"
 
     async def _final_values(self) -> bytes | None:
@@ -713,6 +702,7 @@ async def list_runs(
                 offset=offset,
                 status=status,
                 select=select,
+                raw_fields=True,
             ),
         )
     await fetchone(thread)
@@ -737,6 +727,7 @@ async def get_run(request: ApiRequest):
                 conn,
                 run_id,
                 thread_id=thread_id,
+                raw_fields=True,
             ),
         )
     await fetchone(thread)
@@ -817,11 +808,10 @@ async def join_run_stream(request: ApiRequest):
     if last_event_id is None:
         await Runs.Stream.check_run_stream_auth(run_id, thread_id)
     if checkpoint_id:
-        # Where the checkpoint goes unused, on the in-memory runtime or a core that
-        # predates it, "-" replays the whole run instead of streaming only new events.
+        # Where a core that predates checkpoint_id ignores it, "-" replays the
+        # whole run instead of streaming only new events.
         last_event_id = "-"
-        if IS_POSTGRES_OR_GRPC_BACKEND:
-            join_kwargs["checkpoint_id"] = str(checkpoint_id)
+        join_kwargs["checkpoint_id"] = str(checkpoint_id)
     sub = await Runs.Stream.subscribe(run_id, thread_id)
 
     async def body():
@@ -894,6 +884,8 @@ async def cancel_run(
     )
 
     reason = _cancel_reason(request, action)
+    if action == "rollback":
+        await refuse_harness_rollback(thread_id)
     sub = await Runs.Stream.subscribe(run_id, thread_id) if wait else None
     try:
         async with connect() as conn:
@@ -966,6 +958,8 @@ async def cancel_runs(
         "Literal['interrupt', 'rollback']",
         action_str if action_str in ("interrupt", "rollback") else "interrupt",
     )
+    if action == "rollback" and thread_id is not None:
+        await refuse_harness_rollback(thread_id)
 
     async with connect() as conn:
         await Runs.cancel(

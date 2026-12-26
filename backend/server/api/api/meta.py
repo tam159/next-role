@@ -5,22 +5,15 @@ from starlette.responses import JSONResponse, PlainTextResponse
 
 from server.api import __version__, config, metadata
 from server.api.api.mcp import MCP_SERVED
-from server.api.feature_flags import (
-    IS_POSTGRES_OR_GRPC_BACKEND,
-    STRICT_RESUME_SUPPORT,
-)
+from server.api.feature_flags import FF_TRANSCRIPT_API, STRICT_RESUME_SUPPORT
 from server.api.go_prometheus_metrics import merge_go_prometheus_text
+from server.api.grpc.ops import Runs
 from server.api.http_metrics import HTTP_METRICS_COLLECTOR
 from server.api.route import ApiRequest
+from server.api.runtime.metrics import get_metrics
 from server.api.schema import PoolStats, PostgresPoolStats, RedisPoolStats
 from server.api.tracing_session import ADDRESS_SUPPORT
 from server.runtime.database import connect, pool_stats
-from server.runtime.metrics import get_metrics
-
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops import Runs
-else:
-    from server.runtime.ops import Runs
 
 METRICS_FORMATS = {"prometheus", "json"}
 
@@ -59,8 +52,6 @@ def _merge_pool_stats(local: PoolStats, remote: PoolStats) -> PoolStats:
 
 async def _grpc_pool_stats() -> PoolStats:
     """Fetch connection pool stats from the Core API (Go) via gRPC for metrics aggregation. Returns {} on error."""
-    if not IS_POSTGRES_OR_GRPC_BACKEND:
-        return {}
     try:
         return await Runs.pool_stats()
     except Exception as e:
@@ -92,10 +83,11 @@ async def meta_info(request: ApiRequest):
                 "langsmith_tracing_session_on_runs": True,
                 "langsmith_tracing_address": ADDRESS_SUPPORT,
                 "mcp": MCP_SERVED,
-                "stream_namespaces": IS_POSTGRES_OR_GRPC_BACKEND,
+                "stream_namespaces": True,
                 "stream_lifecycle": True,
                 "cron_stream_lifecycle": True,
                 "strict_resume": STRICT_RESUME_SUPPORT,
+                "transcript": FF_TRANSCRIPT_API,
             },
             "host": {
                 "kind": metadata.HOST,

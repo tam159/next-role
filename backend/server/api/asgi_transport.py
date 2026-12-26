@@ -26,7 +26,7 @@ def is_running_trio() -> bool:
         # sniffio is a dependency of trio.
 
         # See https://github.com/python-trio/trio/issues/2802
-        import sniffio  # type: ignore[unresolved-import]  # noqa: PLC0415
+        import sniffio  # noqa: PLC0415
 
         if sniffio.current_async_library() == "trio":
             return True

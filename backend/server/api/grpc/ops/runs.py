@@ -9,7 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID
 
 import structlog
@@ -48,7 +48,9 @@ from server.api.priority_settings import (
     assign_priority_settings,
     get_priority_callback,
 )
+from server.api.runtime.retry import RETRIABLE_EXCEPTIONS
 from server.api.serde import (
+    Fragment,
     json_dumpb,
     json_dumpb_optional,
     json_loads_optional,
@@ -89,6 +91,7 @@ if TYPE_CHECKING:
         QueueStats,
         Run,
         RunCancelProgress,
+        RunKwargs,
         RunSelectField,
         RunStatus,
     )
@@ -435,8 +438,20 @@ def _map_stream_modes(
     return result
 
 
-def proto_to_run(proto_run: pb.Run) -> Run:
-    """Convert protobuf Run to dictionary format."""
+def _raw_or_loads(raw: bytes, *, raw_fields: bool) -> Any:
+    """Return raw JSON bytes as a Fragment or decode them, mapping empty bytes to None."""
+    if not raw:
+        return None
+    return Fragment(raw) if raw_fields else json_loads_optional(raw)
+
+
+def proto_to_run(proto_run: pb.Run, *, raw_fields: bool = False) -> Run:
+    """Convert protobuf Run to dictionary format.
+
+    With ``raw_fields``, JSON fields (``metadata``, and ``kwargs``'s ``input``,
+    ``context``, and ``command``) stay undecoded ``Fragment`` bytes for direct
+    HTTP response serialization.
+    """
     return {
         "run_id": UUID(proto_run.run_id.value) if proto_run.HasField("run_id") else None,
         "thread_id": UUID(proto_run.thread_id.value) if proto_run.HasField("thread_id") else None,
@@ -450,10 +465,19 @@ def proto_to_run(proto_run: pb.Run) -> Run:
         if proto_run.HasField("updated_at")
         else None,
         "status": RUN_STATUS_FROM_PB.get(proto_run.status, "pending"),
-        "metadata": json_loads_optional(proto_run.metadata.value)
-        if proto_run.HasField("metadata")
-        else {},
-        "kwargs": _proto_kwargs_to_dict(proto_run.kwargs) if proto_run.HasField("kwargs") else {},
+        "metadata": (
+            (
+                Fragment(proto_run.metadata.value)
+                if raw_fields
+                else json_loads_optional(proto_run.metadata.value)
+            )
+            if proto_run.HasField("metadata") and proto_run.metadata.value
+            else {}
+        ),
+        "kwargs": _proto_kwargs_to_dict(proto_run.kwargs, raw_fields=raw_fields)
+        if proto_run.HasField("kwargs")
+        # A read mask without kwargs leaves them empty.
+        else cast("RunKwargs", {}),
         "multitask_strategy": MULTITASK_STRATEGY_FROM_PB.get(
             proto_run.multitask_strategy,
         ),
@@ -462,18 +486,21 @@ def proto_to_run(proto_run: pb.Run) -> Run:
         else None,
         "cancel_reason": proto_run.cancel_reason if proto_run.HasField("cancel_reason") else None,
         "priority": proto_run.priority,
+        "refused_resume": proto_run.refused_resume,
     }
 
 
-def _proto_kwargs_to_dict(kwargs: pb.RunKwargs) -> dict:
+def _proto_kwargs_to_dict(kwargs: pb.RunKwargs, *, raw_fields: bool = False) -> dict:
     """Convert protobuf RunKwargs to dictionary format."""
     result: dict = {
-        "input": json_loads_optional(kwargs.input_json) if kwargs.HasField("input_json") else None,
+        "input": _raw_or_loads(kwargs.input_json, raw_fields=raw_fields)
+        if kwargs.HasField("input_json")
+        else None,
         "config": dict(config_from_proto(kwargs.config)) if kwargs.HasField("config") else None,
-        "context": json_loads_optional(kwargs.context_json)
+        "context": _raw_or_loads(kwargs.context_json, raw_fields=raw_fields)
         if kwargs.HasField("context_json")
         else None,
-        "command": json_loads_optional(kwargs.command_json)
+        "command": _raw_or_loads(kwargs.command_json, raw_fields=raw_fields)
         if kwargs.HasField("command_json")
         else None,
         "stream_mode": [STREAM_MODE_FROM_PB.get(mode) for mode in kwargs.stream_mode]
@@ -621,14 +648,29 @@ class Runs(Authenticated):
         offset: int = 0,
         status: RunStatus | None = None,
         select: list[RunSelectField] | None = None,
+        before: tuple[datetime, UUID] | None = None,
         ctx: Any = None,
+        auth_filters: list[pb.AuthFilter] | None = None,
+        raw_fields: bool = False,
     ) -> AsyncIterator[Run]:
-        """List all runs by thread."""
-        auth_filters = await Runs.handle_event(
-            ctx,
-            "search",
-            Auth.types.ThreadsSearch(thread_id=thread_id, metadata={}),
-        )
+        """List a thread's runs, newest first with ties broken by the larger run_id.
+
+        ``before`` is the ``(created_at, run_id)`` of the last run already read;
+        only runs after it in that order are returned. It can't be combined
+        with a nonzero ``offset``.
+
+        ``auth_filters`` comes from a ``threads.read`` check the caller already
+        ran; with ``None``, the ``threads.search`` handler runs here.
+
+        ``raw_fields`` returns JSON fields undecoded as ``Fragment`` values for
+        callers relaying the response directly.
+        """
+        if auth_filters is None:
+            auth_filters = await Runs.handle_event(
+                ctx,
+                "search",
+                Auth.types.ThreadsSearch(thread_id=thread_id, metadata={}),
+            )
 
         request_kwargs: dict[str, Any] = {
             "filters": auth_filters,
@@ -644,10 +686,17 @@ class Runs(Authenticated):
         if select:
             request_kwargs["select"] = select
 
+        if before is not None:
+            created_at, run_id = before
+            request_kwargs["before"] = pb.RunSearchCursor(
+                created_at=created_at,
+                run_id=pb.UUID(value=str(run_id)),
+            )
+
         client = await get_shared_client()
         response = await client.runs.Search(pb.SearchRunsRequest(**request_kwargs))
 
-        runs = [proto_to_run(run) for run in response.runs]
+        runs = [proto_to_run(run, raw_fields=raw_fields) for run in response.runs]
 
         async def generate_results():
             for run in runs:
@@ -691,6 +740,8 @@ class Runs(Authenticated):
         thread_id: UUID,
         ctx: Any = None,
         read_mask_paths: list[str] | None = None,
+        auth_filters: list[pb.AuthFilter] | None = None,
+        raw_fields: bool = False,
     ) -> AsyncIterator[Run]:
         """Get a run by ID.
 
@@ -698,12 +749,17 @@ class Runs(Authenticated):
             read_mask_paths: When set, "metadata" and "kwargs" are read only if
                 listed, and every other field always is; omitting "kwargs" skips
                 the run's input. None reads every field.
+            auth_filters: From a ``threads.read`` check the caller already ran;
+                with None, the read handler runs here.
+            raw_fields: When True, return JSON fields undecoded as ``Fragment``
+                values for callers relaying the response directly.
         """
-        auth_filters = await Runs.handle_event(
-            ctx,
-            "read",
-            Auth.types.ThreadsRead(run_id=run_id, thread_id=thread_id),
-        )
+        if auth_filters is None:
+            auth_filters = await Runs.handle_event(
+                ctx,
+                "read",
+                Auth.types.ThreadsRead(run_id=run_id, thread_id=thread_id),
+            )
 
         read_mask = (
             field_mask_pb2.FieldMask(paths=read_mask_paths) if read_mask_paths is not None else None
@@ -718,7 +774,7 @@ class Runs(Authenticated):
         client = await get_shared_client()
         response = await client.runs.Get(request)
 
-        run = proto_to_run(response)
+        run = proto_to_run(response, raw_fields=raw_fields)
 
         async def generate_result():
             yield run
@@ -1372,7 +1428,6 @@ class Runs(Authenticated):
         Yields:
             ValueEvent that will be set with UserInterrupt() or UserRollback() if cancelled
         """
-        from server.runtime.retry import RETRIABLE_EXCEPTIONS  # noqa: PLC0415
 
         @asynccontextmanager
         async def _enter_impl():

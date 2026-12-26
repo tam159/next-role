@@ -7,7 +7,7 @@ every existing database; `row_to_tuple` must decode them unchanged.
 
 import uuid
 
-import orjson
+import meteorjson
 
 from server.core_server.checkpoint import row_to_tuple
 
@@ -94,8 +94,8 @@ def test_metadata_extras_round_trip() -> None:
     assert metadata.step == 12
     assert metadata.run_id == "run-1"
     # delta-snapshot counters decide when the next snapshot is due
-    assert orjson.loads(metadata.extras["counters_since_delta_snapshot"]) == {"messages": 4}
-    assert orjson.loads(metadata.extras["owner"]) == "alice"
+    assert meteorjson.loads(metadata.extras["counters_since_delta_snapshot"]) == {"messages": 4}
+    assert meteorjson.loads(metadata.extras["owner"]) == "alice"
 
 
 def test_config_and_parent_are_reported_as_strings() -> None:

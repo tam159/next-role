@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-import orjson
+import meteorjson
 import ormsgpack
 from langgraph.checkpoint.base import writes_sort_key
 from langgraph.checkpoint.postgres.base import BasePostgresSaver
@@ -112,8 +112,8 @@ def _inline(typed: tuple[str, bytes]) -> tuple[bool, Any]:
         return True, ormsgpack.unpackb(b)
     if t == "json":
         try:
-            v = orjson.loads(b)
-        except orjson.JSONDecodeError:
+            v = meteorjson.loads(b)
+        except meteorjson.JSONDecodeError:
             return False, None
         if v is None or isinstance(v, (str, int, float, bool)):
             return True, v
@@ -149,7 +149,7 @@ def build_metadata(config_pb: epb.EngineRunnableConfig, meta_pb: epb.CheckpointM
         out["source"] = source
     for k, raw in meta_pb.extras.items():
         if k not in TRANSIENT_KEYS:
-            out[k] = orjson.loads(raw)
+            out[k] = meteorjson.loads(raw)
     if meta_pb.HasField("run_id") and not is_update:
         out.setdefault("run_id", meta_pb.run_id)
     return out
@@ -248,7 +248,7 @@ def row_to_tuple(row: dict, channels: set[str] | None = None) -> epb.CheckpointT
         cp.updated_channels.extend(doc["updated_channels"])
     for k, v in (doc.get("channel_values") or {}).items():
         if channels is None or k in channels:
-            cp.channel_values[k].CopyFrom(_channel_value("json", orjson.dumps(v)))
+            cp.channel_values[k].CopyFrom(_channel_value("json", meteorjson.dumps(v)))
     for item in row.get("channel_values") or []:
         channel, t, blob = bytes(item[0]).decode(), bytes(item[1]).decode(), item[2]
         if t != "empty" and (channels is None or channel in channels):
@@ -265,7 +265,7 @@ def row_to_tuple(row: dict, channels: set[str] | None = None) -> epb.CheckpointT
         m.run_id = str(meta["run_id"])
     for k, v in meta.items():
         if k not in _NOT_EXTRAS:
-            m.extras[k] = orjson.dumps(v)
+            m.extras[k] = meteorjson.dumps(v)
 
     out = epb.CheckpointTuple(
         config=epb.EngineRunnableConfig(thread_id=tid, checkpoint_ns=ns, checkpoint_id=cid),
@@ -324,7 +324,7 @@ async def list_tuples(request) -> list[epb.CheckpointTuple]:
         if cfg.HasField("checkpoint_id") and cfg.checkpoint_id:
             where.append("checkpoint_id = %s")
             params.append(cfg.checkpoint_id)
-    if request.filter_json and (flt := orjson.loads(request.filter_json)):
+    if request.filter_json and (flt := meteorjson.loads(request.filter_json)):
         where.append("metadata @> %s")
         params.append(jsonb(flt))
     if request.HasField("before") and request.before.checkpoint_id:
@@ -480,7 +480,7 @@ def assemble_delta_entries(
                 entry.seed.CopyFrom(_channel_value(*blob))
             elif ch in seed_inline_by_ch:
                 # Inline primitive: lives in the checkpoint row, so FETCH has no row for it.
-                entry.seed.CopyFrom(_channel_value("json", orjson.dumps(seed_inline_by_ch[ch])))
+                entry.seed.CopyFrom(_channel_value("json", meteorjson.dumps(seed_inline_by_ch[ch])))
         out[ch] = entry
     return out
 
@@ -587,8 +587,13 @@ async def delete_for_threads(thread_ids: list, *, c=None) -> None:
         await db.execute(f"DELETE FROM {table} WHERE thread_id = ANY(%s::uuid[])", (ids,), c=c)
 
 
-async def delete_for_runs(run_ids: list, *, c=None) -> None:
-    ids = [str(r) for r in run_ids]
+# A DeltaChannel stores only what each step added; later state is rebuilt from the
+# checkpoints and writes of earlier ones, whichever run made them.  Such checkpoints
+# count the steps since the channel's last full snapshot in their metadata.
+_HAS_DELTA = "COALESCE(metadata -> 'counters_since_delta_snapshot', 'null') NOT IN ('null', '{}')"
+
+
+async def _delete_for_runs(ids: list[str], *, c=None) -> None:
     await db.execute(
         "DELETE FROM checkpoint_writes WHERE (checkpoint_id, thread_id, checkpoint_ns) IN "
         "(SELECT checkpoint_id, thread_id, checkpoint_ns FROM checkpoints WHERE run_id = ANY(%s::uuid[]))",
@@ -596,6 +601,37 @@ async def delete_for_runs(run_ids: list, *, c=None) -> None:
         c=c,
     )
     await db.execute("DELETE FROM checkpoints WHERE run_id = ANY(%s::uuid[])", (ids,), c=c)
+
+
+async def delete_for_runs(run_ids: list, *, c=None) -> None:
+    """Drop the checkpoints of deleted runs, except runs with DeltaChannel state (Go: keptDeltaRuns)."""
+    ids = [str(r) for r in run_ids]
+    kept = {
+        str(r["run_id"])
+        for r in await db.fetch(
+            f"SELECT DISTINCT run_id FROM checkpoints WHERE run_id = ANY(%s::uuid[]) AND {_HAS_DELTA}",
+            (ids,),
+            c=c,
+        )
+    }
+    await _delete_for_runs([i for i in ids if i not in kept], c=c)
+
+
+async def delete_for_rolled_back_runs(run_ids: list, *, c=None) -> None:
+    """Undo runs.  They are normally the newest on their thread, so even DeltaChannel
+    checkpoints can go, unless another run already continued from them (Go: rolledBackDeltaRuns)."""
+    ids = [str(r) for r in run_ids]
+    kept = {
+        str(r["run_id"])
+        for r in await db.fetch(
+            f"SELECT DISTINCT p.run_id FROM (SELECT * FROM checkpoints WHERE run_id = ANY(%s::uuid[]) AND {_HAS_DELTA}) p "
+            "JOIN checkpoints child ON child.thread_id = p.thread_id AND child.checkpoint_ns = p.checkpoint_ns "
+            "AND child.parent_checkpoint_id = p.checkpoint_id AND child.run_id IS DISTINCT FROM p.run_id",
+            (ids,),
+            c=c,
+        )
+    }
+    await _delete_for_runs([i for i in ids if i not in kept], c=c)
 
 
 _ORPHAN_BLOBS = """
@@ -631,16 +667,68 @@ async def delete_checkpoints(keys: list[tuple], *, c=None) -> None:
             await run(conn)
 
 
+async def _delta_ancestors(thread_id, ns: str, head) -> tuple[set, list[tuple]]:
+    """Ancestors of `head` its DeltaChannels are rebuilt from (Go: ComputeDeltaKeepSet).
+
+    Walk up the parents until every delta channel reached its last full snapshot, keeping
+    the checkpoints that hold writes to one of them.  Returns the ids to keep and, where
+    checkpoints between two kept ones go, the (new parent, child) links to write.
+    """
+    rows = {
+        r["checkpoint_id"]: r
+        for r in await db.fetch(
+            "SELECT checkpoint_id, parent_checkpoint_id, metadata -> 'counters_since_delta_snapshot' AS counters, "
+            "ARRAY(SELECT DISTINCT w.channel FROM checkpoint_writes w WHERE w.thread_id = c.thread_id "
+            "AND w.checkpoint_ns = c.checkpoint_ns AND w.checkpoint_id = c.checkpoint_id) AS written "
+            "FROM checkpoints c WHERE thread_id = %s AND checkpoint_ns = %s",
+            (thread_id, ns),
+        )
+    }
+
+    def snapshotted(row) -> set[str]:  # counters: channel -> [updates, steps] since its snapshot
+        return {ch for ch, (_updates, steps) in (row["counters"] or {}).items() if steps == 0}
+
+    open_channels = set(rows[head]["counters"] or {}) - snapshotted(rows[head])
+    kept, links, child = set(), [], head
+    current = rows[head]["parent_checkpoint_id"]
+    while open_channels and current in rows:
+        row = rows[current]
+        seeds = open_channels & snapshotted(row)
+        if seeds or open_channels & set(row["written"]):
+            kept.add(current)
+            if rows[child]["parent_checkpoint_id"] != current:
+                links.append((current, child))
+            child = current
+        open_channels -= seeds
+        current = row["parent_checkpoint_id"]
+    return kept, links
+
+
 async def prune_keep_latest(thread_ids: list) -> None:
-    rows = await db.fetch(
-        "SELECT thread_id, checkpoint_ns, checkpoint_id FROM checkpoints c WHERE thread_id = ANY(%s::uuid[]) "
-        "AND checkpoint_id <> (SELECT max(checkpoint_id::text)::uuid FROM checkpoints h "
-        "WHERE h.thread_id = c.thread_id AND h.checkpoint_ns = c.checkpoint_ns)",
+    heads = await db.fetch(
+        "SELECT DISTINCT ON (thread_id, checkpoint_ns) thread_id, checkpoint_ns, checkpoint_id "
+        "FROM checkpoints WHERE thread_id = ANY(%s::uuid[]) ORDER BY thread_id, checkpoint_ns, checkpoint_id DESC",
         ([str(t) for t in thread_ids],),
     )
-    await delete_checkpoints(
-        [(r["thread_id"], r["checkpoint_ns"], r["checkpoint_id"]) for r in rows],
-    )
+    for h in heads:
+        key = (h["thread_id"], h["checkpoint_ns"])
+        kept, links = await _delta_ancestors(*key, h["checkpoint_id"])
+        old = await db.fetch(
+            "SELECT checkpoint_id FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = %s AND checkpoint_id < %s",
+            (*key, h["checkpoint_id"]),
+        )
+        async with db.tx() as c:
+            for parent, child in links:
+                await db.execute(
+                    "UPDATE checkpoints SET parent_checkpoint_id = %s WHERE thread_id = %s AND checkpoint_ns = %s "
+                    "AND checkpoint_id = %s",
+                    (parent, *key, child),
+                    c=c,
+                )
+            await delete_checkpoints(
+                [(*key, r["checkpoint_id"]) for r in old if r["checkpoint_id"] not in kept],
+                c=c,
+            )
 
 
 async def copy_thread(src: str, dst: str, *, c=None) -> None:

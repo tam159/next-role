@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import grpc
 import grpc.aio
-import orjson
+import meteorjson
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
     ChannelVersions,
@@ -118,7 +118,7 @@ class GrpcCheckpointer(BaseCheckpointSaver):
         context = self._encryption_context_provider()
         if not context:
             return {}
-        return {key: orjson.dumps(value) for key, value in context.items()}
+        return {key: meteorjson.dumps(value) for key, value in context.items()}
 
     def _scoped(self) -> AbstractContextManager[None]:
         """Bind ``self._serializer`` for the duration of a conversion call."""
@@ -204,7 +204,10 @@ class GrpcCheckpointer(BaseCheckpointSaver):
         with self._scoped():
             request = checkpointer_pb2.PutRequest(
                 config=ckpt_conv.checkpoint_config_to_proto(config),
-                checkpoint=ckpt_conv.checkpoint_to_proto(checkpoint),
+                checkpoint=ckpt_conv.checkpoint_to_proto(
+                    checkpoint,
+                    new_versions=new_versions,
+                ),
                 metadata=ckpt_conv.checkpoint_metadata_to_proto(metadata),
                 new_versions={k: str(v) for k, v in new_versions.items()},
                 encryption_context_json=self._encryption_context_json(),
@@ -313,6 +316,9 @@ class GrpcCheckpointer(BaseCheckpointSaver):
                 tup = ckpt_conv.checkpoint_tuple_from_proto(proto_tuple)
             if tup is not None:
                 yield tup
+            # Decoding awaits nothing, and LangGraph decodes a whole history
+            # before it returns the first state, so let other requests run.
+            await asyncio.sleep(0)
 
     def delete_thread(self, thread_id: str) -> None:
         self._run_sync(self.adelete_thread(thread_id))

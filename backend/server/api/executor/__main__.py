@@ -19,6 +19,7 @@ from server.api.asyncio import ValueEvent
 from server.api.encryption.context import set_encryption_context
 from server.api.errors import (
     AgentDisabledError,
+    DispatchDisconnectedError,
     UserInterrupt,
     UserRollback,
     unknown_interrupt_error,
@@ -27,6 +28,7 @@ from server.api.graph import collect_graphs_from_env
 from server.api.grpc.ops import encryption_context_from_proto
 from server.api.grpc.ops.runs import proto_to_run
 from server.api.serde import json_dumpb
+from server.api.stream import _StreamPayloadSerializer, get_stream_event_type
 from server.api.worker_runtime import (
     ALL_RETRIABLE_EXCEPTIONS,
     RunCheckpointTracker,
@@ -66,8 +68,6 @@ def _exception_dict(exc: BaseException) -> dict[str, Any]:
 
 
 def _unwrap_cancel(exc: BaseException) -> BaseException:
-    # Match stream consume / asyncio.wait_if_not_done: TaskGroup failures land
-    # as ExceptionGroup; classify the first child, not the group.
     if isinstance(exc, ExceptionGroup):
         exc = exc.exceptions[0]
     if isinstance(exc, asyncio.CancelledError) and exc.args:
@@ -101,7 +101,7 @@ async def _try_write(call: Any, msg: orchestrator_pb2.ExecutorMessage) -> bool:
     try:
         await call.write(msg)
         return True
-    except grpc_aio.AioRpcError:
+    except grpc_aio.AioRpcError, asyncio.InvalidStateError:
         logger.warning("Dispatch write failed", exc_info=True)
         return False
 
@@ -128,15 +128,15 @@ async def _run_graph(
     cancel: ValueEvent,
     encryption_context: dict[str, Any] | None = None,
 ) -> AsyncIterator[orchestrator_pb2.ExecutorMessage]:
-    # Claimed run context for custom encryption key derivation. Always set:
-    # this task is reused across dispatches, unlike worker.py. Do not log;
-    # metadata is tenant/user key material.
+    # Always set the claimed run context for custom encryption key derivation.
+    # Do not log; metadata is tenant/user key material.
     set_encryption_context(encryption_context or {})
     tracker = RunCheckpointTracker()
     temporary = run["kwargs"].get("temporary", False)
     strict = False
     try:
         strict = await resumes_strictly(run, attempt)
+        serializer = _StreamPayloadSerializer()
         async for mode, payload in stream_run(
             run,
             attempt,
@@ -144,7 +144,7 @@ async def _run_graph(
             tracker=tracker,
             strict_resume=strict,
         ):
-            packet = await asyncio.to_thread(json_dumpb, payload)
+            packet = await serializer.serialize(get_stream_event_type(mode), payload)
             yield orchestrator_pb2.ExecutorMessage(
                 chunk=orchestrator_pb2.Chunk(mode=mode, packet=packet),
             )
@@ -177,7 +177,7 @@ async def _run_graph(
                 ),
             )
             return
-        if isinstance(exc, ALL_RETRIABLE_EXCEPTIONS):
+        if isinstance(exc, (DispatchDisconnectedError, *ALL_RETRIABLE_EXCEPTIONS)):
             yield _done_msg(
                 status=STATUS_RETRY,
                 message=str(exc),
@@ -201,11 +201,7 @@ async def _run_graph(
 
 
 async def _watch_cancel(call: Any, cancel: ValueEvent) -> None:
-    """Read orchestrator cancel messages until the send-side half-closes.
-
-    Clean EOF means the orchestrator is done sending (normal after ExecuteRequest);
-    it is not a cancellation. Transport errors still interrupt the graph.
-    """
+    """Read cancellation messages; EOF alone may be a send-side half-close."""
     try:
         while (msg := await call.read()) is not grpc_aio.EOF:
             if msg.HasField("cancel"):
@@ -218,7 +214,7 @@ async def _watch_cancel(call: Any, cancel: ValueEvent) -> None:
         raise
     except Exception:
         logger.warning("Dispatch cancel watch failed", exc_info=True)
-        cancel.set(UserInterrupt())
+        cancel.set(DispatchDisconnectedError())
 
 
 async def _dispatch_once(stub: orchestrator_pb2_grpc.OrchestratorStub) -> bool:
@@ -256,6 +252,13 @@ async def _dispatch_once(stub: orchestrator_pb2_grpc.OrchestratorStub) -> bool:
 
     execute = first.execute
     cancel = ValueEvent()
+    run_finished = False
+
+    def rpc_done(_call: Any) -> None:
+        if not run_finished:
+            cancel.set(DispatchDisconnectedError())
+
+    call.add_done_callback(rpc_done)
     watch = asyncio.create_task(_watch_cancel(call, cancel))
     write_failed = False
     try:
@@ -263,6 +266,7 @@ async def _dispatch_once(stub: orchestrator_pb2_grpc.OrchestratorStub) -> bool:
             run = proto_to_run(execute.run)
         except Exception as exc:
             logger.exception("Failed to map ExecuteRequest run")
+            run_finished = True
             await _try_write(
                 call,
                 _done_msg(
@@ -286,11 +290,13 @@ async def _dispatch_once(stub: orchestrator_pb2_grpc.OrchestratorStub) -> bool:
             ),
         ) as results:
             async for result in results:
+                run_finished = result.HasField("done")
                 if not await _try_write(call, result):
-                    cancel.set(UserInterrupt())
+                    cancel.set(DispatchDisconnectedError())
                     write_failed = True
                     break
     finally:
+        run_finished = True
         if not cancel.is_set():
             cancel.set(UserInterrupt())
         # Half-close first so the cancel watcher sees clean EOF; do not
@@ -300,6 +306,29 @@ async def _dispatch_once(stub: orchestrator_pb2_grpc.OrchestratorStub) -> bool:
         with suppress(asyncio.CancelledError, grpc_aio.AioRpcError):
             await watch
     return not write_failed
+
+
+async def _dispatch_loop(stub: orchestrator_pb2_grpc.OrchestratorStub) -> None:
+    """Re-offer one slot with a fresh task context for each run."""
+    failures = 0
+    while failures < _MAX_DISPATCH_FAILURES:
+        try:
+            used = await asyncio.create_task(_dispatch_once(stub))
+        except Exception:
+            logger.exception("Unexpected dispatch error")
+            used = False
+        if used:
+            failures = 0
+            continue
+        failures += 1
+        delay = min(
+            _BACKOFF_INITIAL_SECS * (2 ** (failures - 1)),
+            _BACKOFF_MAX_SECS,
+        )
+        await asyncio.sleep(delay)
+    raise RuntimeError(
+        f"Exceeded {_MAX_DISPATCH_FAILURES} consecutive dispatch failures",
+    )
 
 
 async def _bootstrap() -> None:
@@ -364,6 +393,19 @@ async def amain() -> None:
         logger.error("LANGGRAPH_ORCHESTRATOR_ADDRESS is required")
         sys.exit(1)
 
+    try:
+        slots = int(os.environ.get("LANGGRAPH_EXECUTOR_SLOTS", "10"))
+    except ValueError:
+        logger.exception(
+            "LANGGRAPH_EXECUTOR_SLOTS must be a positive integer in an executor",
+        )
+        sys.exit(1)
+    if slots < 1:
+        logger.error(
+            "LANGGRAPH_EXECUTOR_SLOTS must be a positive integer in an executor",
+        )
+        sys.exit(1)
+
     max_msg = int(os.environ.get("MAX_STREAM_CHUNK_SIZE_BYTES", 128 * 1024 * 1024))
     max_msg = max_msg + 1024 * 1024  # envelope headroom
 
@@ -374,6 +416,9 @@ async def amain() -> None:
         options=[
             ("grpc.max_send_message_length", max_msg),
             ("grpc.max_receive_message_length", max_msg),
+            ("grpc.keepalive_time_ms", 30_000),
+            ("grpc.keepalive_timeout_ms", 10_000),
+            ("grpc.http2.max_pings_without_data", 0),
             ("grpc.keepalive_permit_without_calls", 1),
         ],
     )
@@ -389,35 +434,18 @@ async def amain() -> None:
         await channel.close()
         sys.exit(1)
 
-    logger.info("Executor connected to Orchestrator at %s", address)
+    logger.info(
+        "Executor connected to Orchestrator at %s with %d slots",
+        address,
+        slots,
+    )
     stub = orchestrator_pb2_grpc.OrchestratorStub(channel)
-    failures = 0
-    exhausted = False
     try:
-        while failures < _MAX_DISPATCH_FAILURES:
-            try:
-                used = await _dispatch_once(stub)
-            except Exception:
-                logger.exception("Unexpected dispatch error")
-                used = False
-            if used:
-                failures = 0
-                continue
-            failures += 1
-            delay = min(
-                _BACKOFF_INITIAL_SECS * (2 ** (failures - 1)),
-                _BACKOFF_MAX_SECS,
-            )
-            await asyncio.sleep(delay)
-        exhausted = True
-        logger.error(
-            "Exceeded %d consecutive dispatch failures; exiting",
-            _MAX_DISPATCH_FAILURES,
-        )
+        async with asyncio.TaskGroup() as group:
+            for _ in range(slots):
+                group.create_task(_dispatch_loop(stub))
     finally:
         await channel.close()
-    if exhausted:
-        sys.exit(1)
 
 
 def main() -> None:

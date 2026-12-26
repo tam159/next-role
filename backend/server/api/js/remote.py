@@ -18,7 +18,7 @@ from typing import Any, Literal, Self, cast
 
 import certifi
 import httpx
-import orjson
+import meteorjson
 import structlog
 import uvicorn
 from langchain_core.runnables.config import RunnableConfig, merge_configs
@@ -191,8 +191,8 @@ def _js_sidecar_error_message(
     if not body:
         return f"JS graph {graph_id}/{method} returned HTTP {status_code} with an empty body"
     try:
-        parsed = orjson.loads(body)
-    except orjson.JSONDecodeError:
+        parsed = meteorjson.loads(body)
+    except meteorjson.JSONDecodeError:
         text = body.decode("utf-8", errors="replace").strip()
         return f"JS graph {graph_id}/{method} returned HTTP {status_code}: {text[:500]}"
     if isinstance(parsed, dict):
@@ -220,7 +220,7 @@ async def _client_stream(method: str, data: dict[str, Any]):
             "Cache-Control": "no-store",
             "Content-Type": "application/json",
         },
-        data=orjson.dumps(data, default=default_command),
+        data=meteorjson.dumps(data, default=default_command),
     ) as response:
         if response.is_error:
             raw = await response.aread()
@@ -257,7 +257,7 @@ async def _client_invoke(method: str, data: dict[str, Any]):
     res = await _client.post(
         f"/{graph_id}/{method}",
         headers={"Content-Type": "application/json"},
-        data=orjson.dumps(data, default=default_command),
+        data=meteorjson.dumps(data, default=default_command),
     )
     try:
         result = res.json()
@@ -755,7 +755,7 @@ async def run_js_http_process(
             process = await asyncio.create_subprocess_exec(
                 *args,
                 env={
-                    "LANGGRAPH_HTTP": orjson.dumps(http_config),
+                    "LANGGRAPH_HTTP": meteorjson.dumps(http_config),
                     "LANGSERVE_GRAPHS": paths_str,
                     "LANGCHAIN_CALLBACKS_BACKGROUND": "true",
                     "NODE_ENV": "development" if watch else "production",
@@ -806,15 +806,15 @@ _BAD_ESCAPE_RE = re.compile(r"\\(?![\"\\/bfnrtu])")
 
 
 def _safe_json_loads(data: bytes):
-    """Attempt *orjson.loads* first; if it fails, repair common escape issues.
+    """Attempt *meteorjson.loads* first; if it fails, repair common escape issues.
 
     For a time, we had a bug in our surrogate cleanup in serde.py, which
     allowed sequences containing a stray backslash to be stored which would
     then fail upon loading. This function attempts to repair those sequences.
     """
     try:
-        return orjson.loads(data)
-    except orjson.JSONDecodeError:
+        return meteorjson.loads(data)
+    except meteorjson.JSONDecodeError:
         txt = data.decode("utf-8", "replace")
         txt = _BAD_ESCAPE_RE.sub(r"\\\\", txt)
         txt = _BAD_SURROGATE_RE.sub("", txt)
@@ -842,9 +842,9 @@ async def _get_passthrough_checkpointer():
     from server.api import _checkpointer as api_checkpointer  # noqa: PLC0415
 
     checkpointer = await api_checkpointer.get_checkpointer()
-    # The in-memory runtime returns the saver Python graphs share, so swap the
-    # serde on a copy; the copy still shares the saved data. Other runtimes
-    # return a fresh saver per call.
+    # An InMemorySaver is shared with Python graphs, so swap the serde on a
+    # copy; the copy still shares the saved data. Other savers are fresh per
+    # call.
     if isinstance(checkpointer, InMemorySaver):
         checkpointer = copy.copy(checkpointer)
     # This checkpointer does not attempt to revive LC-objects.
@@ -912,7 +912,7 @@ async def _await_until_disconnect(
 def wrap_handler(cb: Callable[[dict], Awaitable[Any]]):
     async def wrapped(request: Request):
         try:
-            payload = orjson.loads(await request.body())
+            payload = meteorjson.loads(await request.body())
             completed, result = await _await_until_disconnect(request, cb(payload))
             if not completed:
                 await logger.awarning(

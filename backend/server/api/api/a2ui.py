@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import jsonschema_rs
-import orjson
+import meteorjson
 
 A2UI_EXTENSION_URI = "https://a2ui.org/a2a-extension/a2ui/v0.9"
 A2UI_MIME_TYPE = "application/json+a2ui"
@@ -19,7 +19,7 @@ class A2UIValidationError(ValueError):
 
 
 def _load_schema(name: str) -> dict[str, Any]:
-    return orjson.loads((_SCHEMA_DIR / name).read_bytes())
+    return meteorjson.loads((_SCHEMA_DIR / name).read_bytes())
 
 
 def _relax_catalog_refs(value: Any) -> Any:

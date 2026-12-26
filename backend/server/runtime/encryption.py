@@ -1,15 +1,8 @@
-"""Runtime-selected Python encryption structure."""
+from typing import TYPE_CHECKING
 
-from server.runtime import backend
+if TYPE_CHECKING:
+    from server.api.runtime.encryption import *  # noqa: F403
+else:
+    from server.runtime import _alias
 
-decrypt_fields = backend.encryption.decrypt_fields
-encrypt_fields = backend.encryption.encrypt_fields
-encryption_fields = backend.encryption.encryption_fields
-should_skip_encryption = backend.encryption.should_skip_encryption
-
-__all__ = [
-    "decrypt_fields",
-    "encrypt_fields",
-    "encryption_fields",
-    "should_skip_encryption",
-]
+    _alias(__name__)

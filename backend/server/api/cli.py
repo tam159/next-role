@@ -202,7 +202,7 @@ def run_server(
     studio_url: str | None = None,
     disable_persistence: bool = False,
     allow_blocking: bool = False,
-    runtime_edition: Literal["inmem", "community", "postgres"] = "inmem",
+    runtime_edition: Literal["inmem", "postgres"] = "inmem",
     server_level: str = "WARNING",
     ssl_certfile: str | pathlib.Path | None = None,
     ssl_keyfile: str | pathlib.Path | None = None,
@@ -303,16 +303,7 @@ def run_server(
                 continue
             to_patch[k] = v
 
-    def _env(name: str, default: str = "") -> str:
-        if env_vars and name in env_vars:
-            return env_vars[name]
-        return os.getenv(name, default)
-
-    use_core = runtime_edition == "inmem" and _env("FF_INMEM_CORE", "true").lower() in (
-        "true",
-        "1",
-        "yes",
-    )
+    use_core = runtime_edition == "inmem"
     if use_core:
         to_patch[embedded_core.ADDRESS_ENV] = ""
     core = (

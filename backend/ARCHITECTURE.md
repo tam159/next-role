@@ -79,11 +79,11 @@ edits under `backend/` (agents and server packages alike) restart the server.
 
 | Package | LOC (approx) | Role |
 |---|---|---|
-| `server/api/` | 48k | The ASGI server: routes (assistants/threads/runs/store/crons/mcp/a2a), auth, streaming, graph loading, worker, the gRPC client + ops layer (`grpc/`), and the shared runtime modules (`runtime/`: lifespan, queue loop, retry, metrics, store/checkpoint clients) |
-| `server/runtime/` | 120 | Edition router — `__init__.py` reads `LANGGRAPH_RUNTIME_EDITION` and aliases `server.runtime.*` submodules in `sys.modules` to `server.runtime_<edition>`, falling back to `server.api.runtime` for lifespan / retry / metrics. Only `postgres` is supported |
+| `server/api/` | 55k | The ASGI server: routes (assistants/threads/runs/store/crons/mcp/a2a), auth, streaming, graph loading, worker, the gRPC client + ops layer (`grpc/`), and the shared runtime modules (`runtime/`: lifespan, queue loop, retry, metrics, store/checkpoint clients) |
+| `server/runtime/` | 70 | Edition router — five stubs (`checkpoint`, `database`, `encryption`, `routes`, `store`) that replace themselves in `sys.modules` with the `server.runtime_<edition>` module named by `LANGGRAPH_RUNTIME_EDITION`. Everything else (lifespan, queue, retry, metrics) is imported from `server.api.runtime` directly. Only `postgres` is supported |
 | `server/runtime_postgres/` | 110 | The Postgres edition: five thin modules (`checkpoint`, `database`, `encryption`, `routes`, `store`) that re-export the core-backed implementations. No pool, no SQL |
 | `server/grpc_common/` | 7k | Generated protobuf/gRPC stubs (`proto/`, **do not edit or lint** — see §11) + proto↔python conversion + the `GrpcCheckpointer` / `GrpcStore` clients |
-| `server/core_server/` | 4.5k | The gRPC data plane: migrations, SQL, run queue, streams, checkpoints, store, sweepers; imports only `grpc_common` |
+| `server/core_server/` | 5k | The gRPC data plane: migrations, SQL, run queue, streams, checkpoints, store, sweepers; imports only `grpc_common` |
 
 Plus `storage/migrations/` (the consolidated baseline `000001_init.up.sql` and numbered
 follow-ups) at the backend root, and — inside `server/` — `logging.json` (uvicorn log config; references
@@ -193,11 +193,30 @@ hand-backs (`Runs.Requeue` at shutdown); the worker gives up after `BG_JOB_MAX_R
 
 Cancellation records intent on the row (`run.cancel_action` / `cancel_reason`) and signals
 the worker over the control channel; a run whose cancellation was requested ends
-`interrupted` even if it raced to completion. Pending runs are settled directly.
+`interrupted` even if it raced to completion. Pending runs are settled directly. If the
+worker is gone before it can report (drained at shutdown, or dead), the core settles the
+run as cancelled instead of running it again (`settle_cancelled` in `servers/runs.py`).
+
+A graceful shutdown hands running runs back to the queue at their next step, and the next
+worker resumes them from the last checkpoint (`FF_RESUME_DRAINED_RUNS`, on by default).
+
+Deleting a run or a thread also stops the worker executing it: the core signals a rollback
+with the reason `run deleted`, and the run row goes when the worker reports back. Runs with
+`DeltaChannel` state keep their checkpoints when deleted, because later runs on the thread
+are rebuilt from them (§3).
 
 Thread status is **derived**, never set directly: `busy` while the thread has a pending or
 running run, else `error` / `interrupted` / `idle` from `thread.failed` and
-`thread.has_next`, which each finished run records (`Threads.SetJointStatus`).
+`thread.has_next`, which each finished run records (`Threads.SetJointStatus`). A run that
+strict resume refused (`run.refused_resume`: the answer did not fit the interrupt) ends in
+`error`, but its thread stays `interrupted`, still waiting for an answer.
+
+**Status events.** Every change of a run's status is announced on its thread's stream as
+`run_status {"run_id", "status"}`, and `deleted` when the row goes
+(`server/core_server/runstatus.py`). `run.status_generation` counts the changes in the same
+`UPDATE`, and doubles as the publish sequence number, so a late event is dropped rather than
+showing a run going backwards. Any new statement that writes `run.status` must do the same;
+`tests/server/test_run_status_events.py` checks it.
 
 ## 5. Streaming
 
@@ -237,10 +256,21 @@ events were trimmed. So the long-lived log is structural-only (a two-subagent ru
 entries / ~65 KB); message prose hydrates from thread state. Beyond its bounds, history
 panes degrade to the input/output summary held in thread state.
 
-The frontend uses the **v2 event-streaming protocol** (`@langchain/react` `useStream`):
-`POST|WebSocket /threads/{thread_id}/stream/events` + `POST /threads/{thread_id}/commands`,
-mounted in `server/api/api/event_streaming.py` behind `FF_V2_EVENT_STREAMING` (default
-`"true"`). The wire format is `langchain-protocol` (pre-1.0, shared with the frontend SDK's
+Deleting a thread deletes its structural log at once. If a run is still executing, a
+`run:{r}:deleted` marker stops that run from writing to the log again, so a deleted
+conversation never lingers for a week; only the 120 s cache stays, for readers of the end.
+
+The frontend (`@langchain/react` `useStream`) uses **run streams**:
+`POST /threads/{thread_id}/runs/stream` starts and streams a run,
+`GET /threads/{thread_id}/runs/{run_id}/stream` rejoins one, and
+`GET /threads/{thread_id}/stream?stream_mode=lifecycle` follows the thread — run start and
+end, interrupts, and `run_status`.
+
+The older v2 event-streaming protocol (`POST|WebSocket /threads/{thread_id}/stream/events` +
+`POST /threads/{thread_id}/commands`, in `server/api/api/event_streaming.py` behind
+`FF_V2_EVENT_STREAMING`) still works but is **deprecated**: its responses carry a
+`Deprecation` header and the server logs a warning when a client calls it. Nothing in this
+repo does. Its wire format is `langchain-protocol` (pre-1.0, shared with the frontend SDK's
 bundled copy — keep the two in lockstep; the backend may lead only by additive, optional
 fields, as 0.0.22 does over the SDK's 0.0.21).
 
@@ -273,8 +303,9 @@ never migrates; it assumes the schema.
 - `000002_run_lifecycle_and_priority.up.sql` — run cancel/priority/attempt columns, the
   `run_heartbeat` table, `thread.has_next` / `failed` / priority settings,
   `checkpoint_writes.task_path`, exact store TTLs. Purely additive and idempotent.
+- `000003_run_status_events.up.sql` — `run.status_generation` and `run.refused_resume` (§4).
 
-Add future changes as new files numbered `000003+` — **contiguous** numbers, since the
+Add future changes as new files numbered `000004+` — **contiguous** numbers, since the
 runner keys on `MAX(version)` — and keep them additive and idempotent (`IF NOT EXISTS`);
 `tests/server/test_migrations_layout.py` enforces both. Never edit a file after it has been
 applied anywhere. `backend/init.sql` only enables the pgvector extension on first volume
@@ -304,7 +335,9 @@ All read in `server/api/config/__init__.py` unless noted. The compose file sets 
 | `ANALYTICS_AGENT_ALLOWED_USERS` | — | Comma-separated user ids/emails allowed to run the analytics agent when auth is on; empty denies everyone. Ignored single-user. Read by the *agent* package (`agents/analytics_agent/access.py`), not server config |
 | `N_JOBS_PER_WORKER` | `10` | embedded worker concurrency; `0` = web-only, no queue |
 | `FF_CRONS_ENABLED` | `true` | cron scheduler in this process (keep exactly one) |
-| `FF_V2_EVENT_STREAMING` | `true` | v2 `/stream/events` + `/commands` routes |
+| `FF_V2_EVENT_STREAMING` | `true` | the deprecated v2 `/stream/events` + `/commands` routes (§5) |
+| `FF_RESUME_DRAINED_RUNS` | `true` | runs interrupted by a graceful shutdown resume on the next worker; `false` ends them as errors |
+| `FF_TRANSCRIPT_API` | `false` | `GET /threads/{id}/transcript` and the `transcript` thread stream mode. Not used here |
 | `CORS_ALLOW_ORIGINS` | `*` | fine for local dev; **pin to the frontend origin** for any shared deployment |
 | `LANGGRAPH_AUTH_TYPE` | `noop` | `noop` = unauthenticated single-user; custom auth backends live in `server/api/auth/`. See §8 |
 | `LANGGRAPH_AUTH` | — | JSON `{"path": "…/agents/auth.py:auth", "disable_studio_auth": true}` — activates custom JWT auth + per-user authorization (§8). Unset = single-user |
@@ -436,9 +469,10 @@ Real properties of this codebase, listed so nobody is surprised later:
    prefix/list namespaces), at-rest encryption (`LANGGRAPH_AES_KEY`, custom encryption
    callbacks), and the multi-process `Orchestrator` dispatch. Enabling any of them in
    config will fail at the first call rather than silently degrade.
-3. **Thread TTL `keep_latest` is unsafe with delta channels.** Pruning every checkpoint but
-   the newest deletes the snapshots and writes a `DeltaChannel` value is rebuilt from (§3).
-   No TTL is configured here; use the `delete` strategy if one is ever needed.
+3. **Pruning a thread with delta channels frees less than it could.** `keep_latest` (thread
+   TTL or `/threads/prune`) keeps every ancestor checkpoint that wrote to a `DeltaChannel`
+   (§3), including those older than its last snapshot. State is never lost. No TTL is
+   configured here.
 4. **Referential integrity is app-enforced** (FKs absent by design); a data-plane bug can
    orphan rows silently.
 5. **Only the `postgres` runtime edition is supported.** The in-memory edition needs a
@@ -533,7 +567,8 @@ restored by the worker, so storage scoping (§8) holds on `api-worker` pods exac
   is pinned by `tests/server/test_server_adaptations.py` so a missed one fails at
   `uv run pytest`: the `server.runtime_<edition>` router, the `REQUIRE_AUTH` boot guard,
   the OpenAPI ordering for a mounted custom app, no license machinery, no usage telemetry,
-  and the in-place `/mcp` SDK requirement. `core_server` and `runtime_postgres` are
+  the in-place `/mcp` SDK requirement, the module names `run_error_category.py` matches in
+  tracebacks, and `uuid7`'s timestamp argument (`tests/server/test_uuids.py`). `core_server` and `runtime_postgres` are
   repo-owned and are not replaced.
 - **Quality gates:** the server packages run under a scoped `per-file-ignores` entry in
   `backend/pyproject.toml` (noisy stylistic families off; `F`/`E`/`W`/`B`/`I`/`DTZ`/`RUF`
@@ -548,6 +583,8 @@ restored by the worker, so storage scoping (§8) holds on `api-worker` pods exac
   unit-tested where a regression would be silent or security-relevant
   (`backend/tests/server/`): auth-filter SQL, ownership gates, delta-channel history,
   decoding of checkpoint rows written before the core owned them, the event-log retention
-  rules, queue scoring, and the migration layout. Importing `server.api.*` needs
+  rules, run status events, queue scoring, and the migration layout.
+  `test_core_data_plane.py` (integration-marked) runs the handlers against the local Postgres
+  and Redis for what only SQL and Lua can show. Importing `server.api.*` needs
   `LANGGRAPH_RUNTIME_EDITION` set; the `run_server_python` fixture runs such checks in a
   fresh interpreter because the server reads its configuration at import time.

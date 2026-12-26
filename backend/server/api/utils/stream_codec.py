@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 
-import orjson
+import meteorjson
 import structlog
 import zstandard
 
@@ -248,8 +248,8 @@ def _decode_v0_live_format(
     channel: bytes | str | None = None,
 ) -> StreamPacket | None:
     try:
-        package = orjson.loads(view)
-    except orjson.JSONDecodeError:
+        package = meteorjson.loads(view)
+    except meteorjson.JSONDecodeError:
         return _decode_v0_flat_format(view, channel)
     if not isinstance(package, dict) or "event" not in package or "message" not in package:
         return _decode_v0_flat_format(view, channel)
@@ -262,7 +262,7 @@ def _decode_v0_live_format(
     elif isinstance(event_obj, (bytes, bytearray, memoryview)):
         event_bytes = bytes(event_obj)
     else:
-        event_bytes = orjson.dumps(event_obj)
+        event_bytes = meteorjson.dumps(event_obj)
 
     if isinstance(message_obj, (bytes, bytearray, memoryview)):
         message_view = memoryview(bytes(message_obj))
@@ -274,7 +274,7 @@ def _decode_v0_live_format(
     elif message_obj is None:
         message_view = memoryview(b"")
     else:
-        message_view = memoryview(orjson.dumps(message_obj))
+        message_view = memoryview(meteorjson.dumps(message_obj))
 
     return StreamPacket(
         event=event_bytes,

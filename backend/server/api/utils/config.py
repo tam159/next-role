@@ -92,9 +92,9 @@ def ensure_config(*configs: RunnableConfig | None) -> RunnableConfig:
         for k, v in config.items():
             if _is_not_empty(v) and k in CONFIG_KEYS:
                 if k == CONF:
-                    empty[k] = v.copy()
+                    empty[CONF] = v.copy()
                 else:
-                    empty[k] = v
+                    typing.cast("dict[str, Any]", empty)[k] = v
         for k, v in config.items():
             if _is_not_empty(v) and k not in CONFIG_KEYS:
                 empty[CONF][k] = v

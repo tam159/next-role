@@ -12,7 +12,7 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, Awaitable, Callable
 
-import orjson
+import meteorjson
 import structlog
 
 from server.api.config import LSD_PROTOCOL_V2_BUFFER_SIZE
@@ -150,7 +150,7 @@ def _stringify_tool_output_content(content: Any) -> str:
     if content is None:
         return ""
     try:
-        return orjson.dumps(content).decode("utf-8")
+        return meteorjson.dumps(content).decode("utf-8")
     except Exception:
         return str(content)
 
@@ -520,7 +520,7 @@ class EventStreamingSession:
             self._terminal_lifecycle_emitted = True
             details: dict[str, Any] | None = None
             try:
-                error_data = orjson.loads(message_bytes)
+                error_data = meteorjson.loads(message_bytes)
                 if _is_record(error_data) and error_data.get("error") == "UserRollback":
                     return
                 if _is_record(error_data) and error_data.get("error") == "UserInterrupt":
@@ -555,7 +555,7 @@ class EventStreamingSession:
         method, raw_namespace = parse_event_name(event_name)
         namespace: Namespace = raw_namespace
 
-        data = orjson.loads(message_bytes)
+        data = meteorjson.loads(message_bytes)
 
         # Scope the upstream Redis stream entry id to this ingest step so
         # every envelope minted while normalizing this source event (the
@@ -1173,7 +1173,7 @@ class EventStreamingSession:
 
     async def _send_json(self, message: dict[str, Any]) -> None:
         try:
-            payload = orjson.dumps(message).decode("utf-8")
+            payload = meteorjson.dumps(message).decode("utf-8")
         except Exception:
             # Non-serializable payloads reaching this point are a bug in
             # a normalizer — always surface them at warning level with

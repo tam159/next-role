@@ -1,5 +1,4 @@
 import asyncio
-import functools
 import glob
 import importlib.util
 import inspect
@@ -7,16 +6,14 @@ import logging
 import os
 import sys
 import time
-import warnings
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from itertools import filterfalse
 from typing import Any, NamedTuple, TypeGuard
 from uuid import UUID, uuid5
 
-import orjson
+import meteorjson
 import structlog
-from langchain_core.embeddings import Embeddings  # noqa: TC002
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.graph import StateGraph
@@ -35,16 +32,14 @@ from server.api._factory_utils import (
     is_for_execution,
 )
 from server.api.asyncio import as_asynccontextmanager
-from server.api.feature_flags import (
-    IS_POSTGRES_OR_GRPC_BACKEND,
-    USE_RUNTIME_CONTEXT_API,
-)
 from server.api.js.base import BaseRemotePregel, is_js_path
+from server.api.runtime.retry import retry_db
 from server.api.schema import Config
 from server.api.timing import profiled_import
 from server.api.timing.startup import set_phase
 from server.api.utils.config import run_in_executor, var_child_runnable_config
 from server.api.utils.errors import GraphLoadError
+from server.runtime.database import connect
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -80,20 +75,13 @@ async def register_graph(
     description: str | None = None,
 ) -> None:
     """Register a graph."""
-    from server.runtime.database import connect  # noqa: PLC0415
-
-    if IS_POSTGRES_OR_GRPC_BACKEND:
-        from server.api.grpc.ops import Assistants  # noqa: PLC0415
-    else:
-        from server.runtime.ops import Assistants  # noqa: PLC0415
+    from server.api.grpc.ops import Assistants  # noqa: PLC0415
 
     GRAPHS[graph_id] = graph
     assistant_id = uuid5(NAMESPACE_GRAPH, graph_id)
     SYSTEM_ASSISTANT_IDS.add(str(assistant_id))
     if callable(graph):
         classify_factory(graph, graph_id)
-
-    from server.runtime.retry import retry_db  # noqa: PLC0415
 
     @retry_db
     async def register_graph_db():
@@ -366,25 +354,20 @@ async def get_graph(
         config = lg_config.ensure_config(config)
         config = merge_auth(config)
         server_runtime = build_server_runtime(access_context, store)
-        if USE_RUNTIME_CONTEXT_API:
-            from langgraph._internal._constants import (  # noqa: PLC0415
-                CONFIG_KEY_RUNTIME,
-            )
+        from langgraph._internal._constants import (  # noqa: PLC0415
+            CONFIG_KEY_RUNTIME,
+        )
 
-            if use_langgraph_runtime or access_context in (
-                "threads.read",
-                "threads.update",
-            ):
-                # xray draw calls runtime.override(), which the SDK ServerRuntime lacks (LSD-1713).
-                from langgraph.runtime import Runtime  # noqa: PLC0415
+        if use_langgraph_runtime or access_context in (
+            "threads.read",
+            "threads.update",
+        ):
+            # xray draw calls runtime.override(), which the SDK ServerRuntime lacks (LSD-1713).
+            from langgraph.runtime import Runtime  # noqa: PLC0415
 
-                config["configurable"][CONFIG_KEY_RUNTIME] = Runtime(store=store)
-            else:
-                config["configurable"][CONFIG_KEY_RUNTIME] = server_runtime
-        elif store is not None:
-            from langgraph.constants import CONFIG_KEY_STORE  # noqa: PLC0415
-
-            config["configurable"].setdefault(CONFIG_KEY_STORE, store)
+            config["configurable"][CONFIG_KEY_RUNTIME] = Runtime(store=store)
+        else:
+            config["configurable"][CONFIG_KEY_RUNTIME] = server_runtime
 
         if checkpointer is not None and not config["configurable"].get(
             CONFIG_KEY_CHECKPOINTER,
@@ -398,7 +381,7 @@ async def get_graph(
         # Only the factory runtime carries context; the parent stays context-less.
         factory_runtime = (
             build_server_runtime(access_context, store, context)
-            if USE_RUNTIME_CONTEXT_API and context is not None
+            if context is not None
             else server_runtime
         )
         value = invoke_factory(value, graph_id, config, factory_runtime)
@@ -502,8 +485,8 @@ def _load_graph_config_from_env() -> dict | None:
     if not config_str:
         return None
     try:
-        config_per_id = orjson.loads(config_str)
-    except orjson.JSONDecodeError as e:
+        config_per_id = meteorjson.loads(config_str)
+    except meteorjson.JSONDecodeError as e:
         raise ValueError(
             "Provided environment variable LANGGRAPH_CONFIG must be a valid JSON object"
             f"\nFound: {config_str}",
@@ -539,8 +522,8 @@ async def collect_graphs_from_env(
         # graphs-config can be either a mapping from graph id to path where the graph
         # is defined or graph id to a dictionary containing information about the graph.
         try:
-            graphs_config = orjson.loads(paths_str)
-        except orjson.JSONDecodeError as e:
+            graphs_config = meteorjson.loads(paths_str)
+        except meteorjson.JSONDecodeError as e:
             raise ValueError(
                 "LANGSERVE_GRAPHS must be a valid JSON object."
                 f"\nFound: {paths_str}"
@@ -676,9 +659,8 @@ async def collect_graphs_from_env(
         for spec in js_specs:
             set_phase("registering_js_graph", graph_id=spec.id)
             graph = RemotePregel(graph_id=spec.id)
-            if register and USE_RUNTIME_CONTEXT_API:
-                await graph.prefetch_context_jsonschema()
             if register:
+                await graph.prefetch_context_jsonschema()
                 await register_graph(
                     spec.id,
                     graph,
@@ -784,8 +766,8 @@ def graph_file_module_names() -> set[str]:
     if not paths_str:
         return {_module_name_for_path(p) for p in glob.glob("/graphs/*.py")}
     try:
-        graphs = orjson.loads(paths_str)
-    except orjson.JSONDecodeError:
+        graphs = meteorjson.loads(paths_str)
+    except meteorjson.JSONDecodeError:
         return set()
     if not isinstance(graphs, dict):
         return set()
@@ -961,121 +943,3 @@ def _register_stream_transformers_from_module(graph_id: str, module: Any) -> Non
         )
         return
     GRAPH_STREAM_TRANSFORMERS[graph_id] = factory
-
-
-@functools.lru_cache(maxsize=1)
-def _get_init_embeddings() -> Callable[[str, ...], "Embeddings"] | None:
-    try:
-        from langchain.embeddings import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
-            init_embeddings,
-        )
-
-        return init_embeddings
-    except ImportError:
-        return None
-
-
-@timing.timer(
-    message="Loading embeddings {embeddings_path}",
-    metadata_fn=lambda index_config: {"embeddings_path": index_config.get("embed")},
-    warn_threshold_secs=5,
-    warn_message="Loading embeddings '{embeddings_path}' took longer than expected",
-    error_threshold_secs=10,
-)
-def resolve_embeddings(index_config: dict) -> "Embeddings":
-    """Return embeddings from config.
-
-    Args:
-        index_config: Configuration for the vector store index
-            Must contain an "embed" key specifying either:
-            - A path to a Python file and function (e.g. "./embeddings.py:get_embeddings")
-            - A LangChain embeddings identifier (e.g. "openai:text-embedding-3-small")
-
-    Returns:
-        Embeddings: A LangChain embeddings instance
-
-    Raises:
-        ValueError: If embeddings cannot be loaded from the config
-    """
-    from langchain_core.embeddings import Embeddings  # noqa: PLC0415
-    from langgraph.store.base import ensure_embeddings  # noqa: PLC0415
-
-    embed = index_config["embed"]
-    if isinstance(embed, Embeddings):
-        return embed
-    if callable(embed):
-        return ensure_embeddings(embed)
-    if not isinstance(embed, str):
-        raise ValueError(
-            f"Embeddings config must be a string or callable, got: {type(embed).__name__}",
-        )
-    if ".py:" in embed:
-        module_name, function = embed.rsplit(":", 1)
-        module_name = module_name.rstrip(":")
-
-        try:
-            with profiled_import(embed):
-                if "/" in module_name:
-                    # Load from file path
-                    modname = module_name.replace("/", "__").replace(".py", "").replace(" ", "_")
-                    modspec = importlib.util.spec_from_file_location(
-                        modname,
-                        module_name,
-                    )
-                    if modspec is None:
-                        raise ValueError(
-                            f"Could not find embeddings file: {module_name}",
-                        )
-                    module = importlib.util.module_from_spec(modspec)
-                    sys.modules[modname] = module
-                    modspec.loader.exec_module(module)
-                else:
-                    # Load from Python module
-                    module = importlib.import_module(module_name)
-
-            embedding_fn = getattr(module, function, None)
-            if embedding_fn is None:
-                raise ValueError(
-                    f"Could not find embeddings function '{function}' in module: {module_name}",
-                )
-
-            if isinstance(embedding_fn, Embeddings):
-                return embedding_fn
-            elif not callable(embedding_fn):
-                raise ValueError(
-                    f"Embeddings function '{function}' in module: {module_name} is not callable",
-                )
-
-            return ensure_embeddings(embedding_fn)
-
-        except ImportError as e:
-            e.add_note(f"Could not import embeddings module:\n{module_name}\n\n")
-            if lg_api_config.API_VARIANT == "local_dev":
-                e.add_note(
-                    "If you're in development mode, make sure you've installed your project "
-                    "and its dependencies:\n"
-                    "- For requirements.txt: pip install -r requirements.txt\n"
-                    "- For pyproject.toml: pip install -e .\n",
-                )
-            raise
-        except FileNotFoundError as e:
-            raise ValueError(f"Could not find embeddings file: {module_name}") from e
-
-    else:
-        # Load from LangChain embeddings
-        init_embeddings = _get_init_embeddings()
-        if init_embeddings is None:
-            raise ValueError(
-                f"Could not load LangChain embeddings '{embed}'. "
-                "Loading embeddings by provider:identifier requires the langchain package (>=0.3.9). "
-                "Install it with: pip install 'langchain>=0.3.9'"
-                " or specify 'embed' as a path to a "
-                "variable in a Python file instead.",
-            )
-        # Capture warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message=("The function `init_embeddings` is in beta."),
-            )
-            return init_embeddings(embed)

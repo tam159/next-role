@@ -4,6 +4,7 @@ from enum import StrEnum
 from os import environ, getenv
 from typing import TYPE_CHECKING, Annotated, Literal, TypeVar, cast
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import structlog
 from langgraph.version import __version__ as langgraph_version
@@ -30,7 +31,6 @@ from server.api.config.schemas import (
 from server.api.feature_flags import (
     DRAIN_RESUME_SUPPORT,
     IS_POSTGRES_BACKEND,
-    OMIT_PENDING_SENDS,
     PREFER_GRPC_CHECKPOINTER,
 )
 
@@ -64,22 +64,6 @@ DATABASE_URI: str | None = env(
 )
 
 
-def _validate_langgraph_without_database(
-    *,
-    langgraph_supported: bool,
-    is_postgres: bool,
-) -> None:
-    """Reject langgraph < 0.5 when the Postgres runtime has no DATABASE_URI."""
-    # langgraph < 0.5 always uses the Python checkpointer, which needs a direct
-    # connection (see feature_flags.PREFER_GRPC_CHECKPOINTER).
-    if is_postgres and not langgraph_supported and not DATABASE_URI:
-        raise ValueError("langgraph >= 0.5 is required when core-api owns the database")
-
-
-_validate_langgraph_without_database(
-    langgraph_supported=OMIT_PENDING_SENDS,
-    is_postgres=IS_POSTGRES_BACKEND,
-)
 AGENT_POSTGRES_IAM_AUTH_PROVIDER = env(
     "AGENT_POSTGRES_IAM_AUTH_PROVIDER",
     cast=str,
@@ -198,9 +182,7 @@ def _validate_aes_rotation(
     is_postgres: bool,
 ) -> None:
     """Reject AES key rotation when Python owns checkpoints, as core-server does."""
-    # Uses the derived PREFER_GRPC_CHECKPOINTER (false on langgraph < 0.5), while
-    # core-server checks the raw env var. A missing LANGGRAPH_AES_KEY is left to
-    # core-server, which reports it first.
+    # A missing LANGGRAPH_AES_KEY is left to core-server, which reports it first.
     rotation_keys = getenv("LANGGRAPH_AES_LEGACY_KEY") or getenv(
         "LANGGRAPH_AES_FALLBACK_KEYS",
     )
@@ -351,6 +333,27 @@ LSD_GRPC_SERVER_ADDRESS = env(
     default="localhost:50051",
 )
 
+
+def _parse_tenant_id(value: str | None) -> str | None:
+    if not value:
+        return None
+    tenant_id = UUID(value)
+    if tenant_id.int == 0:
+        raise ValueError("LANGGRAPH_CORE_TENANT_ID must not be the nil UUID.")
+    return str(tenant_id)
+
+
+LANGGRAPH_CORE_TENANT_ID = env(
+    "LANGGRAPH_CORE_TENANT_ID",
+    cast=_parse_tenant_id,
+    default=None,
+)
+LANGGRAPH_CORE_TENANT_KEY = env("LANGGRAPH_CORE_TENANT_KEY", cast=str, default=None)
+if bool(LANGGRAPH_CORE_TENANT_ID) != bool(LANGGRAPH_CORE_TENANT_KEY):
+    raise ValueError(
+        "LANGGRAPH_CORE_TENANT_ID and LANGGRAPH_CORE_TENANT_KEY must be set together.",
+    )
+
 # Python gRPC server settings (for encryption/checkpointer services called by Go)
 # By default, binds to loopback interface only for security.
 # Set PYTHON_GRPC_BIND_HOST=0.0.0.0 to allow external connections (e.g., for CI testing).
@@ -360,6 +363,11 @@ PYTHON_GRPC_BIND_HOST = env("PYTHON_GRPC_BIND_HOST", cast=str, default="127.0.0.
 # Minimum payload size to parse JSON or compress a response in a worker thread.
 # (Otherwise, the work runs directly in the event loop.)
 JSON_THREAD_POOL_MINIMUM_SIZE_BYTES = 100 * 1024  # 100 KB
+DISABLE_RESPONSE_COMPRESSION = env(
+    "LANGGRAPH_DISABLE_RESPONSE_COMPRESSION",
+    cast=bool,
+    default=False,
+)
 
 # Not in public docs: populated by langgraph.json config, not set as env var directly
 HTTP_CONFIG = env("LANGGRAPH_HTTP", cast=_parse.parse_schema(HttpConfig), default=None)
@@ -488,6 +496,8 @@ def _cors_settings(
                 "x-pagination-next",
                 "content-location",
                 "location",
+                "deprecation",
+                "link",
             ],
         }
     keeps_its_own_origins = cors_config.get("allow_origins") is not None
@@ -533,13 +543,14 @@ CHECKPOINTER_CONFIG: CheckpointerConfig | None = _parse.parse_checkpointer(
 )
 USE_CUSTOM_CHECKPOINTER = bool(
     CHECKPOINTER_CONFIG is not None
-    and CHECKPOINTER_CONFIG.get("backend") == "custom"
-    and "path" in CHECKPOINTER_CONFIG
+    and CHECKPOINTER_CONFIG["backend"] == "custom"
     and CHECKPOINTER_CONFIG["path"].strip(),
 )
 
 SERDE: SerdeConfig | None = (
-    CHECKPOINTER_CONFIG["serde"] if CHECKPOINTER_CONFIG and "serde" in CHECKPOINTER_CONFIG else None
+    CHECKPOINTER_CONFIG.get("serde")
+    if CHECKPOINTER_CONFIG and CHECKPOINTER_CONFIG["backend"] != "mongo"
+    else None
 )
 USE_PICKLE_FALLBACK = SERDE["pickle_fallback"] if SERDE and "pickle_fallback" in SERDE else True
 THREAD_TTL: ThreadTTLConfig | None = env(
@@ -581,6 +592,12 @@ DISPATCH_MODE: DispatchMode = env(
     default=DispatchMode.SINGLE_PROCESS,
 )
 BG_JOB_TIMEOUT_SECS = env("BG_JOB_TIMEOUT_SECS", cast=float, default=86400)
+# Not in public docs: a harness deployment's agent program (server.api.harness).
+# It starts in the thread's workspace, so the paths it names must be absolute.
+HARNESS_COMMAND = env("LANGGRAPH_HARNESS_COMMAND", cast=str, default=None)
+# Each thread's program works in <home>/<thread_id>/workspace, and keeps its
+# session and journal in <home>/<thread_id>/state.
+HARNESS_HOME = env("LANGGRAPH_HARNESS_HOME", cast=str, default="~/.langgraph/harness")
 STREAM_PUBLISH_RETRY_MAX_DURATION_SECS = env(
     "LSD_STREAM_PUBLISH_RETRY_MAX_DURATION_SECS",
     cast=float,
@@ -610,12 +627,12 @@ STREAM_PUBLISH_RETRY_JITTER = env(
 FF_ASYNC_PUBLISH_QUEUE = env("FF_ASYNC_PUBLISH_QUEUE", cast=bool, default=False)
 FF_CRONS_ENABLED = env("FF_CRONS_ENABLED", cast=bool, default=True)
 FF_LOG_QUERY_AND_PARAMS = env("FF_LOG_QUERY_AND_PARAMS", cast=bool, default=False)
-# Opt-in handling of drained runs: the server's control signalling to the
+# Default-on handling of drained runs: the server's control signalling to the
 # graph and its handling of drained runs, together. On, a Postgres-backed
 # replica that is shutting down also drains its in-flight runs.
 # Off: no control is created or seeded, and GraphDrained lands in the
 # catch-all error branch.
-FF_RESUME_DRAINED_RUNS = env("FF_RESUME_DRAINED_RUNS", cast=bool, default=False)
+FF_RESUME_DRAINED_RUNS = env("FF_RESUME_DRAINED_RUNS", cast=bool, default=True)
 
 
 def _resolve_resume_drained_runs(
@@ -630,8 +647,9 @@ def _resolve_resume_drained_runs(
         return False
     if not langgraph_supported:
         logger.warning(
-            "Ignoring FF_RESUME_DRAINED_RUNS=true: resuming drained runs "
-            "requires langgraph>=1.2.15, so drained runs end as errors.",
+            "Resuming drained runs is only supported in langgraph 1.2.15 or "
+            "greater. Please upgrade langgraph to enable this behavior. "
+            "See https://docs.langchain.com/oss/python/langgraph/fault-tolerance#graceful-shutdown",
             langgraph_version=langgraph_version,
         )
         return False
@@ -670,6 +688,7 @@ LANGGRAPH_AUTH = env(
     cast=_parse.parse_schema(AuthConfig),
     default=None,
 )
+
 # Deployment guard for multi-user mode: a cloud deployment sets
 # REQUIRE_AUTH=true so a misconfigured (auth-less) boot fails loudly instead
 # of serving every user's data to everyone. Local zero-login mode leaves both
@@ -702,6 +721,16 @@ PRIORITY_CALLBACK_CONFIGURED = bool(LANGGRAPH_PRIORITY)
 # Not in public docs: set by SaaS control plane, not user-configurable
 LANGSMITH_TENANT_ID = env("LANGSMITH_TENANT_ID", cast=str, default=None)
 LANGSMITH_HOST_PROJECT_ID = env("LANGSMITH_HOST_PROJECT_ID", cast=str, default=None)
+LANGSMITH_DEPLOYMENT_AUTH_ENABLED = env(
+    "LANGSMITH_DEPLOYMENT_AUTH_ENABLED",
+    cast=bool,
+    default=False,
+)
+LANGSMITH_DEPLOYMENT_AUTH_ENDPOINT = env(
+    "LANGSMITH_DEPLOYMENT_AUTH_ENDPOINT",
+    cast=str,
+    default=None,
+)
 LANGSMITH_AUTH_VERIFY_TENANT_ID = env(
     "LANGSMITH_AUTH_VERIFY_TENANT_ID",
     cast=bool,
@@ -1002,6 +1031,8 @@ __all__ = [
     "LANGGRAPH_AUTH",
     "LANGGRAPH_AUTH_TYPE",
     "LANGGRAPH_CLOUD_LICENSE_KEY",
+    "LANGGRAPH_CORE_TENANT_ID",
+    "LANGGRAPH_CORE_TENANT_KEY",
     "LANGGRAPH_LOGS_ENABLED",
     "LANGGRAPH_LOGS_ENDPOINT",
     "LANGGRAPH_METRICS_ENABLED",

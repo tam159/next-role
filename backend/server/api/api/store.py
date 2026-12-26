@@ -6,6 +6,7 @@ from starlette.routing import BaseRoute
 
 from server.api.auth.custom import handle_event as _handle_event
 from server.api.route import ApiRequest, ApiResponse, ApiRoute
+from server.api.runtime.retry import retry_db
 from server.api.store import (
     get_item as get_stored_item,
 )
@@ -25,7 +26,6 @@ from server.api.validation import (
     StorePutRequest,
     StoreSearchRequest,
 )
-from server.runtime.retry import retry_db
 
 
 def _validate_namespace(namespace: Any) -> Response | None:

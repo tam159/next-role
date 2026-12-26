@@ -20,11 +20,11 @@ import structlog
 
 from server.api.asyncio import NoSignalServer, run_main_loop
 from server.api.go_prometheus_metrics import merge_go_prometheus_text
+from server.api.runtime import lifespan
+from server.api.runtime.metrics import get_metrics
 from server.api.utils.errors import GraphLoadError, HealthServerStartupError
 from server.api.utils.network import format_hostport, normalize_host
-from server.runtime import lifespan
 from server.runtime.database import healthcheck
-from server.runtime.metrics import get_metrics
 
 logger = structlog.stdlib.get_logger(__name__)
 

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import grpc
-import orjson
+import meteorjson
 from google.protobuf.timestamp_pb2 import Timestamp
 from psycopg.types.json import Jsonb
 
@@ -70,7 +70,7 @@ async def invalid(context, message: str):
         "error": "invalid_input",
         "message": f"invalid_input: {message}",
     }
-    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, orjson.dumps(detail).decode())
+    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, meteorjson.dumps(detail).decode())
 
 
 async def not_found(context, what: str, ident: Any):
@@ -96,20 +96,20 @@ def new_uuid() -> str:
 
 
 def dumps(obj: Any) -> bytes:
-    return orjson.dumps(obj)
+    return meteorjson.dumps(obj)
 
 
 def loads(raw: bytes | None, default: Any = None) -> Any:
     if not raw:
         return {} if default is None else default
-    return orjson.loads(raw)
+    return meteorjson.loads(raw)
 
 
 def jsonb(obj: Any) -> Jsonb | None:
     """JSONB parameter; Python None becomes SQL NULL (not JSON `null`)."""
     if obj is None:
         return None
-    return Jsonb(obj, dumps=lambda o: orjson.dumps(o).decode())
+    return Jsonb(obj, dumps=lambda o: meteorjson.dumps(o).decode())
 
 
 def ts(dt: datetime | None) -> Timestamp | None:
@@ -155,8 +155,8 @@ def _filter_value(raw: str):
     the *quoted* string and match nothing, so decode it first; anything that is
     not valid JSON is compared as the literal string."""
     try:
-        return orjson.loads(raw)
-    except orjson.JSONDecodeError:
+        return meteorjson.loads(raw)
+    except meteorjson.JSONDecodeError:
         return raw
 
 
@@ -234,11 +234,11 @@ def thread_to_proto(row: dict, fields: set[str] | None = None) -> pb.Thread:
         status=THREAD_STATUS.get(row.get("status") or "idle", ets.idle),
         metadata=pb.Fragment(value=dumps(row.get("metadata") or {}) if "metadata" in sel else null),
         config=pb.Fragment(value=dumps(row.get("config") or {}) if "config" in sel else null),
-        values=pb.Fragment(value=dumps(row.get("values") or {}) if "values" in sel else null),
+        values=pb.Fragment(value=dumps(row.get("values")) if "values" in sel else null),
     )
     if "error" in sel:
         err = row.get("error")
-        t.error.CopyFrom(pb.Fragment(value=bytes(err) if err else b"{}"))
+        t.error.CopyFrom(pb.Fragment(value=bytes(err) if err else null))
     else:
         t.error.CopyFrom(pb.Fragment(value=null))
     for name in ("created_at", "updated_at"):
@@ -340,6 +340,7 @@ def run_to_proto(row: dict, fields: set[str] | None = None) -> pb.Run:
         r.cancel_reason = row["cancel_reason"]
     if row.get("priority"):
         r.priority = row["priority"]
+    r.refused_resume = bool(row.get("refused_resume"))
     return r
 
 

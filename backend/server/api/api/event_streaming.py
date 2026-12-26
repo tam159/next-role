@@ -23,34 +23,36 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import deque
+from datetime import UTC, datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-import orjson
+import meteorjson
 import structlog
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
+from starlette.middleware import Middleware
 from starlette.responses import Response
 from starlette.websockets import WebSocketDisconnect
 
 from server.api.event_streaming.service import ThreadRunManager
 from server.api.event_streaming.session import _is_supported_channel
 from server.api.event_streaming.types import ErrorResponse, Subscription
-from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
 from server.api.route import ApiRoute, ApiWebSocketRoute
 from server.api.serde import json_dumpb
 from server.api.sse import EventSourceResponse
 from server.api.utils import validate_uuid
+from server.api.utils.headers import should_include_header_in_logs
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from starlette.requests import Request
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
     from starlette.websockets import WebSocket
 
-if IS_POSTGRES_OR_GRPC_BACKEND:
-    from server.api.grpc.ops import Runs, Threads
-else:
-    from server.runtime.ops import Runs, Threads
+from server.api.grpc.ops import Runs, Threads
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -80,7 +82,7 @@ _THREAD_STREAM_FAILED_DATA = json_dumpb(
 
 
 def _json_response(content: Any, *, status_code: int = 200) -> Response:
-    """JSON response backed by the repo's orjson helper.
+    """JSON response backed by the repo's meteorjson helper.
 
     Starlette's default ``JSONResponse`` uses stdlib ``json`` which cannot
     serialize ``UUID`` / ``datetime`` / ``bytes`` — values that regularly
@@ -124,7 +126,10 @@ async def _thread_events(request: Request) -> Response:
     """SSE stream scoped to a thread.
     ---
     summary: SSE stream scoped to a thread.
+    deprecated: true
     description: |
+        Deprecated: start and stream runs with ``POST /threads/{thread_id}/runs/stream`` and rejoin a thread with ``GET /threads/{thread_id}/stream`` instead.
+
         Body is an ``EventStreamRequest``:
 
             {
@@ -154,7 +159,7 @@ async def _thread_events(request: Request) -> Response:
     thread_id = request.path_params["thread_id"]
     thread_uuid = validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     try:
-        body = orjson.loads(await request.body())
+        body = meteorjson.loads(await request.body())
     except Exception:
         return _json_response({"detail": "Invalid JSON body"}, status_code=400)
 
@@ -340,7 +345,10 @@ async def _thread_command(request: Request) -> Response:
     """Handle a single protocol command scoped to a thread.
     ---
     summary: Handle a single protocol command scoped to a thread.
+    deprecated: true
     description: |
+        Deprecated: start and stream runs with ``POST /threads/{thread_id}/runs/stream`` and rejoin a thread with ``GET /threads/{thread_id}/stream`` instead.
+
         Commands are stateless in the HTTP transport: a fresh manager is
         created, the command is dispatched, and results are returned. For
         ``run.start`` this creates/resumes a run; subsequent event streaming
@@ -348,7 +356,7 @@ async def _thread_command(request: Request) -> Response:
     """
     thread_id = request.path_params["thread_id"]
     try:
-        payload = orjson.loads(await request.body())
+        payload = meteorjson.loads(await request.body())
     except Exception:
         return _json_response({"detail": "Invalid JSON body"}, status_code=400)
 
@@ -432,7 +440,7 @@ async def _thread_websocket(websocket: WebSocket) -> None:
         awaiting_thread = True
 
     async def ws_send_event(event: dict[str, Any]) -> None:
-        await websocket.send_text(orjson.dumps(event).decode("utf-8"))
+        await websocket.send_text(meteorjson.dumps(event).decode("utf-8"))
 
     manager = _make_manager(thread_id, send_event=ws_send_event)
 
@@ -459,7 +467,7 @@ async def _thread_websocket(websocket: WebSocket) -> None:
         while True:
             raw = await websocket.receive_text()
             try:
-                payload = orjson.loads(raw)
+                payload = meteorjson.loads(raw)
             except Exception:
                 await websocket.send_json(
                     {
@@ -490,7 +498,7 @@ async def _thread_websocket(websocket: WebSocket) -> None:
                 await websocket.close(code=4404)
                 return
             response = await manager.handle_command(payload)
-            await websocket.send_text(orjson.dumps(response).decode("utf-8"))
+            await websocket.send_text(meteorjson.dumps(response).decode("utf-8"))
             if awaiting_thread and response.get("type") == "success":
                 try:
                     auth_filters = await Threads.Stream.check_thread_stream_auth(
@@ -514,6 +522,80 @@ async def _thread_websocket(websocket: WebSocket) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Deprecation
+# ---------------------------------------------------------------------------
+
+_DEPRECATED_AT = datetime(2026, 12, 11, tzinfo=UTC)
+_DEPRECATION_DOCS_URL = "https://docs.langchain.com/langsmith/event-streaming"
+# RFC 9745 headers.
+_DEPRECATION_HEADERS = (
+    (b"deprecation", f"@{int(_DEPRECATED_AT.timestamp())}".encode()),
+    (
+        b"link",
+        f'<{_DEPRECATION_DOCS_URL}>; rel="deprecation"; type="text/html"'.encode(),
+    ),
+)
+_DEPRECATION_WARNING_INTERVAL_SECS = 3600
+_deprecation_warned_at: dict[str, float] = {}
+
+
+def _header_if_logged(headers: Headers, name: str) -> str | None:
+    return headers.get(name) if should_include_header_in_logs(name) else None
+
+
+class _DeprecationMiddleware:
+    """Marks a deprecated route's responses and warns that it was called.
+
+    Route middleware wraps the route's exception handling, so the errors the
+    route handles carry the headers too. A 405 or an unhandled 500 doesn't.
+    """
+
+    def __init__(self, app: ASGIApp, route: str) -> None:
+        self.app = app
+        self.route = route
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._warn(Headers(scope=scope))
+
+        async def send_marked(message: Message) -> None:
+            if message["type"] in ("http.response.start", "websocket.accept"):
+                message = {
+                    **message,
+                    "headers": [*message.get("headers", ()), *_DEPRECATION_HEADERS],
+                }
+            await send(message)
+
+        await self.app(scope, receive, send_marked)
+
+    async def _warn(self, headers: Headers) -> None:
+        now = monotonic()
+        warned_at = _deprecation_warned_at.get(self.route)
+        if warned_at is not None and now - warned_at < _DEPRECATION_WARNING_INTERVAL_SECS:
+            return
+        _deprecation_warned_at[self.route] = now
+        await logger.awarning(
+            "A client called a deprecated Agent Server streaming endpoint."
+            " It still works, but it will be removed in a coming release."
+            " Find the client by its user agent and origin, which this warning"
+            " includes when http.logging_headers allows them."
+            " An app on @langchain/react 1.x moves by upgrading to @langchain/react 2.0."
+            " An app on @langchain/vue, @langchain/svelte or @langchain/angular 1.x"
+            " moves to client.runs.stream from @langchain/langgraph-sdk, since those"
+            " packages are no longer maintained."
+            " Other code, such as calls to threads.stream() in a LangGraph SDK, moves to"
+            " POST /threads/{thread_id}/runs/stream to start and stream runs"
+            " and GET /threads/{thread_id}/stream to rejoin a thread."
+            " This warning repeats at most once an hour per route"
+            " on each server process."
+            " Upgrade guide: https://docs.langchain.com/oss/javascript/migrate/react-v2"
+            f" Details: {_DEPRECATION_DOCS_URL}",
+            route=self.route,
+            user_agent=_header_if_logged(headers, "user-agent"),
+            origin=_header_if_logged(headers, "origin"),
+        )
+
+
+# ---------------------------------------------------------------------------
 # Route list
 # ---------------------------------------------------------------------------
 
@@ -522,11 +604,32 @@ event_streaming_routes: list[ApiRoute | ApiWebSocketRoute] = [
         "/threads/{thread_id}/stream/events",
         _thread_events,
         methods=["POST"],
+        middleware=[
+            Middleware(
+                _DeprecationMiddleware,
+                route="POST /threads/{thread_id}/stream/events",
+            ),
+        ],
     ),
     ApiRoute(
         "/threads/{thread_id}/commands",
         _thread_command,
         methods=["POST"],
+        middleware=[
+            Middleware(
+                _DeprecationMiddleware,
+                route="POST /threads/{thread_id}/commands",
+            ),
+        ],
     ),
-    ApiWebSocketRoute("/threads/{thread_id}/stream/events", _thread_websocket),
+    ApiWebSocketRoute(
+        "/threads/{thread_id}/stream/events",
+        _thread_websocket,
+        middleware=[
+            Middleware(
+                _DeprecationMiddleware,
+                route="WebSocket /threads/{thread_id}/stream/events",
+            ),
+        ],
+    ),
 ]

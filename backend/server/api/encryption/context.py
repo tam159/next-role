@@ -4,7 +4,7 @@ import base64
 from contextvars import ContextVar
 from typing import Any
 
-import orjson
+import meteorjson
 import structlog
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -53,7 +53,7 @@ def extract_encryption_context(request: Request) -> dict[str, Any]:
         return {}
 
     try:
-        context = orjson.loads(base64.b64decode(header_value.encode()))
+        context = meteorjson.loads(base64.b64decode(header_value.encode()))
         if not isinstance(context, dict):
             raise HTTPException(
                 status_code=422,
