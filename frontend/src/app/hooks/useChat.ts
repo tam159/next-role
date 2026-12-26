@@ -53,7 +53,7 @@ export function useChat({
   const [threadId, setThreadId] = useQueryState("threadId");
   const client = useClient();
 
-  // The v2 stream runtime handles reattach-to-in-flight-runs and thread
+  // The stream runtime handles reattach-to-in-flight-runs and thread
   // hydration automatically (no reconnectOnMount / fetchStateHistory), and
   // its root projections are root-namespace-only, so subagent output never
   // bleeds into `messages` (no filterSubagentMessages). Subagent progress
@@ -61,10 +61,9 @@ export function useChat({
   const stream = useStream<StateType, ToolApprovalInterruptData>({
     assistantId: activeAssistant?.assistant_id || "",
     client: client ?? undefined,
-    // Until the assistant resolves, assistantId is "" and hydrating a thread
-    // would throw (ThreadStream requires an assistantId). Hold the thread
-    // back; the assistantId change recreates the controller, which then
-    // hydrates this thread on activate().
+    // Until the assistant resolves, assistantId is "". Hold the thread back;
+    // the assistantId change recreates the stream engine, which then loads
+    // this thread.
     threadId: activeAssistant ? (threadId ?? null) : null,
     onThreadId: setThreadId,
     // Thread-list freshness: run accepted + run ended (any terminal reason,
@@ -72,7 +71,11 @@ export function useChat({
     onCreated: () => onHistoryRevalidate?.(),
     onCompleted: () => onHistoryRevalidate?.(),
   });
-  const { subagentRuns, stopTiming } = useSubagentRuns(stream.subagents, stream.isThreadLoading);
+  const { subagentRuns, stopTiming } = useSubagentRuns(
+    stream.subagents,
+    stream.isThreadLoading,
+    stream.messages
+  );
 
   // Build the `config` arg for every `stream.submit`. Merges:
   //   - assistant-level config (from the LangGraph API)
@@ -115,30 +118,31 @@ export function useChat({
       stopTiming();
       // Optimistic echo is built in: the message renders immediately with a
       // client-minted id that the server echo reconciles against.
-      stream
-        .submit(
-          {
-            messages: [
-              new HumanMessage({
-                content,
-                // Answers sent from an A2UI card keep the card's data model,
-                // which the card replays when the thread is reopened.
-                additional_kwargs: options?.a2uiReply
-                  ? { [A2UI_REPLY_KEY]: options.a2uiReply }
-                  : {},
-              }),
-            ],
+      void stream.submit(
+        {
+          messages: [
+            new HumanMessage({
+              content,
+              // Answers sent from an A2UI card keep the card's data model,
+              // which the card replays when the thread is reopened.
+              additional_kwargs: options?.a2uiReply ? { [A2UI_REPLY_KEY]: options.a2uiReply } : {},
+            }),
+          ],
+        },
+        {
+          config: buildSubmitConfig({ recursion_limit: 100 }),
+          // `submit` resolves even when the run is refused; errors only
+          // arrive here.
+          onError: (error) => {
+            // Usage quota refusal (shared deployments only): say why and when,
+            // and refresh the composer's quota state so it locks.
+            const quotaMessage = quotaRefusalMessage(error);
+            if (!quotaMessage) return;
+            toast.error(quotaMessage);
+            void mutateGlobal((key) => Array.isArray(key) && key[1] === "usage");
           },
-          { config: buildSubmitConfig({ recursion_limit: 100 }) }
-        )
-        .catch((error: unknown) => {
-          // Usage quota refusal (shared deployments only): say why and when,
-          // and refresh the composer's quota state so it locks.
-          const quotaMessage = quotaRefusalMessage(error);
-          if (!quotaMessage) throw error;
-          toast.error(quotaMessage);
-          void mutateGlobal((key) => Array.isArray(key) && key[1] === "usage");
-        });
+        }
+      );
       // Update thread list immediately when sending a message
       onHistoryRevalidate?.();
     },
@@ -414,9 +418,7 @@ export function useChat({
     isLoading: stream.isLoading,
     isThreadLoading: stream.isThreadLoading,
     interrupt: stream.interrupt,
-    // Root-store interrupts (root-namespace live + ALL active on hydration).
-    // Live subagent interrupts never reach this list — useInterruptApprovals
-    // unions it with the ThreadStream record (stream.getThread().interrupts).
+    // Every interrupt waiting on the thread, subagents' included.
     interrupts: stream.interrupts,
     sendMessage,
     stopStream,

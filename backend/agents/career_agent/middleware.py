@@ -285,8 +285,11 @@ def _fine_grained_tool_streaming_overrides(
 # list don't run the check, and setting `thinking` there could change behavior
 # (omitting it means "no thinking" on Opus 4.8/4.7), so they are left alone.
 _PREFIX_BOUND_THINKING_MODELS = (
+    "claude-fable-5-2",
     "claude-fable-5-1",
+    "claude-opus-5-6",
     "claude-opus-5-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
 )

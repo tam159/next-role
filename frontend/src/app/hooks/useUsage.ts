@@ -45,11 +45,11 @@ export function blockedMessage(usage: UsageStatus): string {
 
 /**
  * The server's explanation when run creation was refused over quota, or null
- * for any other failure. Two shapes reach the client:
+ * for any other failure. Two shapes are read:
  *  - REST run creation: the SDK's `HTTPError` (`status` 429, raw body in
  *    `text`, wrapped by the agent server as `{detail}`);
- *  - the v2 stream protocol's `run.start` command: a `ProtocolError` whose
- *    message is the server exception's text, `"429: <detail>"`.
+ *  - an error whose message is the server exception's text, `"429: <detail>"`
+ *    (the event streaming protocol `@langchain/react` 1.x used).
  */
 export function quotaRefusalMessage(error: unknown): string | null {
   if (!error || typeof error !== "object") return null;

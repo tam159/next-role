@@ -24,18 +24,16 @@ interface ThreadInterruptLike {
 
 interface UseInterruptApprovalsInput {
   /**
-   * `stream.interrupts` — root-namespace interrupts live, and ALL active
-   * interrupts after thread hydration (the SDK syncs them from
-   * `state.tasks[].interrupts`, which carries no namespace).
+   * `stream.interrupts` — every interrupt waiting on the thread, subagents'
+   * included, both live and after thread hydration.
    */
   interrupts: RootInterruptLike[];
   /**
-   * Accessor for `stream.getThread()?.interrupts` — the ThreadStream record
-   * of every `input.requested` seen live at ANY depth. This is the only live
-   * source for subagent (subgraph) interrupts; the SDK's own respond()
-   * resolution walks the same list.
+   * Accessor for `stream.getThread()?.interrupts`. Since `@langchain/react` 2
+   * it holds the same interrupts as `stream.interrupts` (1.x listed live
+   * subagent interrupts only here) and is deprecated.
    */
-  getThreadInterrupts: () => ThreadInterruptLike[] | undefined;
+  getThreadInterrupts: () => readonly ThreadInterruptLike[] | undefined;
   isLoading: boolean;
   messages: BaseMessage[];
   resumeInterrupt: (
@@ -153,10 +151,8 @@ export function useInterruptApprovals({
       (toolCall) => !!toolCall.id && !answered.has(toolCall.id)
     );
 
-    // Candidate pending interrupts. `interrupts` (root store) is
-    // authoritative; the ThreadStream record fills the live-subagent gap but
-    // can also REPLAY interrupts that were already resolved (the SSE pump
-    // replays a finished run's events on reattach), so those entries are
+    // Candidate pending interrupts. `interrupts` is authoritative; entries
+    // only the thread record has may already be resolved, so they are
     // admitted only while the thread is actually paused: run idle AND the
     // last AI turn still has unanswered tool calls.
     const candidates: { id: string; value: unknown; namespace?: string[] }[] = [];

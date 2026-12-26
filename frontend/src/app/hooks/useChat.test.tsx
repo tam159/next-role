@@ -174,7 +174,7 @@ describe("sendMessage", () => {
     expect(payload.messages).toHaveLength(1);
     expect(payload.messages[0]).toBeInstanceOf(HumanMessage);
     expect(payload.messages[0].content).toBe("hi");
-    expect(options).toEqual({
+    expect(options).toMatchObject({
       config: {
         tags: ["prod"],
         recursion_limit: 100,
@@ -204,15 +204,17 @@ describe("sendMessage", () => {
 
   it("toasts the server's reason when a run is refused over quota", async () => {
     const { result, stream } = await setup();
-    stream.submit.mockRejectedValueOnce(
-      new Error("429: You've used all 10 runs for the last 24 hours.")
-    );
-
-    await act(async () => {
+    act(() => {
       result.current.sendMessage("hi");
     });
 
-    expect(toast.error).toHaveBeenCalledWith("You've used all 10 runs for the last 24 hours.");
+    const [, options] = stream.submit.mock.calls[0];
+    act(() => options.onError(new Error("model overloaded")));
+    expect(toast.error).not.toHaveBeenCalled();
+
+    const detail = "You've used all 10 runs for the last 24 hours.";
+    act(() => options.onError({ status: 429, text: JSON.stringify({ detail }) }));
+    expect(toast.error).toHaveBeenCalledWith(detail);
   });
 
   it("sends null for both models when no user config is stored", async () => {

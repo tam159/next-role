@@ -3,6 +3,7 @@ import type { Thread } from "@langchain/langgraph-sdk";
 import { Client } from "@langchain/langgraph-sdk";
 import { getConfig } from "@/lib/config";
 import { authOnRequest } from "@/lib/auth/token";
+import { contentText } from "@/app/utils/utils";
 
 export interface ThreadItem {
   id: string;
@@ -99,18 +100,12 @@ export function useThreads(props: { status?: Thread["status"]; limit?: number; g
             const values = thread.values as any;
             const firstHumanMessage = values.messages.find((m: any) => m.type === "human");
             if (firstHumanMessage?.content) {
-              const content =
-                typeof firstHumanMessage.content === "string"
-                  ? firstHumanMessage.content
-                  : firstHumanMessage.content[0]?.text || "";
+              const content = contentText(firstHumanMessage.content);
               title = content.slice(0, 50) + (content.length > 50 ? "..." : "");
             }
             const firstAiMessage = values.messages.find((m: any) => m.type === "ai");
             if (firstAiMessage?.content) {
-              const content =
-                typeof firstAiMessage.content === "string"
-                  ? firstAiMessage.content
-                  : firstAiMessage.content[0]?.text || "";
+              const content = contentText(firstAiMessage.content);
               description = content.slice(0, 100);
             }
           }

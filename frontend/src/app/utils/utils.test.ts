@@ -36,6 +36,17 @@ describe("extractStringFromMessageContent", () => {
     });
     expect(extractStringFromMessageContent(message)).toBe("Hello, world");
   });
+
+  it("keeps bare strings in a block list, as Gemini replies have", () => {
+    const message = new AIMessage({
+      content: [
+        "The reply",
+        { type: "text", text: "", extras: { signature: "sig" } },
+        { type: "tool_call", id: "t1", name: "x", args: {} },
+      ] as never,
+    });
+    expect(extractStringFromMessageContent(message)).toBe("The reply");
+  });
 });
 
 describe("extractSubAgentContent", () => {

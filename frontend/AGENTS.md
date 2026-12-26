@@ -21,7 +21,7 @@ Tokens live in `src/app/globals.css` (CSS variables: app `--color-*`/`--brand-ac
 
 ## Testing
 
-Vitest 4 + React Testing Library. Tests are **colocated** (`<module>.test.ts(x)` next to its
+Vitest 5 + React Testing Library. Tests are **colocated** (`<module>.test.ts(x)` next to its
 source) and run in CI's required `frontend-tests` check — deliberately not in pre-commit.
 
 - **Run**: `pnpm test` (full suite), `pnpm test:watch`, `pnpm test:coverage` (v8),
@@ -37,6 +37,9 @@ source) and run in CI's required `frontend-tests` check — deliberately not in 
 - **Mocking conventions** — never hit the network or the real backend:
   - `@langchain/react`: `vi.mock` with the `importOriginal` spread, stubbing only `useStream` /
     the scoped selector hooks the component uses.
+    `useChat.stream.test.tsx` is the exception: it runs the real engine against a fake agent
+    server, because stubbed hooks can't show the SDK changing its behavior. Extend it when a
+    `@langchain/react` upgrade changes something the app relies on.
   - SDK `Client`: mock the class where it's constructed (`ClientProvider`, `useThreads`).
     `app/lib/agentFiles.ts` receives the client as a parameter (type-only import) — pass a plain
     stub object, no module mock.
@@ -94,3 +97,6 @@ Off by default (`NEXT_PUBLIC_AUTH_ENABLED` unset → today's zero-login single-u
   `@langchain/react` bumps, printing the exact fix command. Prefer `@langchain/react` re-exports for stream types
   (`SubagentDiscoverySnapshot`, `AssembledToolCall`); only `Client` + schema types come from the
   SDK. Keep the SDK in sync with the backend's `langgraph` major.
+- Read message text with `contentText` / `extractStringFromMessageContent` (`src/app/utils/utils.ts`),
+  never core's `message.text`: it skips bare strings in a content list, which is how Gemini replies
+  are saved, so the reply renders empty.

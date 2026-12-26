@@ -2,6 +2,7 @@
 
 import { useCallback, useState } from "react";
 import type { SubagentDiscoverySnapshot } from "@langchain/react";
+import { isAIMessage, type BaseMessage } from "@langchain/core/messages";
 
 type SubagentSnapshots = ReadonlyMap<string, SubagentDiscoverySnapshot>;
 
@@ -17,25 +18,44 @@ export interface SubagentRun {
 interface SubagentRunsState {
   runs: ReadonlyMap<string, SubagentRun>;
   wasThreadLoading: boolean;
+  /** Tool calls the thread already held when it loaded. */
+  loadedCallIds: ReadonlySet<string>;
 }
 
-const INITIAL_STATE: SubagentRunsState = { runs: new Map(), wasThreadLoading: false };
+const INITIAL_STATE: SubagentRunsState = {
+  runs: new Map(),
+  wasThreadLoading: false,
+  loadedCallIds: new Set(),
+};
+
+function toolCallIds(messages: BaseMessage[]): ReadonlySet<string> {
+  return new Set(
+    messages.flatMap((message) =>
+      isAIMessage(message) ? (message.tool_calls ?? []).flatMap(({ id }) => id ?? []) : []
+    )
+  );
+}
 
 function observeRun(
   run: SubagentRun | undefined,
   snapshot: SubagentDiscoverySnapshot,
   isRestoring: boolean
 ): SubagentRun {
-  // `startedAt` is fixed per discovery, so a new one means the thread was
-  // reopened and this subagent reseeded.
-  if (!run || run.startedAt.getTime() !== snapshot.startedAt.getTime()) {
+  const isRestamped = run?.startedAt.getTime() !== snapshot.startedAt.getTime();
+  if (!run || (isRestamped && isRestoring)) {
     return {
       startedAt: snapshot.startedAt,
       completedAt: null,
       isTiming: !isRestoring && snapshot.status === "running",
     };
   }
-  if (!run.isTiming || snapshot.status === "running") return run;
+  if (!run.isTiming) return run;
+  // No end yet: running, or "incomplete" (paused for an approval, or stopped).
+  // A pause resumes the same run; a stopped one is closed out by `stopTiming`
+  // when the next turn starts.
+  if (!snapshot.completedAt) {
+    return isRestamped ? { ...run, startedAt: snapshot.startedAt } : run;
+  }
   return { ...run, completedAt: snapshot.completedAt, isTiming: false };
 }
 
@@ -43,21 +63,28 @@ function observeRun(
 function observe(
   state: SubagentRunsState,
   subagents: SubagentSnapshots,
-  isThreadLoading: boolean
+  isThreadLoading: boolean,
+  messages: BaseMessage[]
 ): SubagentRunsState {
-  // Hydration seeds subagents and clears `isThreadLoading` together, so the
-  // first render after loading is the one that sees what it restored.
   const isRestoring = isThreadLoading || state.wasThreadLoading;
+  // A thread loaded mid-run lists its running subagents only once the page has
+  // joined the run, after loading. Their `task` calls came with the thread.
+  const loadedCallIds =
+    state.wasThreadLoading && !isThreadLoading ? toolCallIds(messages) : state.loadedCallIds;
   const runs = new Map<string, SubagentRun>();
   let changed = state.runs.size !== subagents.size;
   for (const [id, snapshot] of subagents) {
     const prev = state.runs.get(id);
-    const next = observeRun(prev, snapshot, isRestoring);
+    const next = observeRun(prev, snapshot, isRestoring || loadedCallIds.has(id));
     if (next !== prev) changed = true;
     runs.set(id, next);
   }
   if (!changed && state.wasThreadLoading === isThreadLoading) return state;
-  return { runs: changed ? runs : state.runs, wasThreadLoading: isThreadLoading };
+  return {
+    runs: changed ? runs : state.runs,
+    wasThreadLoading: isThreadLoading,
+    loadedCallIds,
+  };
 }
 
 /**
@@ -65,10 +92,10 @@ function observe(
  *
  * Snapshot timestamps can't be shown as they are. The SDK stamps both when it
  * processes an event, not when the event happened: hydrating a thread gives
- * every old subagent a fresh `startedAt`, and any later `values` event (or
- * replayed `tool-finished`) that covers a finished one moves its `completedAt`
- * to now. So only a subagent first seen running, outside hydration, is timed,
- * and its first end time is kept.
+ * every old subagent a fresh `startedAt`, one restored mid-run gets another
+ * with its first live event, and a repeated result moves `completedAt` to now.
+ * So only a subagent the page saw start is timed, and its first end time is
+ * kept.
  *
  * Call `stopTiming` before starting a new turn. Subagents the last turn left
  * unfinished (a stopped run) can't finish any more, but the backend answers
@@ -77,12 +104,13 @@ function observe(
  */
 export function useSubagentRuns(
   subagents: SubagentSnapshots,
-  isThreadLoading: boolean
+  isThreadLoading: boolean,
+  messages: BaseMessage[]
 ): { subagentRuns: ReadonlyMap<string, SubagentRun>; stopTiming: () => void } {
   // Render-phase adjustment rather than an effect, so a card never paints a
   // time that the next frame takes back.
   const [state, setState] = useState(INITIAL_STATE);
-  const observed = observe(state, subagents, isThreadLoading);
+  const observed = observe(state, subagents, isThreadLoading, messages);
   if (observed !== state) setState(observed);
 
   const stopTiming = useCallback(() => {
