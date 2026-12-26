@@ -2,7 +2,7 @@
 
 `thread.status` is derived, never set directly: `busy` while the thread has a
 pending/running run, else `error` (last run failed), `interrupted` (the last
-checkpoint still has `next` tasks) or `idle`.  0.19.1 persists the two inputs
+checkpoint still has `next` tasks) or `idle`.  The core persists the two inputs
 of that decision in `thread.failed` / `thread.has_next` so the status can be
 recomputed later (e.g. after a pending run is cancelled) without the checkpoint.
 """
@@ -16,13 +16,14 @@ import grpc
 import meteorjson
 from google.protobuf.empty_pb2 import Empty
 
-from server.core_server import checkpoint, db, queue, streamer
+from server.core_server import checkpoint, control, db, queue, runstatus, streamer
 from server.core_server.convert import (
     THREAD_FIELDS,
     THREAD_STATUS_NAME,
     auth_filter_sql,
     dumps,
     from_ts,
+    invalid,
     jsonb,
     loads,
     new_uuid,
@@ -124,8 +125,16 @@ async def upsert_ttl(c, thread_id: str, strategy: str, minutes: float) -> None:
     )
 
 
-async def delete_threads(thread_ids: list, *, sync_checkpoints: bool = False) -> list:
+async def delete_threads(
+    thread_ids: list,
+    *,
+    sync_checkpoints: bool = False,
+    deleted_by: str | None = None,
+) -> list:
     """Delete threads, their runs and (deferred) their checkpoints.
+
+    Workers still executing one of the runs are told to stop, except the run
+    `deleted_by`: a stateless run's worker deletes its own thread when it ends.
 
     Checkpoint rows are not deleted inline: their keys go to
     `checkpoint_delete_queue` and a background worker removes them in batches,
@@ -141,14 +150,29 @@ async def delete_threads(thread_ids: list, *, sync_checkpoints: bool = False) ->
         )
         gone = [r["thread_id"] for r in rows]
         if gone:
-            await db.execute("DELETE FROM run WHERE thread_id = ANY(%s::uuid[])", (gone,), c=c)
+            runs = await db.fetch(
+                "DELETE FROM run WHERE thread_id = ANY(%s::uuid[]) RETURNING run_id, thread_id, status",
+                (gone,),
+                c=c,
+            )
             if sync_checkpoints:
                 await checkpoint.delete_for_threads(gone, c=c)
             else:
                 await checkpoint.enqueue_thread_delete(gone, c=c)
+    running = [r for r in runs if r["status"] == "running"] if gone else []
+    for r in running:
+        if str(r["run_id"]) != deleted_by:
+            await control.signal(str(r["thread_id"]), str(r["run_id"]), "rollback", "run deleted")
+    # The cached events of a thread that was mid-run stay until they expire (2 minutes): its
+    # worker still has to publish the end, and readers still have to read it.  The week-long
+    # log goes now either way.
     for tid in gone:
+        still_running = [str(r["run_id"]) for r in running if r["thread_id"] == tid]
         try:
-            await streamer.delete_cached_events(str(tid))
+            if still_running:
+                await streamer.drop_thread_log(str(tid), still_running)
+            else:
+                await streamer.delete_cached_events(str(tid))
         except Exception:
             logger.exception("failed to drop cached events thread_id=%s", tid)
     return gone
@@ -165,24 +189,58 @@ def _extract_path(path: str) -> tuple[str, list[str]] | None:
     return parts[0], parts[1:]
 
 
-def _search_where(request) -> tuple[str, list]:
+async def _metadata_objects(
+    request,
+    context,
+    field: str,
+    message: str,
+    *,
+    single: bool = False,
+) -> list[dict] | None:
+    """A filter that is a JSON array of objects (or, with `single`, one bare object)."""
+    if opt(request, field) is None:
+        return None
+    val = meteorjson.loads(getattr(request, field))
+    if single and isinstance(val, dict):
+        val = [val]
+    if not isinstance(val, list) or not val or not all(isinstance(v, dict) and v for v in val):
+        await invalid(context, message)
+    return val
+
+
+async def _search_where(request, context) -> tuple[str, list]:
     sql, params = auth_filter_sql(request.filters)
     where = [sql]
     for field, column in (("metadata_json", "metadata"), ("values_json", '"values"')):
         if opt(request, field) and (val := loads(getattr(request, field))):
             where.append(f"({column} @> %s)")
             params.append(jsonb(val))
-    if opt(request, "exclude_metadata_json") and (val := loads(request.exclude_metadata_json)):
-        where.append("NOT (metadata @> %s)")
-        params.append(jsonb(val))
+    if vals := await _metadata_objects(
+        request,
+        context,
+        "metadata_any_json",
+        "metadata_any must be a non-empty list of non-empty objects",
+    ):
+        where.append("(" + " OR ".join(["(metadata @> %s)"] * len(vals)) + ")")
+        params += [jsonb(v) for v in vals]
+    if vals := await _metadata_objects(
+        request,
+        context,
+        "exclude_metadata_json",
+        "exclude_metadata must be a non-empty object or a non-empty list of non-empty objects",
+        single=True,
+    ):
+        where += ["NOT (metadata @> %s)"] * len(vals)
+        params += [jsonb(v) for v in vals]
     if opt(request, "status") is not None:
         where.append("status = %s")
         params.append(THREAD_STATUS_NAME.get(request.status, "idle"))
     for field, expr in (
+        # *_after is inclusive, *_before exclusive
         ("created_after", "created_at >= %s"),
-        ("created_before", "created_at <= %s"),
+        ("created_before", "created_at < %s"),
         ("state_updated_after", "COALESCE(state_updated_at, updated_at) >= %s"),
-        ("state_updated_before", "COALESCE(state_updated_at, updated_at) <= %s"),
+        ("state_updated_before", "COALESCE(state_updated_at, updated_at) < %s"),
     ):
         if (dt := from_ts(request, field)) is not None:
             where.append(expr)
@@ -218,6 +276,17 @@ class ThreadsServer(ThreadsServicer):
                         expires_at=ts(ttl["expires_at"]),
                     ),
                 )
+        if opt(request, "include_stream_bounds"):
+            oldest, latest = await streamer.bounds(tid)
+            t.stream_bounds.CopyFrom(
+                pb.ThreadStreamBounds(
+                    oldest=oldest,
+                    latest=latest,
+                    run_offsets=await streamer.run_offsets(tid)
+                    if opt(request, "include_run_offsets")
+                    else None,
+                ),
+            )
         return t
 
     async def Create(self, request, context):
@@ -276,13 +345,17 @@ class ThreadsServer(ThreadsServicer):
             is None
         ):
             await not_found(context, "thread", tid)
-        gone = await delete_threads([tid], sync_checkpoints=bool(request.sync_checkpoint_delete))
+        gone = await delete_threads(
+            [tid],
+            sync_checkpoints=bool(request.sync_checkpoint_delete),
+            deleted_by=uid(request, "deleted_by_run_id"),
+        )
         if not gone:
             await not_found(context, "thread", tid)
         return pb.UUID(value=tid)
 
     async def Search(self, request, context):
-        where, params = _search_where(request)
+        where, params = await _search_where(request, context)
         if request.ids:
             where += " AND thread_id = ANY(%s::uuid[])"
             params.append([u.value for u in request.ids])
@@ -312,7 +385,7 @@ class ThreadsServer(ThreadsServicer):
         return pb.SearchThreadsResponse(threads=out)
 
     async def Count(self, request, context):
-        where, params = _search_where(request)
+        where, params = await _search_where(request, context)
         row = await db.fetchrow(f"SELECT COUNT(*) AS n FROM thread WHERE {where}", params)
         return pb.CountResponse(count=row["n"])
 
@@ -376,28 +449,40 @@ class ThreadsServer(ThreadsServicer):
             )
             if run_status == "rollback":
                 # A rolled-back run leaves no trace: the run row and its checkpoints go.
-                await checkpoint.delete_for_runs([rid], c=c)
-                await db.execute(
-                    "DELETE FROM run WHERE run_id = %s AND thread_id = %s",
+                # The thread falls back to what it was: its error and `next` are kept.
+                await checkpoint.delete_for_rolled_back_runs([rid], c=c)
+                changed = await db.fetchrow(
+                    f"DELETE FROM run WHERE run_id = %s AND thread_id = %s RETURNING {runstatus.CHANGED}",
                     (rid, tid),
                     c=c,
                 )
                 row = await db.fetchrow(
-                    f"UPDATE thread SET updated_at = NOW(), state_updated_at = NOW(), status = {status_expr(False, None)}, "
-                    "error = %s, failed = %s, metadata = metadata || %s WHERE thread_id = %s RETURNING status",
-                    (None, False, graph_meta, tid),
+                    f"UPDATE thread SET updated_at = NOW(), state_updated_at = NOW(), status = {status_expr()}, "
+                    "metadata = metadata || %s WHERE thread_id = %s RETURNING status",
+                    (graph_meta, tid),
                     c=c,
                 )
             else:
                 # A run whose cancellation was requested ends `interrupted` even if it raced to completion.
-                await db.execute(
-                    "UPDATE run SET status = CASE WHEN cancel_action IS NULL THEN %s ELSE %s END, updated_at = NOW() "
-                    "WHERE run_id = %s",
+                refused = bool(request.refused_resume)
+                changed = await db.fetchrow(
+                    "UPDATE run SET status = CASE WHEN cancel_action IS NULL THEN %s ELSE %s END, updated_at = NOW(), "
+                    f"{runstatus.BUMP}{', refused_resume = TRUE' if refused else ''} "
+                    f"WHERE run_id = %s RETURNING {runstatus.CHANGED}",
                     (run_status, "interrupted", rid),
                     c=c,
                 )
                 failed = bool(exc) and run_status in ("error", "timeout")
-                if cp is not None:
+                if refused:
+                    # Strict resume refused the answer before anything ran: the run failed, but
+                    # the thread is still waiting on the same interrupt, with the same error or none.
+                    row = await db.fetchrow(
+                        "UPDATE thread SET updated_at = NOW(), state_updated_at = NOW(), "
+                        f"status = {status_expr(exclude_run=True)}, metadata = metadata || %s WHERE thread_id = %s RETURNING status",
+                        (rid, graph_meta, tid),
+                        c=c,
+                    )
+                elif cp is not None:
                     has_next = bool(cp.next)
                     row = await db.fetchrow(
                         "UPDATE thread SET updated_at = NOW(), state_updated_at = NOW(), "
@@ -433,6 +518,10 @@ class ThreadsServer(ThreadsServicer):
                     (tid,),
                     c=c,
                 )
+        if changed is not None:
+            await (runstatus.publish_deleted if run_status == "rollback" else runstatus.publish)(
+                [changed],
+            )
         if next_run is not None:
             await queue.enqueue_rows([next_run])
         return Empty()
@@ -528,14 +617,17 @@ class ThreadsServer(ThreadsServicer):
                 return True
             if event == "state_update":
                 return "state_update" in modes
-            if event == "metadata":
+            if "run_modes" in modes:  # everything the runs emit, their lifecycle included
+                return True
+            if event == "run_status":
+                return "lifecycle" in modes
+            if event == "metadata" and "lifecycle" in modes:
                 try:
                     d = meteorjson.loads(message)
-                    if isinstance(d, dict) and (d.get("status") == "run_done" or "attempt" in d):
-                        return "lifecycle" in modes
+                    return isinstance(d, dict) and (d.get("status") == "run_done" or "attempt" in d)
                 except meteorjson.JSONDecodeError:
-                    pass
-            return "run_modes" in modes
+                    return False
+            return False
 
         def convert(ev):
             sid, event, message, rid = ev
@@ -547,7 +639,7 @@ class ThreadsServer(ThreadsServicer):
             if not keep(event, message):
                 return None
             out = pb.StreamEvent(event_type=event, message=message, stream_id=sid)
-            if rid and rid != "*":
+            if rid:  # "*" for thread-wide events
                 out.run_id = rid
             return out
 

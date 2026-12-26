@@ -1,7 +1,7 @@
 """Run queue (Go: internal/queue, `redisQueue`).
 
 0.10.0 polled Postgres for pending runs (`SKIP LOCKED` over the whole table).
-0.19.1 keeps a *ticket per thread* in a Redis sorted set instead:
+Since 0.19 it keeps a *ticket per thread* in a Redis sorted set instead:
 
     score = level * 1e13 + due_ms                      ticket that is due
     score = 32e13 + due_ms * 64 + (level + 32)         ticket not due yet (after_seconds)
@@ -19,7 +19,7 @@ import logging
 import time
 from datetime import datetime
 
-from server.core_server import config, db, rds
+from server.core_server import config, db, rds, runstatus
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ LONG_POLL_SECS = 5
 RUN_COLUMNS = (
     "run.run_id, run.thread_id, run.assistant_id, run.created_at, run.updated_at, run.status, "
     "run.metadata, run.kwargs, run.multitask_strategy, run.langsmith_session_name, "
-    "run.cancel_reason, run.priority, run.attempts, run.drains"
+    "run.cancel_reason, run.priority, run.attempts, run.drains, run.refused_resume, run.status_generation"
 )
 
 # Shared prologue: move tickets whose due time passed out of the "future" range
@@ -89,7 +89,8 @@ return out
 )
 
 # Claim the oldest due pending run of one thread unless the thread already has a
-# running run (statement captured verbatim from the 0.19.1 server's SQL log).
+# running run.  0.20 claims a whole batch of threads in one statement; one at a time
+# here gives the same result and is easier to follow.
 _CLAIM = f"""
 WITH locked AS (
     SELECT run_id FROM run
@@ -104,7 +105,7 @@ WITH locked AS (
     )
     FOR UPDATE SKIP LOCKED
 )
-UPDATE run SET status = 'running', updated_at = NOW(), attempts = attempts + 1
+UPDATE run SET status = 'running', updated_at = NOW(), attempts = attempts + 1, {runstatus.BUMP}
 FROM locked
 WHERE run.run_id = locked.run_id AND run.status = 'pending'
 RETURNING {RUN_COLUMNS}
@@ -166,6 +167,7 @@ async def _claim(limit: int) -> list[dict]:
             if row is None:
                 continue  # thread busy or nothing pending: its ticket is re-filed when that changes
             await touch_heartbeat(row["run_id"])
+            await runstatus.publish([row])
             runs.append(row)
     return runs
 

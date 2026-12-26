@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from server.core_server import checkpoint, config, control, db, queue, rds
+from server.core_server import checkpoint, config, control, db, queue, rds, runstatus
 
 logger = logging.getLogger(__name__)
 
@@ -18,8 +18,11 @@ async def sweep_runs() -> list:
 
     1. re-file tickets for pending runs whose ticket was lost (Redis flush, crash
        between INSERT and enqueue, delayed runs that became due);
-    2. hand runs whose worker stopped heartbeating back to the queue.
+    2. hand runs whose worker stopped heartbeating back to the queue, or, when their
+       cancellation was already requested, settle them as cancelled.
     """
+    from server.core_server.servers.runs import settle_cancelled
+
     await queue.refile_delayed_without_level()
     pending = await db.fetch(
         "SELECT run_id, thread_id, created_at, priority FROM run WHERE status = 'pending' "
@@ -33,16 +36,21 @@ async def sweep_runs() -> list:
         if await control.is_alive(r["run_id"]):
             continue
         row = await db.fetchrow(
-            "UPDATE run SET status = 'pending', updated_at = NOW() WHERE run_id = %s AND status = 'running' "
+            f"UPDATE run SET status = 'pending', updated_at = NOW(), {runstatus.BUMP}, attempts = GREATEST(attempts, 1) "
+            "WHERE run_id = %s AND status = 'running' AND cancel_action IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM run_heartbeat h WHERE h.run_id = run.run_id "
             "AND h.heartbeat_at > NOW() - make_interval(secs => %s)) "
-            "RETURNING run_id, thread_id, created_at, priority",
+            f"RETURNING {runstatus.CHANGED}, created_at, priority",
             (r["run_id"], config.HEARTBEAT_TTL_SECS),
         )
         if row:
             logger.warning("Sweep: re-queued abandoned run run_id=%s", row["run_id"])
+            await runstatus.publish([row])
             await queue.enqueue_rows([row])
             swept.append(row["run_id"])
+        elif await settle_cancelled(r["run_id"], stale_secs=config.HEARTBEAT_TTL_SECS):
+            logger.warning("Sweep: settled abandoned cancelled run run_id=%s", r["run_id"])
+            swept.append(r["run_id"])
     await db.execute(
         "DELETE FROM run_heartbeat WHERE heartbeat_at <= NOW() - make_interval(secs => %s)",
         (config.HEARTBEAT_TTL_SECS,),

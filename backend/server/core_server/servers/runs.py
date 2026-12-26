@@ -1,6 +1,6 @@
 """Runs service (Go: runsServerImpl + runsRepoImpl).
 
-Life of a run in 0.19.1:
+Life of a run (each status change is also announced as a `run_status` event, see runstatus.py):
 
   Create      insert `run` (pending), mark the thread busy, file the thread's queue ticket
   Next        a worker pops due tickets and claims one pending run per thread (-> running)
@@ -17,7 +17,7 @@ import logging
 import grpc
 from google.protobuf.empty_pb2 import Empty
 
-from server.core_server import checkpoint, control, db, queue, rds, streamer
+from server.core_server import checkpoint, control, db, queue, rds, runstatus, streamer
 from server.core_server.convert import (
     MULTITASK_NAME,
     RUN_STATUS_NAME,
@@ -44,8 +44,10 @@ logger = logging.getLogger(__name__)
 
 COLS = (
     "run.run_id, run.thread_id, run.assistant_id, run.created_at, run.updated_at, run.status, run.multitask_strategy, "
-    "run.langsmith_session_name, run.cancel_reason, run.priority, run.metadata, run.kwargs"
+    "run.langsmith_session_name, run.cancel_reason, run.priority, run.refused_resume, run.metadata, run.kwargs"
 )
+# Per-run keys of `configurable` that the thread's remembered config leaves out.
+RUN_IDENTITY = ("thread_id", "graph_id", "assistant_id", "run_id", "user_id")
 FINAL = ("success", "error", "timeout", "interrupted", "rollback")
 
 
@@ -71,12 +73,15 @@ async def cancel_runs(rows: list[dict], action: str, reason: str) -> list:
     running  -> record the intent on the row and signal the worker over the
                 control channel; the worker stops and reports the final status.
     pending  -> no worker involved: `interrupt` marks them interrupted
-                (stateless ones are deleted), `rollback` deletes them.
+                (stateless ones are deleted), `rollback` deletes them.  No `done`
+                marker is stored: a reader waiting on such a run notices on its
+                next status check.
     """
     running = [r for r in rows if r["status"] == "running"]
     pending = [r for r in rows if r["status"] == "pending"]
     signalled: list[dict] = []
-    removed: list[dict] = []
+    deleted: list[dict] = []
+    interrupted: list[dict] = []
     next_runs: list[dict] = []
     async with db.tx() as c:
         if running:
@@ -101,23 +106,25 @@ async def cancel_runs(rows: list[dict], action: str, reason: str) -> list:
             ids = [r["run_id"] for r in pending]
             threads = list({r["thread_id"] for r in pending})
             if action == "rollback":
-                await checkpoint.delete_for_runs(ids, c=c)
-                removed = await db.fetch(
-                    "DELETE FROM run WHERE run_id = ANY(%s::uuid[]) AND status = 'pending' RETURNING run_id, thread_id",
+                await checkpoint.delete_for_rolled_back_runs(ids, c=c)
+                deleted = await db.fetch(
+                    "DELETE FROM run WHERE run_id = ANY(%s::uuid[]) AND status = 'pending' "
+                    f"RETURNING {runstatus.CHANGED}",
                     (ids,),
                     c=c,
                 )
             else:
-                removed = await db.fetch(
+                deleted = await db.fetch(
                     "DELETE FROM run WHERE run_id = ANY(%s::uuid[]) AND status = 'pending' AND (kwargs->>'temporary')::boolean = true "
-                    "RETURNING run_id, thread_id",
+                    f"RETURNING {runstatus.CHANGED}",
                     (ids,),
                     c=c,
                 )
-                removed += await db.fetch(
-                    "UPDATE run SET status = 'interrupted', cancel_reason = %s, updated_at = NOW() WHERE run_id = ANY(%s::uuid[]) "
+                interrupted = await db.fetch(
+                    f"UPDATE run SET status = 'interrupted', cancel_reason = %s, updated_at = NOW(), {runstatus.BUMP} "
+                    "WHERE run_id = ANY(%s::uuid[]) "
                     "AND status = 'pending' AND (kwargs->>'temporary')::boolean IS DISTINCT FROM true "
-                    "RETURNING run_id, thread_id",
+                    f"RETURNING {runstatus.CHANGED}",
                     (reason, ids),
                     c=c,
                 )
@@ -135,12 +142,64 @@ async def cancel_runs(rows: list[dict], action: str, reason: str) -> list:
                 (threads,),
                 c=c,
             )
-    for r in signalled:
+    await runstatus.publish_deleted(deleted)
+    await runstatus.publish(interrupted)
+    cancelled = [*signalled, *deleted, *interrupted]
+    for r in cancelled:
         await control.signal(str(r["thread_id"]), str(r["run_id"]), action, reason)
-    for r in removed:
-        await control.mark_done(str(r["thread_id"]), str(r["run_id"]))
     await queue.enqueue_rows(next_runs)
-    return [r["run_id"] for r in [*signalled, *removed]]
+    return [r["run_id"] for r in cancelled]
+
+
+async def settle_cancelled(run_id, *, stale_secs: int | None = None) -> bool:
+    """Finish a running run whose cancellation was requested but whose worker is gone,
+    drained or dead (Go: rollBackRunningRun and the interrupt twin next to it).
+
+    Returns False when the run is not in that state.  `stale_secs` also requires that
+    it has no heartbeat younger than that.
+    """
+    next_run = None
+    async with db.tx() as c:
+        run = await db.fetchrow(
+            "SELECT thread_id, cancel_action FROM run WHERE run_id = %s AND status = 'running' AND cancel_action IS NOT NULL "
+            "AND (%s::int IS NULL OR NOT EXISTS (SELECT 1 FROM run_heartbeat h WHERE h.run_id = run.run_id "
+            "AND h.heartbeat_at > NOW() - make_interval(secs => %s))) FOR UPDATE",
+            (run_id, stale_secs, stale_secs),
+            c=c,
+        )
+        if run is None:
+            return False
+        rollback = run["cancel_action"] == "rollback"
+        if rollback:
+            await checkpoint.delete_for_rolled_back_runs([run_id], c=c)
+            row = await db.fetchrow(
+                f"DELETE FROM run WHERE run_id = %s RETURNING {runstatus.CHANGED}",
+                (run_id,),
+                c=c,
+            )
+        else:
+            row = await db.fetchrow(
+                f"UPDATE run SET status = 'interrupted', updated_at = NOW(), {runstatus.BUMP} WHERE run_id = %s "
+                f"RETURNING {runstatus.CHANGED}",
+                (run_id,),
+                c=c,
+            )
+        thread = await db.fetchrow(
+            f"UPDATE thread SET updated_at = NOW(), status = {status_expr()} WHERE thread_id = %s RETURNING status",
+            (run["thread_id"],),
+            c=c,
+        )
+        if thread is not None and thread["status"] == "busy":
+            next_run = await db.fetchrow(
+                "SELECT run_id, thread_id, created_at, priority FROM run WHERE status = 'pending' AND thread_id = %s "
+                "ORDER BY created_at ASC LIMIT 1",
+                (run["thread_id"],),
+                c=c,
+            )
+    await (runstatus.publish_deleted if rollback else runstatus.publish)([row])
+    if next_run is not None:
+        await queue.enqueue_rows([next_run])
+    return True
 
 
 class RunsServer(RunsServicer):
@@ -254,8 +313,10 @@ class RunsServer(RunsServicer):
                     # Thread remembers the last run's effective config (minus per-run identity keys).
                     tcfg = {k: v for k, v in cfg.items() if k != "metadata"}
                     tcfg["configurable"] = {
-                        k: v for k, v in configurable.items() if k not in ("thread_id", "graph_id")
+                        k: v for k, v in configurable.items() if k not in RUN_IDENTITY
                     }
+                    if not tcfg["configurable"]:
+                        del tcfg["configurable"]
                     await db.execute(
                         "UPDATE thread SET metadata = metadata || %s, config = %s, status = 'busy', updated_at = NOW() "
                         "WHERE thread_id = %s",
@@ -288,8 +349,11 @@ class RunsServer(RunsServicer):
                     ),
                     c=c,
                 )
-        if run is not None and run["status"] == "pending":
-            await queue.enqueue_rows([run])
+        if run is not None:
+            # Before the ticket is filed, so no worker can announce `running` first.
+            await runstatus.publish([{**run, "status_generation": 0}])
+            if run["status"] == "pending":
+                await queue.enqueue_rows([run])
         runs = ([run] if run is not None else []) + inflight
         return pb.CreateRunResponse(runs=[run_to_proto(r) for r in runs])
 
@@ -310,9 +374,19 @@ class RunsServer(RunsServicer):
         if opt(request, "status") is not None:
             where.append("run.status = %s")
             params.append(RUN_STATUS_NAME.get(request.status, "pending"))
+        if (cursor := opt(request, "before")) is not None:
+            created_at, run_id = from_ts(cursor, "created_at"), uid(cursor, "run_id")
+            if opt(request, "offset"):
+                await invalid(context, "before cannot be combined with offset")
+            if created_at is None:
+                await invalid(context, "invalid before: created_at is required")
+            if run_id is None:
+                await invalid(context, "invalid before.run_id; from: UUID is required")
+            where.append("(run.created_at, run.run_id) < (%s, %s::uuid)")
+            params += [created_at, run_id]
         rows = await db.fetch(
             f"SELECT {COLS} FROM run JOIN thread USING (thread_id) WHERE {' AND '.join(where)} "
-            "ORDER BY run.created_at desc LIMIT %s OFFSET %s",
+            "ORDER BY run.created_at desc, run.run_id desc LIMIT %s OFFSET %s",
             [*params, opt(request, "limit") or 10, opt(request, "offset") or 0],
         )
         fields = _select_fields(request.select) if request.select else None
@@ -330,43 +404,71 @@ class RunsServer(RunsServicer):
         return pb.CountResponse(count=row["n"])
 
     async def Delete(self, request, context):
+        """A run that is executing is not deleted here: its worker is told to roll back, and
+        settling that rollback (Threads.SetJointStatus) removes the row."""
         rid, tid = request.run_id.value, request.thread_id.value
         f, p = auth_filter_sql(request.filters, "thread.metadata")
         async with db.tx() as c:
             if (
                 await db.fetchrow(
-                    f"SELECT 1 FROM run JOIN thread USING (thread_id) WHERE run_id = %s AND thread_id = %s AND {f}",
+                    f"SELECT 1 FROM run JOIN thread USING (thread_id) WHERE run_id = %s AND thread_id = %s AND {f} FOR UPDATE OF run",
                     [rid, tid, *p],
                     c=c,
                 )
                 is None
             ):
                 await not_found(context, "run", rid)
-            await checkpoint.delete_for_runs([rid], c=c)
             # The thread row is left alone; its status is settled by the next SetJointStatus/cancel.
-            await db.execute(
-                "DELETE FROM run WHERE run_id = %s AND thread_id = %s",
+            deleted = await db.fetch(
+                "DELETE FROM run WHERE run_id = %s AND thread_id = %s AND status <> 'running' "
+                f"RETURNING {runstatus.CHANGED}",
                 (rid, tid),
                 c=c,
             )
+            if deleted:
+                await checkpoint.delete_for_runs([rid], c=c)
+            else:
+                await db.execute(
+                    "UPDATE run SET cancel_action = 'rollback', cancel_reason = 'run deleted', updated_at = NOW() "
+                    "WHERE run_id = %s AND status = 'running'",
+                    (rid,),
+                    c=c,
+                )
+        if deleted:
+            await runstatus.publish_deleted(deleted)
+        else:
+            await control.signal(tid, rid, "rollback", "run deleted")
         return pb.UUID(value=rid)
 
     async def SetStatus(self, request, context):
-        await db.execute(
-            "UPDATE run SET status = %s, updated_at = NOW() WHERE run_id = %s",
+        row = await db.fetchrow(
+            f"UPDATE run SET status = %s, updated_at = NOW(), {runstatus.BUMP} WHERE run_id = %s "
+            f"RETURNING {runstatus.CHANGED}, created_at, priority",
             (RUN_STATUS_NAME.get(request.status, "pending"), request.run_id.value),
         )
+        if row is not None:
+            await runstatus.publish([row])
+            if row["status"] == "pending":
+                await queue.enqueue_rows([row])
         return Empty()
 
     async def Requeue(self, request, context):
-        """A worker drained a run at shutdown: count the drain, make it claimable again."""
-        row = await db.fetchrow(
-            "UPDATE run SET drains = drains + 1, status = 'pending', updated_at = NOW() WHERE run_id = %s "
-            "RETURNING run_id, thread_id, created_at, priority",
-            (request.run_id.value,),
-        )
+        """A worker drained a run at shutdown: count the drain, make it claimable again.
+        A run that was being cancelled is settled as cancelled instead."""
+        rid = request.run_id.value
+        async with db.tx() as c:
+            await db.execute("UPDATE run SET drains = drains + 1 WHERE run_id = %s", (rid,), c=c)
+            row = await db.fetchrow(
+                f"UPDATE run SET status = 'pending', updated_at = NOW(), {runstatus.BUMP} "
+                f"WHERE run_id = %s AND cancel_action IS NULL RETURNING {runstatus.CHANGED}, created_at, priority",
+                (rid,),
+                c=c,
+            )
         if row is not None:
+            await runstatus.publish([row])
             await queue.enqueue_rows([row])
+        else:
+            await settle_cancelled(rid)
         return Empty()
 
     # -- queue -----------------------------------------------------------------
@@ -555,19 +657,20 @@ class RunsServer(RunsServicer):
                 )
                 return row["status"] if row else None
 
+            # Reported in-band so an SSE client that is already streaming sees a proper error event.
+            missing = pb.StreamEvent(
+                event_type="error",
+                message=dumps(
+                    {
+                        "message": f"Run with ID '{rid}' not found. Please verify the ID is correct and the run "
+                        "hasn't been deleted or expired.",
+                        "status_code": 404,
+                    },
+                ),
+            )
             status = await run_status()
             if status is None and not join.ignore_run_not_found:
-                # Reported in-band so an SSE client that is already streaming sees a proper error event.
-                yield pb.StreamEvent(
-                    event_type="error",
-                    message=dumps(
-                        {
-                            "message": f"Run with ID '{rid}' not found. Please verify the ID is correct and the run "
-                            "hasn't been deleted or expired.",
-                            "status_code": 404,
-                        },
-                    ),
-                )
+                yield missing
                 return
 
             modes = {STREAM_MODE_NAME.get(m) for m in join.stream_modes}
@@ -601,7 +704,11 @@ class RunsServer(RunsServicer):
                             return
                         idle = 0.05  # one short grace read, then stop
                         async for ev2 in sub.events(idle_timeout=0.2):
-                            if ev2 is None or streamer.is_done(ev2[1], ev2[2]):
+                            if ev2 is None:
+                                if status is None and not join.ignore_run_not_found:
+                                    yield missing  # deleted while this reader waited
+                                return
+                            if streamer.is_done(ev2[1], ev2[2]):
                                 return
                             if streamer.id_key(ev2[0]) > last and keep(ev2[1]):
                                 yield pb.StreamEvent(

@@ -20,6 +20,9 @@ Chunked message streams (`messages`, `messages/partial|<ns>`) are deliberately
 left out: measured on a real multi-subagent run they were ~8.1k of 8.2k entries
 and 95% of 66 MB, which flooded a capped log until the earliest subagents'
 events were trimmed.  Message prose hydrates from thread state instead.
+Deleting a thread drops this log at once, and a run still executing on it can no
+longer write there (`drop_thread_log`): a deleted conversation must not linger
+for a week.
 `replay_thread` merges the two for `Threads.Stream`; `Runs.Stream` only ever
 needs the cache.
 """
@@ -34,7 +37,8 @@ from server.core_server import config, rds
 
 logger = logging.getLogger(__name__)
 
-# KEYS: cache stream, run offsets hash, publisher seq key, last-sent key, live channel, structural log
+# KEYS: cache stream, run offsets hash, publisher seq key, last-sent key, live channel, structural log,
+#       "thread deleted" marker of the run
 # ARGV: message, event, ttl_secs, run_id, seq ("" = no publisher), last_sent_ttl ("" = hidden event),
 #       structural ("1" = also append to the structural log), log maxlen, log ttl_secs
 _PUBLISH = """
@@ -51,7 +55,7 @@ local ttl = tonumber(ARGV[3])
 if seq then
   if ttl and ttl > 0 then redis.call('SET', KEYS[3], ARGV[5], 'EX', ttl) else redis.call('SET', KEYS[3], ARGV[5]) end
 end
-if ARGV[7] == '1' then
+if ARGV[7] == '1' and redis.call('EXISTS', KEYS[7]) == 0 then
   -- Same id as the cache entry, so merged replays de-duplicate exactly.  The id
   -- can only be rejected if the clock stepped back past the log's newest entry;
   -- an auto id then keeps the event at the cost of one duplicate on replay.
@@ -75,6 +79,9 @@ if redis.call('PUBSUB', 'NUMSUB', KEYS[5])[2] + redis.call('PUBSUB', 'NUMPAT') >
 end
 return id
 """
+
+# Outlives any run still executing on a deleted thread: its worker is told to stop.
+_RUN_DELETED_TTL_SECS = 24 * 3600
 
 Event = tuple[str, str, bytes, str]  # (stream_id, event, message, run_id)
 
@@ -128,13 +135,14 @@ async def publish(
     k = rds.keys
     res = await rds.client().eval(
         _PUBLISH,
-        6,
+        7,
         k.stream_cache(thread_id),
         k.run_offsets(thread_id),
         k.publisher_seq(thread_id, publisher_id),
         k.last_sent(thread_id),
         k.channel_run_stream(thread_id, rid),
         k.thread_events(thread_id),
+        k.run_deleted(rid),
         message,
         event,
         config.STREAM_TTL_SECS,
@@ -311,6 +319,44 @@ class Subscription:
             if frame is None:
                 continue
             yield (frame[0], frame[1], frame[2], run_id_from_channel(msg.get("channel", b"")))
+
+
+async def bounds(thread_id: str) -> tuple[str | None, str | None]:
+    """(oldest stored event, newest id issued) of a thread's stream; None when unknown.
+
+    Once the stored events expired, `last_sent` still tells what the last id was.
+    """
+    r = rds.client()
+    cache = rds.keys.stream_cache(thread_id)
+    first = await r.xrange(cache, "-", "+", count=1)
+    last = await r.xrevrange(cache, "+", "-", count=1)
+    ids = [_s(last[0][0])] if last else []
+    if sent := await r.get(rds.keys.last_sent(thread_id)):
+        ids.append(_s(sent))
+    return (_s(first[0][0]) if first else None), (max(ids, key=id_key) if ids else None)
+
+
+async def run_offsets(thread_id: str) -> dict[str, str]:
+    """Run id -> id of the run's first stored event.  Read it after `bounds`, so a run
+    missing here has no event at or before the newest id."""
+    return {
+        _s(k): _s(v)
+        for k, v in (await rds.client().hgetall(rds.keys.run_offsets(thread_id))).items()
+    }
+
+
+async def drop_thread_log(thread_id: str, running: list[str]) -> None:
+    """Drop the week-long log of a deleted thread whose `running` runs have not stopped yet.
+
+    The 120 s cache stays, so their workers can publish the end and readers can
+    read it.  The markers come first: a publish that beats them is removed with
+    the log, and any later one skips it.
+    """
+    k = rds.keys
+    r = rds.client()
+    for run_id in running:
+        await r.set(k.run_deleted(run_id), 1, ex=_RUN_DELETED_TTL_SECS)
+    await r.unlink(k.thread_events(thread_id), k.thread_events_legacy(thread_id))
 
 
 async def delete_cached_events(thread_id: str) -> None:

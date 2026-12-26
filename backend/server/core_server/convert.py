@@ -234,11 +234,11 @@ def thread_to_proto(row: dict, fields: set[str] | None = None) -> pb.Thread:
         status=THREAD_STATUS.get(row.get("status") or "idle", ets.idle),
         metadata=pb.Fragment(value=dumps(row.get("metadata") or {}) if "metadata" in sel else null),
         config=pb.Fragment(value=dumps(row.get("config") or {}) if "config" in sel else null),
-        values=pb.Fragment(value=dumps(row.get("values") or {}) if "values" in sel else null),
+        values=pb.Fragment(value=dumps(row.get("values")) if "values" in sel else null),
     )
     if "error" in sel:
         err = row.get("error")
-        t.error.CopyFrom(pb.Fragment(value=bytes(err) if err else b"{}"))
+        t.error.CopyFrom(pb.Fragment(value=bytes(err) if err else null))
     else:
         t.error.CopyFrom(pb.Fragment(value=null))
     for name in ("created_at", "updated_at"):
@@ -340,6 +340,7 @@ def run_to_proto(row: dict, fields: set[str] | None = None) -> pb.Run:
         r.cancel_reason = row["cancel_reason"]
     if row.get("priority"):
         r.priority = row["priority"]
+    r.refused_resume = bool(row.get("refused_resume"))
     return r
 
 

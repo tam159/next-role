@@ -1,12 +1,13 @@
 """Redis client, key names and locks (Go: internal/redis, pubsub/redis KeyFormatter).
 
-Key layout observed from the 0.19.1 server (no REDIS_KEY_PREFIX):
+Key layout observed from the 0.19.1 server, unchanged in 0.20.7 (no REDIS_KEY_PREFIX):
 
     run:queue:threads                     ZSET  one "ticket" per thread with a due run
     run:queue                             LIST  wake-ups for workers blocked in Runs.Next
     run:{run_id}:running                  STR   worker heartbeat (EX 120)
     thread:{t}:cache                      STREAM every published event of the thread (replay)
     thread:{t}:events:v2                  STREAM structural events only, kept for a week (replay)
+    run:{run_id}:deleted                  STR   the run's thread was deleted mid-run (EX 1 day)
     thread:{t}:run_offsets                HASH  run_id -> first stream id of that run
     thread:{t}:pub:{publisher_id}         STR   last seq published (idempotent retries)
     thread:{t}:last_sent                  STR   id of the last event readers will get
@@ -52,6 +53,10 @@ class keys:
     @staticmethod
     def thread_events(thread_id) -> str:
         return f"{_PREFIX}thread:{thread_id}:events:v2"
+
+    @staticmethod
+    def run_deleted(run_id) -> str:
+        return f"{_PREFIX}run:{run_id}:deleted"
 
     @staticmethod
     def thread_events_legacy(thread_id) -> str:

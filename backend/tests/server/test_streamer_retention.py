@@ -113,8 +113,9 @@ async def test_publish_appends_structural_events_to_the_log(monkeypatch) -> None
     await streamer.publish(TID, "r", "messages/partial|tools:abc", b"{}")
 
     (_, numkeys, args), (_, _, chunk_args) = fake.evals
-    assert numkeys == 6
+    assert numkeys == 7
     assert args[5] == rds.keys.thread_events(TID)
+    assert args[6] == rds.keys.run_deleted("r")
     # ARGV[7..9]: structural flag, log cap, log ttl
     assert args[-3:] == ("1", config.THREAD_EVENTS_MAXLEN, config.THREAD_EVENTS_TTL_SECS)
     assert chunk_args[-3] == "0"
@@ -124,6 +125,8 @@ def test_publish_script_logs_under_the_cache_entry_id() -> None:
     script = streamer._PUBLISH  # noqa: SLF001
     assert "redis.pcall('XADD', KEYS[6], 'MAXLEN', '~', ARGV[8], id," in script
     assert "redis.call('EXPIRE', KEYS[6], ARGV[9])" in script
+    # Runs of a deleted thread no longer write to it.
+    assert "if ARGV[7] == '1' and redis.call('EXISTS', KEYS[7]) == 0 then" in script
 
 
 async def test_replay_thread_reads_the_log_before_the_cache(monkeypatch) -> None:
