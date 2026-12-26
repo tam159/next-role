@@ -2,7 +2,7 @@ import os
 from collections.abc import Callable
 from typing import Annotated, TypeVar, cast, get_args, get_origin
 
-import orjson
+import meteorjson
 from pydantic import TypeAdapter
 from typing_extensions import TypeForm
 
@@ -17,7 +17,7 @@ TD = TypeVar("TD")
 def parse_json(json: str | None, schema: TypeAdapter | None = None) -> dict | None:
     if not json:
         return None
-    parsed = schema.validate_json(json) if schema else orjson.loads(json)
+    parsed = schema.validate_json(json) if schema else meteorjson.loads(json)
     if hasattr(parsed, "model_dump"):
         parsed = parsed.model_dump(exclude_none=True)
     return parsed or None
@@ -72,7 +72,7 @@ def parse_checkpointer(value: str | None) -> CheckpointerConfig | None:
         if raw is None:
             return None
     else:
-        raw = orjson.loads(value)
+        raw = meteorjson.loads(value)
         if not isinstance(raw, dict):
             raise ValueError("CheckpointerConfig must be a JSON object")
 

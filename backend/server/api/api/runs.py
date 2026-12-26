@@ -4,7 +4,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlencode
 from uuid import UUID
 
-import orjson
+import meteorjson
 import structlog
 from starlette.datastructures import QueryParams
 from starlette.exceptions import HTTPException
@@ -71,10 +71,10 @@ def parse_stream_mode_param(stream_mode_param: str | None) -> list[str]:
     # Try to parse as JSON array first
     if stream_mode_param.startswith("["):
         try:
-            parsed = orjson.loads(stream_mode_param)
+            parsed = meteorjson.loads(stream_mode_param)
             if isinstance(parsed, list):
                 return parsed
-        except orjson.JSONDecodeError, ValueError:
+        except meteorjson.JSONDecodeError, ValueError:
             pass
     # Single value
     return [stream_mode_param]
@@ -144,8 +144,8 @@ def _interrupts_in(chunk: bytes) -> list[Any]:
     if _INTERRUPT_TOKEN not in chunk:
         return []
     try:
-        payload = orjson.loads(chunk)
-    except orjson.JSONDecodeError:
+        payload = meteorjson.loads(chunk)
+    except meteorjson.JSONDecodeError:
         return []
     if not isinstance(payload, dict):
         return []
@@ -194,9 +194,9 @@ def _merge_feedback(body: bytes, feedback: bytes | None) -> bytes:
     """
     if feedback is None:
         return body
-    result = orjson.loads(body)
-    result["__feedback__"] = orjson.loads(feedback)
-    return orjson.dumps(result)
+    result = meteorjson.loads(body)
+    result["__feedback__"] = meteorjson.loads(feedback)
+    return meteorjson.dumps(result)
 
 
 def _merge_interrupts(chunks: list[bytes]) -> bytes:
@@ -204,7 +204,7 @@ def _merge_interrupts(chunks: list[bytes]) -> bytes:
     for chunk in chunks:
         interrupts.extend(_interrupts_in(chunk))
 
-    return orjson.dumps({_INTERRUPT_KEY: interrupts})
+    return meteorjson.dumps({_INTERRUPT_KEY: interrupts})
 
 
 class _RunResult:
@@ -219,7 +219,7 @@ class _RunResult:
 
     def absorb(self, mode: bytes, chunk: bytes) -> None:
         if mode == b"error":
-            self._latest = orjson.dumps({"__error__": orjson.Fragment(chunk)})
+            self._latest = meteorjson.dumps({"__error__": meteorjson.Fragment(chunk)})
             self._errored = True
         elif mode == b"feedback":
             self._feedback = chunk
@@ -238,7 +238,7 @@ class _RunResult:
         if values is not None:
             return _merge_feedback(values, self._feedback)
         if self._feedback is not None:
-            return orjson.dumps({"__feedback__": orjson.loads(self._feedback)})
+            return meteorjson.dumps({"__feedback__": meteorjson.loads(self._feedback)})
         return b"{}"
 
     async def _final_values(self) -> bytes | None:

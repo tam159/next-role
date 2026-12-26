@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import jsonschema_rs
 import mcp_types as types
-import orjson
+import meteorjson
 import structlog
 from mcp.shared.exceptions import MCPError
 from pydantic import TypeAdapter, ValidationError
@@ -174,7 +174,7 @@ class AnswerPrompt:
         schema = _answer_schema(text, interrupt.get("response_schema"))
         with _unaskable_schemas():
             form = FormSchema.wrapping(schema)
-        message = text or orjson.dumps(value).decode()
+        message = text or meteorjson.dumps(value).decode()
         return cls(FormQuestion(f"answer-{digest(value, schema)}", message, form))
 
     @property
@@ -593,7 +593,7 @@ def _review_schema(
     if MESSAGE_DECISIONS.intersection(decisions):
         fields["message"] = REVIEW_MESSAGE
     if "edit" in decisions:
-        fields["args"] = {**REVIEW_ARGS, "default": orjson.dumps(args).decode()}
+        fields["args"] = {**REVIEW_ARGS, "default": meteorjson.dumps(args).decode()}
     return {"type": "object", "properties": fields, "required": ["decision"]}
 
 
@@ -618,8 +618,8 @@ def _decision(
 
 def _json_object(text: str) -> dict[str, JsonValue]:
     try:
-        value = orjson.loads(text)
-    except orjson.JSONDecodeError:
+        value = meteorjson.loads(text)
+    except meteorjson.JSONDecodeError:
         value = None
     if not isinstance(value, dict):
         raise InvalidAnswer("Edited arguments must be a JSON object")

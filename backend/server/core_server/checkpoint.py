@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-import orjson
+import meteorjson
 import ormsgpack
 from langgraph.checkpoint.base import writes_sort_key
 from langgraph.checkpoint.postgres.base import BasePostgresSaver
@@ -112,8 +112,8 @@ def _inline(typed: tuple[str, bytes]) -> tuple[bool, Any]:
         return True, ormsgpack.unpackb(b)
     if t == "json":
         try:
-            v = orjson.loads(b)
-        except orjson.JSONDecodeError:
+            v = meteorjson.loads(b)
+        except meteorjson.JSONDecodeError:
             return False, None
         if v is None or isinstance(v, (str, int, float, bool)):
             return True, v
@@ -149,7 +149,7 @@ def build_metadata(config_pb: epb.EngineRunnableConfig, meta_pb: epb.CheckpointM
         out["source"] = source
     for k, raw in meta_pb.extras.items():
         if k not in TRANSIENT_KEYS:
-            out[k] = orjson.loads(raw)
+            out[k] = meteorjson.loads(raw)
     if meta_pb.HasField("run_id") and not is_update:
         out.setdefault("run_id", meta_pb.run_id)
     return out
@@ -248,7 +248,7 @@ def row_to_tuple(row: dict, channels: set[str] | None = None) -> epb.CheckpointT
         cp.updated_channels.extend(doc["updated_channels"])
     for k, v in (doc.get("channel_values") or {}).items():
         if channels is None or k in channels:
-            cp.channel_values[k].CopyFrom(_channel_value("json", orjson.dumps(v)))
+            cp.channel_values[k].CopyFrom(_channel_value("json", meteorjson.dumps(v)))
     for item in row.get("channel_values") or []:
         channel, t, blob = bytes(item[0]).decode(), bytes(item[1]).decode(), item[2]
         if t != "empty" and (channels is None or channel in channels):
@@ -265,7 +265,7 @@ def row_to_tuple(row: dict, channels: set[str] | None = None) -> epb.CheckpointT
         m.run_id = str(meta["run_id"])
     for k, v in meta.items():
         if k not in _NOT_EXTRAS:
-            m.extras[k] = orjson.dumps(v)
+            m.extras[k] = meteorjson.dumps(v)
 
     out = epb.CheckpointTuple(
         config=epb.EngineRunnableConfig(thread_id=tid, checkpoint_ns=ns, checkpoint_id=cid),
@@ -324,7 +324,7 @@ async def list_tuples(request) -> list[epb.CheckpointTuple]:
         if cfg.HasField("checkpoint_id") and cfg.checkpoint_id:
             where.append("checkpoint_id = %s")
             params.append(cfg.checkpoint_id)
-    if request.filter_json and (flt := orjson.loads(request.filter_json)):
+    if request.filter_json and (flt := meteorjson.loads(request.filter_json)):
         where.append("metadata @> %s")
         params.append(jsonb(flt))
     if request.HasField("before") and request.before.checkpoint_id:
@@ -480,7 +480,7 @@ def assemble_delta_entries(
                 entry.seed.CopyFrom(_channel_value(*blob))
             elif ch in seed_inline_by_ch:
                 # Inline primitive: lives in the checkpoint row, so FETCH has no row for it.
-                entry.seed.CopyFrom(_channel_value("json", orjson.dumps(seed_inline_by_ch[ch])))
+                entry.seed.CopyFrom(_channel_value("json", meteorjson.dumps(seed_inline_by_ch[ch])))
         out[ch] = entry
     return out
 

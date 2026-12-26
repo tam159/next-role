@@ -12,7 +12,7 @@ from uuid import UUID
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-import orjson
+import meteorjson
 import structlog
 from google.protobuf import field_mask_pb2
 from grpc.aio import AioRpcError
@@ -189,7 +189,7 @@ def fragment_to_value(fragment: pb.Fragment | None) -> Any:
         return None
     try:
         return json_loads(fragment.value)
-    except orjson.JSONDecodeError:
+    except meteorjson.JSONDecodeError:
         logger.warning("Failed to decode fragment", fragment=fragment.value)
         return None
 

@@ -26,7 +26,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-import orjson
+import meteorjson
 import structlog
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
@@ -80,7 +80,7 @@ _THREAD_STREAM_FAILED_DATA = json_dumpb(
 
 
 def _json_response(content: Any, *, status_code: int = 200) -> Response:
-    """JSON response backed by the repo's orjson helper.
+    """JSON response backed by the repo's meteorjson helper.
 
     Starlette's default ``JSONResponse`` uses stdlib ``json`` which cannot
     serialize ``UUID`` / ``datetime`` / ``bytes`` — values that regularly
@@ -154,7 +154,7 @@ async def _thread_events(request: Request) -> Response:
     thread_id = request.path_params["thread_id"]
     thread_uuid = validate_uuid(thread_id, "Invalid thread ID: must be a UUID")
     try:
-        body = orjson.loads(await request.body())
+        body = meteorjson.loads(await request.body())
     except Exception:
         return _json_response({"detail": "Invalid JSON body"}, status_code=400)
 
@@ -348,7 +348,7 @@ async def _thread_command(request: Request) -> Response:
     """
     thread_id = request.path_params["thread_id"]
     try:
-        payload = orjson.loads(await request.body())
+        payload = meteorjson.loads(await request.body())
     except Exception:
         return _json_response({"detail": "Invalid JSON body"}, status_code=400)
 
@@ -432,7 +432,7 @@ async def _thread_websocket(websocket: WebSocket) -> None:
         awaiting_thread = True
 
     async def ws_send_event(event: dict[str, Any]) -> None:
-        await websocket.send_text(orjson.dumps(event).decode("utf-8"))
+        await websocket.send_text(meteorjson.dumps(event).decode("utf-8"))
 
     manager = _make_manager(thread_id, send_event=ws_send_event)
 
@@ -459,7 +459,7 @@ async def _thread_websocket(websocket: WebSocket) -> None:
         while True:
             raw = await websocket.receive_text()
             try:
-                payload = orjson.loads(raw)
+                payload = meteorjson.loads(raw)
             except Exception:
                 await websocket.send_json(
                     {
@@ -490,7 +490,7 @@ async def _thread_websocket(websocket: WebSocket) -> None:
                 await websocket.close(code=4404)
                 return
             response = await manager.handle_command(payload)
-            await websocket.send_text(orjson.dumps(response).decode("utf-8"))
+            await websocket.send_text(meteorjson.dumps(response).decode("utf-8"))
             if awaiting_thread and response.get("type") == "success":
                 try:
                     auth_filters = await Threads.Stream.check_thread_stream_auth(

@@ -14,7 +14,7 @@ from itertools import filterfalse
 from typing import Any, NamedTuple, TypeGuard
 from uuid import UUID, uuid5
 
-import orjson
+import meteorjson
 import structlog
 from langchain_core.embeddings import Embeddings  # noqa: TC002
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -502,8 +502,8 @@ def _load_graph_config_from_env() -> dict | None:
     if not config_str:
         return None
     try:
-        config_per_id = orjson.loads(config_str)
-    except orjson.JSONDecodeError as e:
+        config_per_id = meteorjson.loads(config_str)
+    except meteorjson.JSONDecodeError as e:
         raise ValueError(
             "Provided environment variable LANGGRAPH_CONFIG must be a valid JSON object"
             f"\nFound: {config_str}",
@@ -539,8 +539,8 @@ async def collect_graphs_from_env(
         # graphs-config can be either a mapping from graph id to path where the graph
         # is defined or graph id to a dictionary containing information about the graph.
         try:
-            graphs_config = orjson.loads(paths_str)
-        except orjson.JSONDecodeError as e:
+            graphs_config = meteorjson.loads(paths_str)
+        except meteorjson.JSONDecodeError as e:
             raise ValueError(
                 "LANGSERVE_GRAPHS must be a valid JSON object."
                 f"\nFound: {paths_str}"
@@ -784,8 +784,8 @@ def graph_file_module_names() -> set[str]:
     if not paths_str:
         return {_module_name_for_path(p) for p in glob.glob("/graphs/*.py")}
     try:
-        graphs = orjson.loads(paths_str)
-    except orjson.JSONDecodeError:
+        graphs = meteorjson.loads(paths_str)
+    except meteorjson.JSONDecodeError:
         return set()
     if not isinstance(graphs, dict):
         return set()

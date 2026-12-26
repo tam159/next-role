@@ -6,7 +6,7 @@ import math
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
-import orjson
+import meteorjson
 from google.protobuf import empty_pb2
 from langgraph.store.base import (
     GetOp,
@@ -124,7 +124,7 @@ def _filter_to_conditions(
                         store_pb2.FilterCondition(
                             key=key,
                             op=op,
-                            operand=orjson.dumps(op_val).decode(),
+                            operand=meteorjson.dumps(op_val).decode(),
                         ),
                     )
                 elif op_name in _FILTER_OP_BY_NAME:
@@ -142,7 +142,7 @@ def _filter_to_conditions(
                 store_pb2.FilterCondition(
                     key=key,
                     op=store_pb2.FILTER_OP_EQ,
-                    operand=orjson.dumps(value).decode(),
+                    operand=meteorjson.dumps(value).decode(),
                 ),
             )
     return conditions
@@ -175,7 +175,7 @@ def op_to_proto(
         put_kwargs: dict[str, Any] = {
             "namespace": list(op.namespace),
             "key": str(op.key),
-            "value_json": orjson.dumps(op.value),
+            "value_json": meteorjson.dumps(op.value),
             "ttlMinutes": _ttl_to_proto_minutes(op.ttl),
             "ttlMinutesExact": op.ttl or 0.0,
         }
@@ -234,7 +234,7 @@ def op_from_proto(msg: store_pb2.Op) -> Op:
         return PutOp(
             namespace=tuple(p.namespace),
             key=p.key,
-            value=orjson.loads(p.value_json),
+            value=meteorjson.loads(p.value_json),
             ttl=ttl,
         )
     if kind == "delete":
@@ -314,7 +314,7 @@ def _item_to_proto(item: Item) -> store_pb2.Item:
     return store_pb2.Item(
         namespace=list(item.namespace),
         key=item.key,
-        value_json=orjson.dumps(item.value),
+        value_json=meteorjson.dumps(item.value),
         created_at=_format_dt(item.created_at),
         updated_at=_format_dt(item.updated_at),
     )
@@ -324,7 +324,7 @@ def _item_from_proto(msg: store_pb2.Item) -> Item:
     return Item(
         namespace=tuple(msg.namespace),
         key=msg.key,
-        value=orjson.loads(msg.value_json),
+        value=meteorjson.loads(msg.value_json),
         created_at=datetime.fromisoformat(msg.created_at),
         updated_at=datetime.fromisoformat(msg.updated_at),
     )
@@ -334,7 +334,7 @@ def _search_item_to_proto(item: SearchItem) -> store_pb2.SearchItem:
     kwargs: dict[str, Any] = {
         "namespace": list(item.namespace),
         "key": item.key,
-        "value_json": orjson.dumps(item.value),
+        "value_json": meteorjson.dumps(item.value),
         "created_at": _format_dt(item.created_at),
         "updated_at": _format_dt(item.updated_at),
     }
@@ -347,7 +347,7 @@ def _search_item_from_proto(msg: store_pb2.SearchItem) -> SearchItem:
     return SearchItem(
         namespace=tuple(msg.namespace),
         key=msg.key,
-        value=orjson.loads(msg.value_json),
+        value=meteorjson.loads(msg.value_json),
         created_at=datetime.fromisoformat(msg.created_at),
         updated_at=datetime.fromisoformat(msg.updated_at),
         score=msg.score if msg.HasField("score") else None,

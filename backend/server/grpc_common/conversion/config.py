@@ -1,7 +1,7 @@
 import logging
 from typing import TYPE_CHECKING, Any, cast
 
-import orjson
+import meteorjson
 from langchain_core.runnables import RunnableConfig
 
 from server.grpc_common import conversion
@@ -51,7 +51,7 @@ def config_from_proto(
 
     metadata = {}
     for k, v in config_proto.metadata_json.items():
-        metadata[k] = orjson.loads(v)
+        metadata[k] = meteorjson.loads(v)
     if config_proto.HasField("run_attempt"):
         metadata["run_attempt"] = config_proto.run_attempt
     if config_proto.HasField("server_run_id"):
@@ -75,7 +75,7 @@ def config_from_proto(
 
     if config_proto.extra_json:
         for k, v in config_proto.extra_json.items():
-            config[k] = orjson.loads(v)  # type: ignore[invalid-key]  # ty: ignore[invalid-key]
+            config[k] = meteorjson.loads(v)  # type: ignore[invalid-key]  # ty: ignore[invalid-key]
 
     return config
 
@@ -135,7 +135,7 @@ def _configurable_from_proto(
         runtime_proto = config_proto.runtime
         configurable[CONFIG_KEY_RUNTIME] = {
             "context": (
-                orjson.loads(runtime_proto.langgraph_context_json)
+                meteorjson.loads(runtime_proto.langgraph_context_json)
                 if runtime_proto.HasField("langgraph_context_json")
                 else None
             ),
@@ -157,7 +157,7 @@ def _configurable_from_proto(
 
     if len(config_proto.extra_configurable_json) > 0:
         for k, v in config_proto.extra_configurable_json.items():
-            configurable[k] = orjson.loads(v)
+            configurable[k] = meteorjson.loads(v)
 
     # Add run_id to configurable - this is the tracing run ID
     if config_proto.HasField("run_id") and config_proto.run_id:
@@ -198,7 +198,7 @@ def config_to_proto(
             pb_config.server_run_id = str(v)
         else:
             try:
-                pb_config.metadata_json[k] = orjson.dumps(
+                pb_config.metadata_json[k] = meteorjson.dumps(
                     v,
                     default=_default_serializer,
                 )
@@ -242,7 +242,7 @@ def config_to_proto(
         extra_json = {}
         for k, v in extra.items():
             try:
-                extra_json[k] = orjson.dumps(v, default=_default_serializer)
+                extra_json[k] = meteorjson.dumps(v, default=_default_serializer)
             except Exception:
                 logger.warning(
                     "Ignoring unserializable extra config value",
@@ -327,7 +327,7 @@ def _inject_configurable_into_proto(
             extra[key] = value
     for k, v in extra.items():
         try:
-            proto.extra_configurable_json[k] = orjson.dumps(
+            proto.extra_configurable_json[k] = meteorjson.dumps(
                 v,
                 default=_default_serializer,
             )
@@ -372,4 +372,4 @@ def convert_dict_to_json_bytes(content: dict[str, Any] | Any) -> bytes | None:
         # Try to convert to dict using vars()
         context_dict = vars(content) if hasattr(content, "__dict__") else {}
 
-    return orjson.dumps(context_dict)
+    return meteorjson.dumps(context_dict)

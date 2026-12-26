@@ -4,7 +4,7 @@ import contextlib
 from collections.abc import AsyncIterator
 
 import httpx
-import orjson
+import meteorjson
 from langgraph_sdk.schema import StreamPart
 
 BytesLike = bytes | bytearray | memoryview
@@ -92,7 +92,7 @@ class SSEDecoder:
 
             sse = StreamPart(
                 event=self._event,
-                data=orjson.loads(self._data) if self._data else None,
+                data=meteorjson.loads(self._data) if self._data else None,
             )
 
             # NOTE: as per the SSE spec, do not reset last_event_id.

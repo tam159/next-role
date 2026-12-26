@@ -12,7 +12,7 @@ import re
 from datetime import datetime, timezone
 
 import grpc
-import orjson
+import meteorjson
 from google.protobuf.empty_pb2 import Empty
 
 from server.core_server import db
@@ -101,7 +101,7 @@ async def _get(c, op) -> spb.OpResult:
         item=spb.Item(
             namespace=list(op.namespace),
             key=row["key"],
-            value_json=orjson.dumps(row["value"]),
+            value_json=meteorjson.dumps(row["value"]),
             created_at=_iso(row["created_at"]),
             updated_at=_iso(row["updated_at"]),
         ),
@@ -118,9 +118,9 @@ async def _search(c, op) -> spb.OpResult:
         if f.op in _CMP:  # range ops compare the text form, like the reference server
             operand = f.operand
             try:
-                decoded = orjson.loads(operand)
+                decoded = meteorjson.loads(operand)
                 operand = decoded if isinstance(decoded, str) else operand
-            except orjson.JSONDecodeError:
+            except meteorjson.JSONDecodeError:
                 pass
             where.append(f"value->>%s {_CMP[f.op]} %s")
             params += [f.key, operand]
@@ -146,7 +146,7 @@ async def _search(c, op) -> spb.OpResult:
                 spb.SearchItem(
                     namespace=r["prefix"].split("."),
                     key=r["key"],
-                    value_json=orjson.dumps(r["value"]),
+                    value_json=meteorjson.dumps(r["value"]),
                     created_at=_iso(r["created_at"]),
                     updated_at=_iso(r["updated_at"]),
                 )

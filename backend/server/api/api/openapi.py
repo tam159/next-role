@@ -3,7 +3,7 @@ import logging
 import typing
 from functools import lru_cache
 
-import orjson
+import meteorjson
 
 from server.api import config
 from server.api.api.mcp import MCP_SERVED
@@ -110,7 +110,7 @@ def get_openapi_spec() -> bytes:
         # Remove the A2A tag definition
         final["tags"] = [t for t in final.get("tags", []) if t.get("name") != "A2A"]
 
-    return orjson.dumps(final)
+    return meteorjson.dumps(final)
 
 
 def merge_openapi_specs(spec_a: dict, spec_b: dict) -> dict:

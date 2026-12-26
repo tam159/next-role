@@ -21,7 +21,7 @@ from typing import Any, Literal, NamedTuple, cast, overload
 from zoneinfo import ZoneInfo
 
 import cloudpickle
-import orjson
+import meteorjson
 import structlog
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.errors import (
@@ -74,10 +74,10 @@ def decimal_encoder(dec_value: Decimal) -> int | float:
 
 
 def default(obj):
-    # Only need to handle types that orjson doesn't serialize by default
-    # https://github.com/ijl/orjson#serialize
+    # Only need to handle types that meteorjson doesn't serialize by default
+    # https://github.com/ijl/meteorjson#serialize
     if isinstance(obj, Fragment):
-        return orjson.Fragment(obj.buf)
+        return meteorjson.Fragment(obj.buf)
     if isinstance(obj, Send):
         return {"node": obj.node, "args": obj.arg}
     if hasattr(obj, "model_dump") and callable(obj.model_dump) and not isinstance(obj, type):
@@ -143,7 +143,7 @@ def default(obj):
     return None
 
 
-_option = orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NON_STR_KEYS
+_option = meteorjson.OPT_SERIALIZE_NUMPY | meteorjson.OPT_NON_STR_KEYS
 
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -173,11 +173,11 @@ def _sanitise(o: Any) -> Any:
 
 def json_dumpb(obj) -> bytes:
     try:
-        dumped = orjson.dumps(obj, default=default, option=_option)
+        dumped = meteorjson.dumps(obj, default=default, option=_option)
     except TypeError as e:
         if "surrogates not allowed" not in str(e):
             raise
-        dumped = orjson.dumps(_sanitise(obj), default=default, option=_option)
+        dumped = meteorjson.dumps(_sanitise(obj), default=default, option=_option)
     if rb"\u0000" not in dumped:
         return dumped  # fast path — no null bytes
     # Replace with U+FFFD (replacement character) instead of stripping,
@@ -199,7 +199,7 @@ def json_loads(content: bytes | Fragment | dict) -> Any:
         content = content.buf
     if isinstance(content, dict):
         return content
-    return orjson.loads(content)
+    return meteorjson.loads(content)
 
 
 @overload
@@ -222,7 +222,7 @@ def json_loads_optional(content: bytes | None) -> Any | None:
     return json_loads(content)
 
 
-# Do not use. orjson holds the GIL the entire time it's running anyway.
+# Do not use. meteorjson holds the GIL the entire time it's running anyway.
 async def ajson_loads(content: bytes | Fragment) -> Any:
     return await asyncio.to_thread(json_loads, content)
 

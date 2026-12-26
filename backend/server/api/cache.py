@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Generic, Literal, TypedDict, TypeVar, cast
 
-import orjson
+import meteorjson
 
 from server.api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
 from server.api.utils.cache import LRUCache
@@ -110,7 +110,7 @@ class SWRResult(Generic[T]):
 async def cache_get(key: str) -> Any | None:
     """Get a value from the cache."""
     val = await _cache_get(key)
-    return orjson.loads(val) if val is not None else None
+    return meteorjson.loads(val) if val is not None else None
 
 
 async def cache_set(key: str, value: Any, ttl: timedelta | None = None) -> None:
@@ -123,7 +123,7 @@ async def cache_set(key: str, value: Any, ttl: timedelta | None = None) -> None:
             `None` or zero defaults to MAX_CACHE_TTL.
     """
     ttl = _clamp_ttl(ttl)
-    await _cache_set(key, orjson.dumps(value), ttl)
+    await _cache_set(key, meteorjson.dumps(value), ttl)
 
 
 class _SWREntry(TypedDict):

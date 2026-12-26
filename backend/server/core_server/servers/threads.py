@@ -13,7 +13,7 @@ import logging
 import re
 
 import grpc
-import orjson
+import meteorjson
 from google.protobuf.empty_pb2 import Empty
 
 from server.core_server import checkpoint, db, queue, streamer
@@ -530,10 +530,10 @@ class ThreadsServer(ThreadsServicer):
                 return "state_update" in modes
             if event == "metadata":
                 try:
-                    d = orjson.loads(message)
+                    d = meteorjson.loads(message)
                     if isinstance(d, dict) and (d.get("status") == "run_done" or "attempt" in d):
                         return "lifecycle" in modes
-                except orjson.JSONDecodeError:
+                except meteorjson.JSONDecodeError:
                     pass
             return "run_modes" in modes
 

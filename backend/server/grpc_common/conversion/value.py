@@ -1,6 +1,6 @@
 from typing import Any, cast
 
-import orjson
+import meteorjson
 from langgraph.types import Command, Send
 
 from server.grpc_common import serde
@@ -12,7 +12,7 @@ def serialized_value_from_proto(value: engine_common_pb2.SerializedValue) -> Any
     if value.encoding == "json":
         # For JSON payload from core server, we deserialize as a raw JSON format.
         # This will avoid using deserializer from serde which will recursively revive the JSON blobs from legacy JSON serializer
-        return orjson.loads(value.value)
+        return meteorjson.loads(value.value)
     deserializer = serde.get_serializer()
     return deserializer.loads_typed((value.encoding, value.value))
 

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import grpc
 import grpc.aio
-import orjson
+import meteorjson
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
     ChannelVersions,
@@ -118,7 +118,7 @@ class GrpcCheckpointer(BaseCheckpointSaver):
         context = self._encryption_context_provider()
         if not context:
             return {}
-        return {key: orjson.dumps(value) for key, value in context.items()}
+        return {key: meteorjson.dumps(value) for key, value in context.items()}
 
     def _scoped(self) -> AbstractContextManager[None]:
         """Bind ``self._serializer`` for the duration of a conversion call."""

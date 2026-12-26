@@ -11,7 +11,7 @@ import functools
 import hashlib
 from typing import TYPE_CHECKING, Any
 
-import orjson
+import meteorjson
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 
 from server.api.encryption.shared import (
@@ -118,7 +118,7 @@ class AesEncryptionInstance:
 
     def encrypt_value(self, value: Any) -> str:
         """Encrypt a JSON-serializable value, returning prefixed ciphertext."""
-        plaintext = orjson.dumps(value)
+        plaintext = meteorjson.dumps(value)
         _, encrypted_blob = self._cipher.encrypt(plaintext)
         encoded = base64.b64encode(encrypted_blob).decode("ascii")
         return f"{AES_ENCRYPTED_PREFIX}{encoded}"
@@ -129,7 +129,7 @@ class AesEncryptionInstance:
             raise ValueError(f"Expected prefix '{AES_ENCRYPTED_PREFIX}'")
         encrypted_blob = base64.b64decode(encrypted[len(AES_ENCRYPTED_PREFIX) :])
         plaintext = self._cipher.decrypt("aes", encrypted_blob)
-        return orjson.loads(plaintext)
+        return meteorjson.loads(plaintext)
 
     def encrypt_json(self, data: dict[str, Any]) -> dict[str, Any]:
         """Encrypt allowlisted keys in a JSON dict."""

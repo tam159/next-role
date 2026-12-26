@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import grpc
-import orjson
+import meteorjson
 import structlog
 from langgraph_sdk import EncryptionContext
 
@@ -52,7 +52,7 @@ def _parse_metadata(metadata: dict[str, bytes]) -> dict[str, Any]:
     for k, v in metadata.items():
         if v:
             try:
-                result[k] = orjson.loads(v)
+                result[k] = meteorjson.loads(v)
             except Exception as e:
                 raise ValueError(
                     f"Failed to parse metadata value for key '{k}' as JSON: {e}",
@@ -113,7 +113,7 @@ class EncryptionServicerImpl(EncryptionServicer):
                 context.set_details("No encryption configured")
                 raise RuntimeError("No encryption configured")
 
-            data: dict[str, Any] = orjson.loads(request.data)
+            data: dict[str, Any] = meteorjson.loads(request.data)
 
             model_type = request.context.model or None
             field = request.context.field or None
@@ -123,7 +123,7 @@ class EncryptionServicerImpl(EncryptionServicer):
                 metadata = _parse_metadata(dict(request.context.metadata))
                 if metadata:
                     data[BLOB_ENCRYPTION_CONTEXT_KEY] = metadata
-                    return EncryptResponse(data=orjson.dumps(data))
+                    return EncryptResponse(data=meteorjson.dumps(data))
                 return EncryptResponse(data=request.data)
 
             encrypted = await encryptor(
@@ -134,7 +134,7 @@ class EncryptionServicerImpl(EncryptionServicer):
                 ),
                 data,
             )
-            encrypted_bytes = orjson.dumps(encrypted)
+            encrypted_bytes = meteorjson.dumps(encrypted)
 
             return EncryptResponse(data=encrypted_bytes)
 
@@ -158,7 +158,7 @@ class EncryptionServicerImpl(EncryptionServicer):
                 context.set_details("No encryption configured")
                 raise RuntimeError("No encryption configured")
 
-            data: dict[str, Any] = orjson.loads(request.data)
+            data: dict[str, Any] = meteorjson.loads(request.data)
 
             # Preserve __blob_encryption_context__ — this is user-facing
             # metadata (e.g., tenant/key info for cron execution) that must
@@ -202,11 +202,11 @@ class EncryptionServicerImpl(EncryptionServicer):
             if blob_enc_ctx is not None and isinstance(replacement, dict):
                 replacement[BLOB_ENCRYPTION_CONTEXT_KEY] = blob_enc_ctx
 
-            decrypted_bytes = orjson.dumps(decrypted)
+            decrypted_bytes = meteorjson.dumps(decrypted)
             replacement_bytes = None
             if replacement is not None:
                 try:
-                    replacement_bytes = orjson.dumps(replacement)
+                    replacement_bytes = meteorjson.dumps(replacement)
                 except TypeError, ValueError:
                     await logger.aerror(
                         "Ignoring unserializable re-encryption replacement",
