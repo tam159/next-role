@@ -1,9 +1,9 @@
 [dependency-groups]
 dev = [
-  "ruff>=0.16.1",
-  "pytest>=9.1.1",
-  "ty>=0.0.65",
-  "sqlfluff>=4.3.0",
+  "ruff>=0.17.8",
+  "pytest>=9.2.0",
+  "ty>=1.5.0",
+  "sqlfluff>=4.6.1",
 ]
 
 [project]
@@ -19,20 +19,20 @@ requires-python = ">=3.13,<3.14"
 dependencies = [
   # --- Extraction: dlt core ships the sql_database source; sqlalchemy +
   # psycopg2 drive the Postgres side, the clickhouse extra the destination.
-  "dlt[clickhouse]>=1.30.0",
+  "dlt[clickhouse]>=1.34.0",
   "sqlalchemy>=2.0.0",
   "psycopg2-binary>=2.9.0",
-  # --- Transformation: dbt-clickhouse tracks dbt-core 1.10.x — hold <1.11
-  # until dbt-clickhouse raises its ceiling.
-  "dbt-core>=1.10.23,<1.11",
-  "dbt-clickhouse>=1.10.2",
+  # --- Transformation: dbt-core stays <1.13 until dagster-dbt raises its
+  # ceiling (dbt-clickhouse allows <2).
+  "dbt-core>=1.12.8,<1.13",
+  "dbt-clickhouse>=1.10.4",
   # --- Orchestration: dagster-* integration libs (0.29.x) exact-pin the
   # dagster core they were released with (1.13.x) — always bump in lockstep.
-  "dagster>=1.13.20,<1.14",
-  "dagster-webserver>=1.13.20,<1.14",
-  "dagster-postgres>=0.29.20,<0.30",
-  "dagster-dbt>=0.29.20,<0.30",
-  "dagster-dlt>=0.29.20,<0.30"
+  "dagster>=1.13.35,<1.14",
+  "dagster-webserver>=1.13.35,<1.14",
+  "dagster-postgres>=0.29.35,<0.30",
+  "dagster-dbt>=0.29.35,<0.30",
+  "dagster-dlt>=0.29.35,<0.30"
 ]
 
 [tool.pytest.ini_options]
