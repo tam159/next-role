@@ -27,6 +27,7 @@ from backend.agents.career_agent.middleware import ModelOverrideMiddleware, UtcD
 from backend.agents.career_agent.object_backend import ObjectStoreBackend
 from backend.agents.career_agent.sandbox_backend import execute_enabled, make_default_backend
 from backend.agents.career_agent.scope import kv_namespace
+from backend.agents.steering import SteeringMiddleware
 from backend.agents.usage import with_usage_metering
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, StoreBackend
@@ -123,6 +124,7 @@ def build_analytics_agent(
         # First: an unauthorized caller must not reach the model, let alone a
         # tool that reads other users' activity.
         AnalyticsAccessMiddleware(),
+        SteeringMiddleware(),
         ModelOverrideMiddleware(),
         # Opt-in in 0.7. Multi-step analyses benefit from a visible plan, and
         # the frontend's Plan panel reads the same `todos` channel.

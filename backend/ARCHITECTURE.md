@@ -205,6 +205,14 @@ with the reason `run deleted`, and the run row goes when the worker reports back
 `DeltaChannel` state keep their checkpoints when deleted, because later runs on the thread
 are rebuilt from them (§3).
 
+**Double texting and steering.** All four `multitask_strategy` values work; the chat UI uses
+the default, `enqueue`, so a message sent during a run waits as a pending run. "Send now" in
+the UI marks that run in the KV store, and `SteeringMiddleware` (`agents/steering.py`) on the
+main agent takes marked runs before its next model call: it cancels each with
+`reason=taken` and adds its messages to the active run. The core accepts that reason only for
+a run that is still pending (otherwise `NOT_FOUND`), so a message can never both join a run
+and start its own. A run that is not taken in time starts by itself, as usual.
+
 Thread status is **derived**, never set directly: `busy` while the thread has a pending or
 running run, else `error` / `interrupted` / `idle` from `thread.failed` and
 `thread.has_next`, which each finished run records (`Threads.SetJointStatus`). A run that
