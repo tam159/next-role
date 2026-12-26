@@ -7,7 +7,7 @@
     "format": "prettier --write ."
   },
   "dependencies": {
-    "@hono/node-server": "^2.1.5",
+    "@hono/node-server": "^2.1.6",
     "@hono/zod-validator": "^0.9.1",
     "@langchain/core": "^1.2.18",
     "@langchain/langgraph": "^1.5.0",
@@ -17,7 +17,7 @@
     "@types/json-schema": "^7.0.15",
     "dedent": "^1.7.2",
     "exit-hook": "^5.1.0",
-    "hono": "^4.13.13",
+    "hono": "^4.13.16",
     "p-queue": "^9.3.1",
     "p-retry": "^7.1.1",
     "typescript": "^6.0.3",
