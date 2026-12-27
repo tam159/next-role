@@ -345,8 +345,15 @@ class ThreadsServer(ThreadsServicer):
             is None
         ):
             await not_found(context, "thread", tid)
+        # Threads of subagents this one started in the background go with it, or they
+        # would keep running for nobody and could not be found again. Any caller can
+        # write the metadata, so only threads they may delete anyway are taken.
+        started = await db.fetch(
+            f"SELECT thread_id FROM thread WHERE metadata @> %s AND {f}",
+            [jsonb({"parent_thread_id": tid}), *p],
+        )
         gone = await delete_threads(
-            [tid],
+            [tid, *(str(r["thread_id"]) for r in started)],
             sync_checkpoints=bool(request.sync_checkpoint_delete),
             deleted_by=uid(request, "deleted_by_run_id"),
         )

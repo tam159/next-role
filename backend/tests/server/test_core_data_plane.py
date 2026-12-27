@@ -310,6 +310,48 @@ async def test_deleting_an_unowned_run_changes_nothing(thread, grpc_context) -> 
     assert (await _run_row(run_id))["cancel_action"] is None
 
 
+async def test_deleting_a_thread_takes_its_background_subagents_along(
+    thread,
+    grpc_context,
+) -> None:
+    await thread.create()
+    subagent, foreign = _Thread(), _Thread()
+    for t, owner in ((subagent, "alice"), (foreign, "bob")):
+        await t.create()
+        # Anyone can write this metadata on a thread of their own.
+        await db.execute(
+            "UPDATE thread SET metadata = %s WHERE thread_id = %s",
+            (_json({"owner": owner, "parent_thread_id": thread.id}), t.id),
+        )
+    run_id = await subagent.run()
+    alice = pb.AuthFilter()
+    alice.eq.CopyFrom(pb.EqAuthFilter(key="owner", match='"alice"'))
+    try:
+        await ThreadsServer().Delete(
+            pb.DeleteThreadRequest(thread_id=pb.UUID(value=thread.id), filters=[alice]),
+            grpc_context,
+        )
+
+        left = await db.fetch(
+            "SELECT thread_id FROM thread WHERE thread_id = ANY(%s::uuid[])",
+            ([thread.id, subagent.id, foreign.id],),
+        )
+        assert [str(r["thread_id"]) for r in left] == [foreign.id]
+        # The subagent's worker is told to stop.
+        assert [s async for s in control.enter(subagent.id, run_id)] == [
+            ("rollback", "run deleted"),
+        ]
+    finally:
+        await db.execute("DELETE FROM run_heartbeat WHERE run_id = %s", (run_id,))
+        await db.execute("DELETE FROM run WHERE run_id = %s", (run_id,))
+        ids = ([subagent.id, foreign.id],)
+        await db.execute("DELETE FROM thread WHERE thread_id = ANY(%s::uuid[])", ids)
+        await db.execute(
+            "DELETE FROM checkpoint_delete_queue WHERE thread_id = ANY(%s::uuid[])",
+            ids,
+        )
+
+
 async def test_deleting_a_thread_mid_run_leaves_no_long_lived_events(thread, grpc_context) -> None:
     await thread.create()
     run_id = await thread.run()
