@@ -1,4 +1,4 @@
-"""Cache and Admin services (Go: cacheServerImpl, adminServerImpl)."""
+"""Cache and Admin services."""
 
 from __future__ import annotations
 

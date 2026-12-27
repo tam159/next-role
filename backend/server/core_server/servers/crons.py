@@ -1,7 +1,7 @@
-"""Crons service (Go: cronsServerImpl + cronsRepoImpl).
+"""Crons service.
 
 The core only stores schedules and answers "which crons are due?" (`Next`);
-the Python scheduler creates the runs and then calls `SetNextRunDate`.
+the API server's scheduler creates the runs and then calls `SetNextRunDate`.
 """
 
 from __future__ import annotations

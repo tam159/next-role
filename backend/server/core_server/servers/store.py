@@ -1,8 +1,8 @@
-"""Store service (Go: storeServiceImpl + `postgresStore`).
+"""Store service.
 
-New in 0.19: the long-term memory store (`store` table) is served by the core
-over a single `Batch` RPC; the Python side is just `GrpcStore`.  Namespaces
-are stored dot-joined in `store.prefix`.  Vector search is not reconstructed.
+The core serves the long-term memory store (`store` table) over a single
+`Batch` RPC; its client in the API server is `GrpcStore`.  Namespaces are
+stored dot-joined in `store.prefix`.  Vector search is not implemented.
 """
 
 from __future__ import annotations
@@ -115,7 +115,7 @@ async def _search(c, op) -> spb.OpResult:
         where.append("(store.prefix = %s OR store.prefix LIKE %s ESCAPE '\\')")
         params += [prefix, _like(prefix) + ".%"]
     for f in op.filter:
-        if f.op in _CMP:  # range ops compare the text form, like the reference server
+        if f.op in _CMP:  # range ops compare the text form
             operand = f.operand
             try:
                 decoded = meteorjson.loads(operand)

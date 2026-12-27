@@ -1,4 +1,4 @@
-"""Checkpointer service (Go: internal/servers `checkpointerServiceImpl`)."""
+"""Checkpointer service."""
 
 from __future__ import annotations
 

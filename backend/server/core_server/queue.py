@@ -1,7 +1,6 @@
-"""Run queue (Go: internal/queue, `redisQueue`).
+"""Run queue: a *ticket per thread* with a due run, in a Redis sorted set.
 
-0.10.0 polled Postgres for pending runs (`SKIP LOCKED` over the whole table).
-Since 0.19 it keeps a *ticket per thread* in a Redis sorted set instead:
+Ticket scores:
 
     score = level * 1e13 + due_ms                      ticket that is due
     score = 32e13 + due_ms * 64 + (level + 32)         ticket not due yet (after_seconds)
@@ -89,8 +88,8 @@ return out
 )
 
 # Claim the oldest due pending run of one thread unless the thread already has a
-# running run.  0.20 claims a whole batch of threads in one statement; one at a time
-# here gives the same result and is easier to follow.
+# running run.  Threads are claimed one at a time: one statement for the whole batch
+# would give the same result and be harder to follow.
 _CLAIM = f"""
 WITH locked AS (
     SELECT run_id FROM run
@@ -135,7 +134,7 @@ async def enqueue(tickets: list[tuple[str, datetime, int]]) -> None:
 
 
 async def enqueue_rows(rows: list[dict]) -> None:
-    """rows carry thread_id, created_at, priority (Go: `runToEnqueueColumns`)."""
+    """rows carry thread_id, created_at, priority."""
     await enqueue([(r["thread_id"], r["created_at"], r.get("priority") or 0) for r in rows])
 
 
@@ -183,7 +182,7 @@ async def touch_heartbeat(run_id) -> None:
 
 
 async def next_runs(limit: int, wait: bool) -> list[dict]:
-    """Go: `redisQueue.Next` -- claim due runs, long-polling up to 5s when idle."""
+    """Claim due runs, long-polling up to 5s when idle."""
     limit = max(1, limit)
     runs = await _claim(limit)
     if runs or not wait:
@@ -205,7 +204,7 @@ async def next_runs(limit: int, wait: bool) -> list[dict]:
 
 
 async def refile_delayed_without_level() -> int:
-    """Sweeper hook (Go: refileWithoutLevelLua): legacy delayed tickets scored with a
+    """Sweeper hook: legacy delayed tickets scored with a
     plain due time are moved into the future range at the default level."""
     script = """
 local FUTURE = 32 * 1e13

@@ -1,8 +1,7 @@
 """Turns a run into the inbox items a harness program takes.
 
 A run with ``input`` is one ``message`` item; a run with ``command.resume``
-is one ``decision`` item per pending interrupt it answers. See
-``deployment-runtime/PROTOCOL.md``, "Inbox items".
+is one ``decision`` item per pending interrupt it answers.
 """
 
 from __future__ import annotations

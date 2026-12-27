@@ -1,4 +1,4 @@
-"""Background jobs (Go: internal/background + checkpoint/deferreddelete).
+"""Background jobs.
 
 Each job takes a Redis lock so only one replica does the work per interval.
 """
@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 async def sweep_runs() -> list:
-    """Safety net for the queue (Go: runsRepoImpl.Sweep).
+    """Safety net for the queue.
 
     1. re-file tickets for pending runs whose ticket was lost (Redis flush, crash
        between INSERT and enqueue, delayed runs that became due);

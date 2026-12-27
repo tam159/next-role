@@ -1,4 +1,4 @@
-"""Assistants service (Go: assistantsServerImpl + assistantsRepoImpl).
+"""Assistants service.
 
 Every Patch writes a new `assistant_versions` row and repoints `assistant` at
 it; SetLatest copies an old version back onto the `assistant` row.

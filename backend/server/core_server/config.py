@@ -1,4 +1,4 @@
-"""Settings, read once from the environment (Go: `config.LoadConfig`).
+"""Settings, read once from the environment.
 
 The standard names are DATABASE_URI/POSTGRES_URI, REDIS_URI and
 LSD_GRPC_SERVER_ADDRESS.  The CORE_SERVER_* names take precedence so the core
@@ -43,7 +43,7 @@ POOL_MIN = _int("CORE_SERVER_POOL_MIN", 2)
 POOL_MAX = _int("POSTGRES_POOL_MAX_SIZE", 50)
 REDIS_MAX_CONNECTIONS = _int("REDIS_MAX_CONNECTIONS", 500)
 
-# Go: CoreApi.MigrationByCoreApi -- core owns the schema since 0.19.
+# The core owns the schema; `false` skips the migrations.
 MIGRATE = _bool("DB_MIGRATION_BY_CORE_API", True)
 # backend/ -- this file is backend/server/core_server/config.py.
 _backend = Path(__file__).resolve().parents[2]
@@ -56,9 +56,9 @@ MIGRATIONS_PATH = _env("MIGRATIONS_PATH") or next(
     "storage/migrations",
 )
 
-# Go: CoreApi.Stream.ResumableTTLSeconds -- how long published events stay replayable.
+# How long published events stay replayable.
 STREAM_TTL_SECS = _int("RESUMABLE_STREAM_TTL_SECONDS", 120)
-# TTL of the "last event a reader will get" marker (observed constant: 3720s).
+# TTL of the "last event a reader will get" marker.
 STREAM_LAST_SENT_TTL_SECS = 3720
 # Per-thread structural event log (see streamer.py): entries beyond the cap are
 # trimmed (approximate, O(1)) and the key expires after a week of inactivity.
@@ -67,7 +67,7 @@ STREAM_LAST_SENT_TTL_SECS = 3720
 # ~50 structural entries, so the cap holds dozens of runs per thread.
 THREAD_EVENTS_MAXLEN = _int("THREAD_EVENTS_MAXLEN", 8192)
 THREAD_EVENTS_TTL_SECS = _int("THREAD_EVENTS_TTL_SECONDS", 7 * 24 * 3600)
-# Go: CoreApi.BackgroundJob.Heartbeat -- a running run with no heartbeat for this
+# A running run with no heartbeat for this
 # long is considered abandoned and re-queued by the runs sweeper.
 HEARTBEAT_TTL_SECS = _int("BG_JOB_HEARTBEAT", 120)
 BG_JOB_MAX_RETRIES = _int("BG_JOB_MAX_RETRIES", 3)

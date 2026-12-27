@@ -1,4 +1,4 @@
-"""Run control channel + worker heartbeats (Go: `redisRunsController`).
+"""Run control channel + worker heartbeats.
 
 `thread:{t}:run:{r}:control` is both a key and a pub/sub channel.  Cancelling a
 running run sets the key to `interrupt`/`rollback` (so a worker that enters

@@ -1,4 +1,4 @@
-"""Run event streaming (Go: internal/pubsub/redis `redisStreamer`).
+"""Run event streaming.
 
 Every event a worker publishes is written twice, atomically, by one Lua script:
 
@@ -125,7 +125,7 @@ async def publish(
     publisher_id: str = "",
     seq: int | None = None,
 ) -> str | None:
-    """Go: `redisStreamer.Publish`.  `run_id=None` publishes a thread-level event ("*")."""
+    """Publish one event.  `run_id=None` publishes a thread-level event ("*")."""
     if not event:
         raise ValueError("event type cannot be empty")
     rid = run_id or "*"
@@ -176,7 +176,7 @@ def run_id_from_channel(channel) -> str:
 
 
 async def replay(thread_id: str, run_id: str | None, after: str | None) -> list[Event]:
-    """Read stored events (Go: `ReplayCachedEvents`).
+    """Read stored events.
 
     `after="-"`/None replays from the run's first event (run offsets hash);
     otherwise strictly after the given stream id.  `run_id=None` replays the

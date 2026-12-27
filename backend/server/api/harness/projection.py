@@ -1,6 +1,6 @@
 """Projects a harness program's events into thread values and stream events.
 
-The program speaks the runner protocol (``deployment-runtime/PROTOCOL.md``).
+The program speaks the runner protocol (see ``program.py``).
 This module turns its events into the thread's ``{"messages": [...]}`` values,
 its pending interrupts, and the Agent Server stream events clients read:
 ``messages`` (``[AIMessageChunk, metadata]`` tuples), ``messages/complete``,

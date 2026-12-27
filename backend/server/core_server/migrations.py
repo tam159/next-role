@@ -1,6 +1,6 @@
-"""Schema migrations (Go: internal/persistence/db/postgres/{schema,migrations}.go).
+"""Schema migrations.
 
-Since 0.19 the core server -- not the Python API -- applies
+The core server -- not the API server -- applies
 `storage/migrations/NNNNNN_name.up.sql`.  Applied versions are recorded one row
 per file in `schema_migrations(version, dirty)`; a Redis lock keeps two servers
 from migrating at once.  `CREATE INDEX CONCURRENTLY` / `DROP INDEX` cannot run

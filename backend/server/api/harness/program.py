@@ -2,7 +2,6 @@
 
 The program reads JSON lines on stdin, and writes its events on stdout as
 lines that start with ``\\x1eLSA ``. Its other output is its own logging.
-See ``deployment-runtime/PROTOCOL.md``, "The channel".
 """
 
 from __future__ import annotations
@@ -24,11 +23,11 @@ if TYPE_CHECKING:
 logger = structlog.stdlib.get_logger(__name__)
 
 MARKER = b"\x1eLSA "
-# An event line longer than this is the program misbehaving (PROTOCOL.md, "Limits").
+# An event line longer than this is the program misbehaving.
 LINE_LIMIT = 8 * 1024 * 1024
 STDERR_TAIL_CHARS = 4000
 
-# Exit codes the runtime documents (PROTOCOL.md, "Error codes and exit codes").
+# Exit code of a program that finds its thread already locked.
 EXIT_LOCKED = 3
 
 

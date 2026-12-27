@@ -1,6 +1,6 @@
-"""Redis client, key names and locks (Go: internal/redis, pubsub/redis KeyFormatter).
+"""Redis client, key names and locks.
 
-Key layout observed from the 0.19.1 server, unchanged in 0.20.7 (no REDIS_KEY_PREFIX):
+Key layout (without REDIS_KEY_PREFIX):
 
     run:queue:threads                     ZSET  one "ticket" per thread with a due run
     run:queue                             LIST  wake-ups for workers blocked in Runs.Next
@@ -117,7 +117,7 @@ async def close() -> None:
         _client = None
 
 
-# Delete the lock only if we still own it (Go: lockReleaseLua).
+# Delete the lock only if we still own it.
 _RELEASE = (
     "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
 )

@@ -1,4 +1,4 @@
-"""Threads service (Go: threadsServerImpl + threadsRepoImpl).
+"""Threads service.
 
 `thread.status` is derived, never set directly: `busy` while the thread has a
 pending/running run, else `error` (last run failed), `interrupted` (the last

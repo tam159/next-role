@@ -35,8 +35,8 @@ if TYPE_CHECKING:
 def _ensure_index_config(
     index_config: IndexConfig,
 ) -> tuple[Embeddings | None, IndexConfig]:
-    # Vendored from langgraph.store.postgres.base so grpc_common_py stays
-    # backend-agnostic (no langgraph-checkpoint-postgres / psycopg dependency).
+    # Same logic as `_ensure_index_config` in langgraph.store.postgres.base, kept here
+    # so grpc_common needs no langgraph-checkpoint-postgres / psycopg dependency.
     index_config = index_config.copy()
     tokenized: list[tuple[str, str | list[str]]] = []
     tot = 0

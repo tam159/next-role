@@ -1,7 +1,7 @@
 """Lets ``langgraph_sdk.get_client()`` reach the server it runs in.
 
-Without a URL, the SDK connects in process: it imports the server by its
-upstream module name, which the packages here don't have. The import fails, and
+Without a URL, the SDK connects in process: it imports the server as
+``langgraph_api``, a module name the packages here don't have. The import fails, and
 the client is left with no app to call, so its first request raises. Calling
 ``configure_loopback_transports(app)`` at startup only helps clients made before
 it, while libraries such as deepagents make theirs during a run.
@@ -55,11 +55,11 @@ class _ServerAlias(types.ModuleType):
 
 
 def install() -> None:
-    """Register the upstream names, unless the upstream package is really there."""
+    """Register the names the SDK imports, unless a package already has them."""
     if _UPSTREAM in sys.modules:
         return
     # Without `__path__` these aren't packages, so any other submodule still fails
-    # to import instead of loading a second copy of ours under the upstream name.
+    # to import instead of loading a second copy of ours under that name.
     upstream = types.ModuleType(_UPSTREAM)
     upstream.asgi_transport = types.ModuleType(f"{_UPSTREAM}.asgi_transport")
     upstream.asgi_transport.ASGITransport = LoopbackTransport
