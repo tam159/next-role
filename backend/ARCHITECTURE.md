@@ -213,6 +213,24 @@ main agent takes marked runs before its next model call: it cancels each with
 a run that is still pending (otherwise `NOT_FOUND`), so a message can never both join a run
 and start its own. A run that is not taken in time starts by itself, as usual.
 
+**Background subagents (pilot).** With `CAREER_AGENT_BACKGROUND_RESEARCH=true`,
+`hiring-recon` is a graph of its own (`hiring_recon`, `agents/career_agent/background.py`)
+that the main agent starts with deepagents' `start_async_task`. That creates a thread and a
+run through an in-process SDK client, so the subagent's work is an ordinary run: owned by the
+same user, queued, streamed and stopped like any other. When it ends, deepagents tells the
+main agent: a busy one before its next model call, an idle one through a new run with
+`multitask_strategy="reject"`. Three things here make that work:
+
+- `server/api/sdk_loopback.py` registers the upstream module names that
+  `langgraph_sdk.get_client()` looks for. Without it, a client made during a run has no app
+  to call. Its transport also marks the requests it makes, and `is_in_process_call()` reads
+  that mark. Run context can't tell the two apart, because the server gives every request one.
+- Runs an agent starts are marked `started_by_agent` in their metadata by `agents/auth.py`,
+  which drops the key from outside requests. They don't use up run quotas or count as a
+  parallel chat, but the spend limits apply.
+- Deleting a thread also deletes the threads whose `parent_thread_id` metadata names it, among
+  those the caller may delete, and stops their runs (`Threads.Delete`).
+
 Thread status is **derived**, never set directly: `busy` while the thread has a pending or
 running run, else `error` / `interrupted` / `idle` from `thread.failed` and
 `thread.has_next`, which each finished run records (`Threads.SetJointStatus`). A run that
@@ -494,6 +512,13 @@ Real properties of this codebase, listed so nobody is surprised later:
 7. **MCP / A2A carry no per-resource authorization** (§8) — only authentication. Disable them in
    a shared deployment until per-user scoping is wired into those handlers.
 
+8. **Background research is a pilot** (§4). Its end can go unannounced until the next message
+   in three cases: it ends in the instant the main agent's own turn ends, the main agent's last
+   run was stopped while the subagent kept going, or a spend limit refuses the run that would
+   announce it. The report is saved either way, and the main agent hears of it at its next run.
+   It holds a worker slot (`N_JOBS_PER_WORKER`) while it works, the UI's step limit doesn't
+   reach it, it never gets the shell tool, and `deploy/` doesn't register its graph.
+
 ## 10. Production sketch
 
 Locally, one `backend` container fuses web + workers + cron. To scale (same image, different
@@ -576,7 +601,8 @@ restored by the worker, so storage scoping (§8) holds on `api-worker` pods exac
   `uv run pytest`: the `server.runtime_<edition>` router, the `REQUIRE_AUTH` boot guard,
   the OpenAPI ordering for a mounted custom app, no license machinery, no usage telemetry,
   the in-place `/mcp` SDK requirement, the module names `run_error_category.py` matches in
-  tracebacks, and `uuid7`'s timestamp argument (`tests/server/test_uuids.py`). `core_server` and `runtime_postgres` are
+  tracebacks, the in-process SDK client (`sdk_loopback.py` and its call in
+  `api/__init__.py`), and `uuid7`'s timestamp argument (`tests/server/test_uuids.py`). `core_server` and `runtime_postgres` are
   repo-owned and are not replaced.
 - **Quality gates:** the server packages run under a scoped `per-file-ignores` entry in
   `backend/pyproject.toml` (noisy stylistic families off; `F`/`E`/`W`/`B`/`I`/`DTZ`/`RUF`
