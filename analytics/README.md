@@ -116,7 +116,7 @@ email domains, IP prefixes) is tagged in dbt `meta` so it can be masked or exclu
 ## Getting started
 
 Everything runs from the repo's `docker-compose.yml`; the analytics block in `.env.example` has the
-presets and the three secrets to generate. After `docker compose up -d`, trigger the first pipeline
+presets and the five secrets to generate. After `docker compose up -d`, trigger the first pipeline
 run once — `docker compose exec dagster-daemon dagster asset materialize --select "*" -m nextrole_analytics.definitions`
 (or **Materialize all** in Dagster) — and the dashboard fills within a couple of minutes; the hourly schedule
 keeps it fresh from there. Host ports come from `.env`:

@@ -71,8 +71,8 @@ class SandboxSettings(BaseSettings):
 
     `provider="none"` (the default) turns the shell — and with it the `execute`
     tool — off for every agent; `local` / `e2b` opt back in. Every field is
-    defaulted so importing `agents.py` (which core-server does just to
-    enumerate graphs) never requires env; `e2b` connection values are
+    defaulted so importing `agents.py` (which builds the graph, also
+    in tests) never requires env; `e2b` connection values are
     validated lazily at first sandbox use. `SANDBOX_E2B_API_URL` targets a
     self-hosted CubeSandbox (`http://<host>:3000`); leave it empty to use the
     E2B Cloud default domain. Docs: README "Environment variables".

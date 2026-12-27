@@ -4,8 +4,8 @@ Answers questions about how NextRole is being used — activity, reliability, LL
 behaviour — by querying the ClickHouse warehouse the analytics stack builds, and drawing the
 result. A second graph beside the career agent, chosen from the UI's agent picker.
 
-Registered as `analytics_agent` in both `LANGSERVE_GRAPHS` blocks in `docker-compose.yml`
-(core-server enumerates graph ids; backend loads them).
+Registered as `analytics_agent` in the `backend` service's `LANGSERVE_GRAPHS` in
+`docker-compose.yml`.
 
 ## How it fits together
 

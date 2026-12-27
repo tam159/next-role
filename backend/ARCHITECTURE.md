@@ -221,7 +221,7 @@ same user, queued, streamed and stopped like any other. When it ends, deepagents
 main agent: a busy one before its next model call, an idle one through a new run with
 `multitask_strategy="reject"`. Three things here make that work:
 
-- `server/api/sdk_loopback.py` registers the upstream module names that
+- `server/api/sdk_loopback.py` registers the module names that
   `langgraph_sdk.get_client()` looks for. Without it, a client made during a run has no app
   to call. Its transport also marks the requests it makes, and `is_in_process_call()` reads
   that mark. Run context can't tell the two apart, because the server gives every request one.
@@ -324,7 +324,7 @@ memory), `cron`, `thread_ttl`, `checkpoint_delete_queue`, `schema_migrations`.
 at the shipped max is a clean no-op, so restarts and rolling deploys are safe. The backend
 never migrates; it assumes the schema.
 
-- `000001_init.up.sql` — the consolidated baseline: extensions, the original 12 tables,
+- `000001_init.up.sql` — the consolidated baseline: extensions, the original 11 tables,
   every index/constraint.
 - `000002_run_lifecycle_and_priority.up.sql` — run cancel/priority/attempt columns, the
   `run_heartbeat` table, `thread.has_next` / `failed` / priority settings,
@@ -395,7 +395,8 @@ the single-user behavior (every enforcement clause below collapses to empty). Th
 a hard invariant: the local `docker compose up` experience must stay zero-login and byte-for-byte
 unchanged.
 
-**Enable it** (see [`.env.example`](../.env.example) for the full runbook): stand up the
+**Enable it** (full steps in the README,
+[Authentication & multi-user](../README.md#authentication--multi-user)): stand up the
 frontend's [Better Auth](https://better-auth.com) (Google + email/password, JWT plugin), set
 `LANGGRAPH_AUTH={"path": "…/agents/auth.py:auth", "disable_studio_auth": true}` plus
 `AUTH_JWKS_URL` / `AUTH_JWT_ISSUER` / `AUTH_JWT_AUDIENCE`, add
@@ -492,9 +493,10 @@ Real properties of this codebase, listed so nobody is surprised later:
    would have to be derived from the namespaced checkpoints.
 2. **core-server implements the subset of the data plane this deployment uses.** Not
    implemented: store vector search / indexing (`Store.Batch` covers get/put/search by
-   prefix/list namespaces), at-rest encryption (`LANGGRAPH_AES_KEY`, custom encryption
-   callbacks), and the multi-process `Orchestrator` dispatch. Enabling any of them in
-   config will fail at the first call rather than silently degrade.
+   prefix/list namespaces) and the multi-process `Orchestrator` dispatch, which fail at the
+   first call. **At-rest encryption (`LANGGRAPH_AES_KEY`, custom encryption callbacks) is
+   missing too, but silently:** the core ignores the encryption context, so data is stored
+   in plaintext even with a key set.
 3. **Pruning a thread with delta channels frees less than it could.** `keep_latest` (thread
    TTL or `/threads/prune`) keeps every ancestor checkpoint that wrote to a `DeltaChannel`
    (§3), including those older than its last snapshot. State is never lost. No TTL is
