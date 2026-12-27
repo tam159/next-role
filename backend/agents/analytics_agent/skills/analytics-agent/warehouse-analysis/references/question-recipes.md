@@ -100,20 +100,31 @@ ORDER BY week
 
 ```sql
 SELECT
-    u.name                                 AS user_name,
-    countDistinct(r.run_id)                AS runs,
-    round(sum(ifNull(m.est_cost_usd, 0)), 2) AS est_usd
-FROM nextrole_marts.fct_run AS r
+    r.owner                         AS user_id,
+    u.name                          AS user_name,
+    r.runs                          AS runs,
+    round(ifNull(c.est_usd, 0), 2)  AS est_usd
+FROM (
+    SELECT owner, count() AS runs
+    FROM nextrole_marts.fct_run
+    WHERE run_date >= subtractDays(today(), 30)
+    GROUP BY owner
+) AS r
+LEFT JOIN (
+    SELECT owner, sum(est_cost_usd) AS est_usd
+    FROM nextrole_marts.fct_message
+    WHERE first_seen_date >= subtractDays(today(), 30)
+    GROUP BY owner
+) AS c ON c.owner = r.owner
 LEFT JOIN nextrole_marts.dim_user AS u ON u.user_id = r.owner
-LEFT JOIN nextrole_marts.fct_message AS m ON m.thread_id = r.thread_id
-WHERE r.run_date >= subtractDays(today(), 30)
-GROUP BY user_name
 ORDER BY runs DESC
 LIMIT 20
 ```
 
-The message join is at thread grain, so cost is per user, not per run. Do not
-divide one by the other.
+Aggregate each fact to one row per user before joining. Never join `fct_run` to
+`fct_message` on `thread_id` and sum: a thread has many runs, so every message's
+cost is counted once per run. The query succeeds and the total is several times
+too high.
 
 ## Engagement — how many conversations become multi-turn?
 
