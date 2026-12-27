@@ -45,6 +45,8 @@ export function Workspace() {
     isLoading,
     interrupt,
     subagents,
+    backgroundTasks,
+    backgroundSources,
   } = useChatContext();
 
   const [subagentSources, setSubagentSources] = useState<Map<string, Source[]>>(new Map());
@@ -78,7 +80,11 @@ export function Workspace() {
   const sources = useMemo(() => {
     const merged = extractSources(messages);
     const seen = new Set(merged.map((s) => s.url));
-    for (const list of subagentSources.values()) {
+    // The map outlives a thread switch, so take only this thread's subagents.
+    const background = Object.keys(backgroundTasks ?? {}).flatMap(
+      (id) => backgroundSources.get(id) ?? []
+    );
+    for (const list of [...subagentSources.values(), background]) {
       for (const s of list) {
         if (seen.has(s.url)) continue;
         seen.add(s.url);
@@ -86,7 +92,7 @@ export function Workspace() {
       }
     }
     return merged;
-  }, [messages, subagentSources]);
+  }, [messages, subagentSources, backgroundTasks, backgroundSources]);
 
   const [planOpen, setPlanOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(true);

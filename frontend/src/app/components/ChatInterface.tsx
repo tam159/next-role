@@ -31,6 +31,7 @@ import {
   isToolMessage,
 } from "@langchain/core/messages";
 import { ANALYTICS_AGENT_ID, CAREER_AGENT_ID } from "@/app/config/agents";
+import { START_BACKGROUND_TOOL_NAME, backgroundNotice } from "@/app/lib/backgroundTasks";
 import { CHART_TOOL_NAME } from "@/app/lib/charts";
 import { A2UI_TOOL_NAMES, readA2uiReply, type A2uiReply, type CardReply } from "@/app/lib/a2ui";
 import { extractStringFromMessageContent, parsePartialArgs } from "@/app/utils/utils";
@@ -154,7 +155,15 @@ const EMPTY_STATES: Record<
 const COMPOSER_ATTACH_ENABLED = false;
 
 /** Tools rendered as their own card in the message column, not in the rail. */
-const CARD_TOOL_NAMES = new Set<string>(["task", CHART_TOOL_NAME, ...A2UI_TOOL_NAMES]);
+const CARD_TOOL_NAMES = new Set<string>([
+  "task",
+  START_BACKGROUND_TOOL_NAME,
+  CHART_TOOL_NAME,
+  ...A2UI_TOOL_NAMES,
+]);
+
+/** Tools whose card is a subagent's. */
+const SUBAGENT_TOOL_NAMES = new Set<string>(["task", START_BACKGROUND_TOOL_NAME]);
 
 export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -172,6 +181,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
   const {
     stream,
     subagentRuns,
+    reportBackgroundSources,
     messages,
     isLoading,
     isThreadLoading,
@@ -473,7 +483,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
         current.batches.push(regular);
         byHead.set(current.headId, current.batches);
       }
-      if (toolCalls.some((tc) => tc.name === "task" && !!tc.args["subagent_type"])) {
+      if (toolCalls.some((tc) => SUBAGENT_TOOL_NAMES.has(tc.name) && !!tc.args["subagent_type"])) {
         current = null;
       }
     }
@@ -515,7 +525,8 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
     for (let index = processedMessages.length - 1; index >= 0; index--) {
       replies[index] = next;
       const { message } = processedMessages[index];
-      if (message.type === "human") {
+      // A background subagent's report is not the user's answer.
+      if (message.type === "human" && !backgroundNotice(message)) {
         next = {
           text: extractStringFromMessageContent(message),
           a2ui: readA2uiReply(message.additional_kwargs),
@@ -636,6 +647,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(({ assistant }) => {
                     approvals={approvals}
                     stream={stream}
                     subagentRuns={subagentRuns}
+                    onBackgroundSources={reportBackgroundSources}
                     cardReply={reply}
                     canAnswerCard={reply === undefined && !isLoading && !submitDisabled}
                     onCardReply={sendCardReply}
