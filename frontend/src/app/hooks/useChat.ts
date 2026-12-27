@@ -6,7 +6,7 @@ import { type Assistant } from "@langchain/langgraph-sdk";
 import { BaseMessage, HumanMessage } from "@langchain/core/messages";
 import { v7 as uuidv7 } from "@langchain/core/utils/uuid";
 import { A2UI_REPLY_KEY, type A2uiReply } from "@/app/lib/a2ui";
-import type { TodoItem, ToolApprovalInterruptData } from "@/app/types/types";
+import type { Source, TodoItem, ToolApprovalInterruptData } from "@/app/types/types";
 import { useClient } from "@/providers/ClientProvider";
 import { useQueryState } from "nuqs";
 import {
@@ -16,6 +16,7 @@ import {
   writeAgentFile,
   type AgentFile,
 } from "@/app/lib/agentFiles";
+import { settledStatus, stopBackgroundTask, type BackgroundTasks } from "@/app/lib/backgroundTasks";
 import { requestSteer } from "@/app/lib/steering";
 import { deleteAgentFile } from "@/app/lib/uploadFiles";
 import { getConfig, isModelOverrideEnabled } from "@/lib/config";
@@ -39,6 +40,8 @@ export type StateType = {
   messages: BaseMessage[];
   todos: TodoItem[];
   files: Record<string, string>;
+  /** Subagents the main agent started in the background, by the id of their thread. */
+  async_tasks?: BackgroundTasks;
   email?: {
     id?: string;
     subject?: string;
@@ -157,6 +160,16 @@ export function useChat({
     stream.isThreadLoading,
     stream.messages
   );
+
+  // Web sources of background subagents, by the id of their thread. Their cards
+  // report them, because only the cards read those threads.
+  const [backgroundSources, setBackgroundSources] = useState<ReadonlyMap<string, Source[]>>(
+    new Map()
+  );
+  const reportBackgroundSources = useCallback((taskId: string, sources: Source[]) => {
+    setBackgroundSources((prev) => new Map(prev).set(taskId, sources));
+  }, []);
+  const backgroundTasks = stream.values.async_tasks;
 
   // Build the `config` arg for every `stream.submit`. Merges:
   //   - assistant-level config (from the LangGraph API)
@@ -484,7 +497,14 @@ export function useChat({
 
   // Stops everything: queued messages go back to the composer. They have to
   // leave the queue first, or the server starts the next one as the run ends.
+  // Subagents in the background are part of what the user asked for, so they stop too.
   const stopStream = useCallback(() => {
+    for (const task of Object.values(backgroundTasks ?? {})) {
+      if (settledStatus(task)) continue;
+      stopBackgroundTask(client, task.task_id).catch(() =>
+        toast.error(`Couldn't stop ${task.agent_name}. Stop it from its card.`)
+      );
+    }
     if (queue.size === 0) {
       void stream.stop();
       return;
@@ -495,7 +515,7 @@ export function useChat({
       .clear()
       .catch(() => {})
       .then(() => stream.stop());
-  }, [stream, queue, queuedMessages]);
+  }, [client, stream, queue, queuedMessages, backgroundTasks]);
 
   // The agent reads these after its current step, in the run already going.
   // Earlier messages go along, so the order they were sent in holds.
@@ -557,5 +577,9 @@ export function useChat({
     subagents: stream.subagents,
     // Durations for those subagents — never read them off the snapshots.
     subagentRuns,
+    // Same for the ones on threads of their own.
+    backgroundTasks,
+    backgroundSources,
+    reportBackgroundSources,
   };
 }

@@ -315,13 +315,15 @@ WHERE kind = 'llm' AND created_at > now() - interval '1 day'
 
 # This owner's other threads with a run in flight. A thread runs one run at a
 # time, so a message queued behind the run on its own thread adds no parallel
-# run. The one-hour bound keeps a run orphaned by a crash from locking its owner
-# out forever.
+# run. Neither does what an agent starts itself, such as a background subagent:
+# the user could not chat while it works. The one-hour bound keeps a run orphaned
+# by a crash from locking its owner out forever.
 _ACTIVE_SQL = """
 SELECT count(DISTINCT thread_id) FROM run
 WHERE status IN ('pending', 'running')
   AND metadata ->> 'owner' = %(owner)s
   AND thread_id IS DISTINCT FROM %(thread_id)s::uuid
+  AND metadata ->> 'started_by_agent' IS NULL
   AND created_at > now() - interval '1 hour'
 """
 
@@ -387,16 +389,25 @@ async def check_and_record_run(
     owner: str,
     run_id: str | None,
     thread_id: str | None = None,
+    *,
+    started_by_agent: bool = False,
 ) -> Verdict:
     """Gate a new run for ``owner``; on success, count it. No-op when disabled.
 
     ``thread_id`` is the thread the run is for, if any: runs already on it don't
     count towards the concurrency limit, since the new one queues behind them.
 
+    ``started_by_agent`` marks a run an agent created: a background subagent, or
+    the notification that it ended. Those belong to a message that was counted
+    already, so only the spend limits apply, and no ``run`` row is written.
+
     The per-owner advisory lock serializes concurrent creates (two tabs, a
     double click), so a burst cannot slip past the run limit together.
     """
     settings = quota_settings()
+    if started_by_agent:
+        run_limits = {"runs_per_day": 0, "runs_per_week": 0, "max_concurrent_runs": 0}
+        settings = settings.model_copy(update=run_limits)
     if not settings.enabled:
         return Verdict(allowed=True)
     async with await _connect() as conn, conn.transaction():
@@ -408,7 +419,7 @@ async def check_and_record_run(
             thread_id=thread_id,
         )
         verdict = evaluate(stats, settings)
-        if verdict.allowed:
+        if verdict.allowed and not started_by_agent:
             await conn.execute(
                 "INSERT INTO usage_ledger (owner, kind, run_id) VALUES (%s, 'run', %s)",
                 (owner, run_id),

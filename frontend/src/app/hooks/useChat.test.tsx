@@ -107,7 +107,13 @@ async function setup(
   } = opts;
 
   const setThreadId = vi.fn();
-  const client = { threads: { updateState: vi.fn().mockResolvedValue(undefined) } };
+  const client = {
+    threads: { updateState: vi.fn().mockResolvedValue(undefined) },
+    runs: {
+      list: vi.fn().mockResolvedValue([{ run_id: "run-1", status: "running" }]),
+      cancel: vi.fn().mockResolvedValue(undefined),
+    },
+  };
 
   useQueryStateMock.mockReturnValue([threadId, setThreadId] as never);
   useClientMock.mockReturnValue(client as never);
@@ -555,5 +561,35 @@ describe("appendUploadNote", () => {
 
     expect(result.current.input).toBe("");
     expect(result.current.focusComposerNonce).toBe(0);
+  });
+});
+
+describe("background subagents", () => {
+  const task = (id: string, status: string) => ({
+    task_id: id,
+    agent_name: "hiring-recon",
+    status,
+  });
+
+  it("stops the ones still working along with the main run", async () => {
+    const stream = makeStream({
+      isLoading: true,
+      values: { async_tasks: { a: task("a", "running"), b: task("b", "success") } },
+    });
+    const { result, client } = await setup({ stream });
+
+    await act(async () => result.current.stopStream());
+
+    expect(stream.stop).toHaveBeenCalled();
+    expect(client.runs.cancel.mock.calls).toEqual([["a", "run-1"]]);
+  });
+
+  it("keeps the web sources each one reports", async () => {
+    const { result } = await setup();
+    const source = { id: "s1", title: "Acme", url: "https://acme.example", toolCallId: "t1" };
+
+    act(() => result.current.reportBackgroundSources("a", [source]));
+
+    expect(result.current.backgroundSources.get("a")).toEqual([source]);
   });
 });

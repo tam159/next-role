@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from backend.agents.career_agent.scope import current_identity, current_thread_id
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage, convert_to_messages
+from langgraph_sdk import get_client
 from langgraph_sdk.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -50,18 +51,10 @@ def steering_namespace(thread_id: str) -> tuple[str, ...]:
 def _server_client() -> LangGraphClient:
     """Return a client for the agent server this code runs in.
 
-    ``langgraph_sdk.get_client()`` finds the in-process server by its upstream
-    module name, which this repo's server doesn't have. Requests skip custom
-    auth, so callers must only pass the active run's own thread id.
+    Requests skip authentication, so callers must only pass the active run's own
+    thread id.
     """
-    import httpx
-    from langgraph_sdk.client import LangGraphClient
-
-    from server.api.asgi_transport import ASGITransport
-    from server.api.server import app
-
-    transport = ASGITransport(app, root_path="/noauth")
-    return LangGraphClient(httpx.AsyncClient(base_url="http://api", transport=transport))
+    return get_client()
 
 
 def _user_messages(run: dict[str, Any]) -> list[BaseMessage]:

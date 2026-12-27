@@ -1,17 +1,24 @@
 "use client";
 
 import React, { useMemo } from "react";
+import { BackgroundNotice } from "@/app/components/BackgroundNotice";
+import { BackgroundSubagentCard } from "@/app/components/BackgroundSubagentCard";
 import { QueuedSubagentCard, SubagentCard } from "@/app/components/SubagentCard";
 import { ToolCallGroup } from "@/app/components/ToolCallGroup";
 import { MarkdownContent } from "@/app/components/MarkdownContent";
 import { LogoMark } from "@/app/components/LogoMark";
-import type { ToolCall } from "@/app/types/types";
+import type { Source, ToolCall } from "@/app/types/types";
 import type { ApprovalsBundle } from "@/app/hooks/useInterruptApprovals";
 import type { SubagentRun } from "@/app/hooks/useSubagentRuns";
 import type { BaseMessage } from "@langchain/core/messages";
 import type { AnyStream } from "@langchain/react";
 import { ChartCard } from "@/app/components/charts/ChartCard";
 import { CHART_TOOL_NAME } from "@/app/lib/charts";
+import {
+  START_BACKGROUND_TOOL_NAME,
+  backgroundNotice,
+  type BackgroundTasks,
+} from "@/app/lib/backgroundTasks";
 import { A2uiToolCard } from "@/app/components/a2ui/A2uiToolCard";
 import { A2UI_TOOL_NAMES, type A2uiReply, type CardReply } from "@/app/lib/a2ui";
 import { extractStringFromMessageContent } from "@/app/utils/utils";
@@ -34,6 +41,8 @@ interface ChatMessageProps {
   stream: AnyStream;
   /** Subagent timing from useSubagentRuns (owned by useChat). */
   subagentRuns?: ReadonlyMap<string, SubagentRun>;
+  /** Hands a background subagent's web sources to the Workspace panel. */
+  onBackgroundSources?: (taskId: string, sources: Source[]) => void;
   /** The user message that followed this one — an A2UI card's answers. */
   cardReply?: CardReply;
   /** Whether an A2UI card in this message can still be answered. */
@@ -52,6 +61,7 @@ export const ChatMessage = React.memo<ChatMessageProps>(
     approvals,
     stream,
     subagentRuns,
+    onBackgroundSources,
     cardReply,
     canAnswerCard = false,
     onCardReply,
@@ -75,6 +85,15 @@ export const ChatMessage = React.memo<ChatMessageProps>(
       [toolCalls]
     );
 
+    const backgroundToolCalls = useMemo(
+      () =>
+        toolCalls.filter(
+          (toolCall) =>
+            toolCall.name === START_BACKGROUND_TOOL_NAME && Boolean(toolCall.args["subagent_type"])
+        ),
+      [toolCalls]
+    );
+
     // Charts get their own card for the same reason subagents do: they are the
     // answer, not a step toward it, and the tool rail collapses when a run ends.
     const chartToolCalls = useMemo(
@@ -91,6 +110,9 @@ export const ChatMessage = React.memo<ChatMessageProps>(
 
     const isThinking =
       !isUser && !hasContent && !hasToolCalls && taskToolCalls.length === 0 && isLoading;
+
+    const notice = backgroundNotice(message);
+    if (notice) return <BackgroundNotice {...notice} />;
 
     return (
       <div
@@ -194,6 +216,18 @@ export const ChatMessage = React.memo<ChatMessageProps>(
                   />
                 );
               })}
+            </div>
+          )}
+          {!isUser && backgroundToolCalls.length > 0 && (
+            <div className="mt-4 flex w-full flex-col gap-4">
+              {backgroundToolCalls.map((toolCall) => (
+                <BackgroundSubagentCard
+                  key={toolCall.id}
+                  toolCall={toolCall}
+                  tasks={(stream.values as { async_tasks?: BackgroundTasks }).async_tasks}
+                  onSources={onBackgroundSources}
+                />
+              ))}
             </div>
           )}
         </div>

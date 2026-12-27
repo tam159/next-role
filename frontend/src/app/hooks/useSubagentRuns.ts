@@ -97,6 +97,9 @@ function observe(
  * So only a subagent the page saw start is timed, and its first end time is
  * kept.
  *
+ * The server saves the real time with the result, and cards prefer that. This is
+ * for chats from before it did.
+ *
  * Call `stopTiming` before starting a new turn. Subagents the last turn left
  * unfinished (a stopped run) can't finish any more, but the backend answers
  * their dangling `task` calls in the new turn and the SDK takes that for

@@ -99,11 +99,13 @@ vi.mock("@/app/components/ChatMessage", () => ({
     toolCalls,
     toolBatches,
     isOpenEndedGroup,
+    canAnswerCard,
   }: {
     message: BaseMessage;
     toolCalls: ToolCall[];
     toolBatches?: ToolCall[][] | null;
     isOpenEndedGroup?: boolean;
+    canAnswerCard?: boolean;
   }) => (
     <div
       data-testid="chat-message"
@@ -112,6 +114,7 @@ vi.mock("@/app/components/ChatMessage", () => ({
       }
       data-statuses={JSON.stringify(toolCalls.map((tc) => [tc.id, tc.status]))}
       data-open-ended={isOpenEndedGroup ? "yes" : "no"}
+      data-can-answer={canAnswerCard ? "yes" : "no"}
     >
       {message.id}
     </div>
@@ -660,5 +663,31 @@ describe("ChatInterface — usage quota", () => {
     await user.type(composer(), "one more{Enter}");
     expect(sendMessage).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+  });
+});
+
+describe("background subagents", () => {
+  const form = new AIMessage({ id: "form", content: "A few questions first." });
+  const report = new HumanMessage({
+    id: "report",
+    content: "<task-notification>…</task-notification>",
+    additional_kwargs: {
+      lc_source: "async_subagent",
+      lc_data: { agent_name: "hiring-recon", status: "success" },
+    },
+  });
+
+  it("keeps an open form answerable when a subagent reports in below it", () => {
+    ctx.messages = [form, report, new AIMessage({ id: "news", content: "Research is in." })];
+    renderChat();
+
+    expect(screen.getByText("form")).toHaveAttribute("data-can-answer", "yes");
+  });
+
+  it("still closes the form once the user answers", () => {
+    ctx.messages = [form, report, new HumanMessage({ id: "answer", content: "5 days" })];
+    renderChat();
+
+    expect(screen.getByText("form")).toHaveAttribute("data-can-answer", "no");
   });
 });

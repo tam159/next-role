@@ -73,6 +73,19 @@ async def test_metered_spend_blocks_the_next_run(owner):
     assert report["runs_left_today"] == 1
 
 
+async def test_runs_an_agent_starts_are_free_but_stop_at_the_spend_limit(owner):
+    for n in range(3):
+        started = await usage.check_and_record_run(owner, f"run-{n}", started_by_agent=True)
+        assert started.allowed
+    assert (await usage.usage_report(owner))["runs_left_today"] == 2
+
+    usage_over_limit = TokenUsage(input_tokens=30_000)
+    await usage.record_model_usage(owner, "run-0", "claude-sonnet-5-5", usage_over_limit)
+
+    refused = await usage.check_and_record_run(owner, "run-4", started_by_agent=True)
+    assert refused.reason == "usd_day"
+
+
 async def test_a_message_queued_on_its_own_thread_is_not_a_parallel_run(owner):
     busy, other = str(uuid.uuid4()), str(uuid.uuid4())
     # A temp table shadows the real `run`, so no worker picks these rows up.
@@ -94,6 +107,13 @@ async def test_a_message_queued_on_its_own_thread_is_not_a_parallel_run(owner):
         async def active(thread_id: str | None) -> int:
             stats = await usage._load_stats(conn, owner, active=True, thread_id=thread_id)  # noqa: SLF001
             return stats.active_runs
+
+        # A background subagent on a thread of its own is not a second chat.
+        await conn.execute(
+            "INSERT INTO run (thread_id, status, metadata) VALUES (%s, 'running', "
+            "jsonb_build_object('owner', %s::text, 'started_by_agent', true))",
+            (str(uuid.uuid4()), owner),
+        )
 
         assert await active(busy) == 0
         assert await active(other) == 1

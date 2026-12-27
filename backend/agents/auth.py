@@ -34,6 +34,8 @@ from backend.agents import usage
 from jwt import PyJWKClient
 from langgraph_sdk import Auth
 
+from server.api.sdk_loopback import is_in_process_call
+
 # Required when this module is active; fail fast at import with a clear name.
 _JWKS_URL = os.environ["AUTH_JWKS_URL"]
 _ISSUER = os.environ.get("AUTH_JWT_ISSUER") or None
@@ -113,6 +115,14 @@ def _stamp_owner(value: dict[str, Any], identity: str) -> None:
             metadata["owner"] = identity
 
 
+def _stamp_started_by_agent(value: dict[str, Any], *, started_by_agent: bool) -> None:
+    """Record it in the run's metadata for the quota query, replacing what the client sent."""
+    metadata = value["metadata"]
+    metadata.pop("started_by_agent", None)
+    if started_by_agent:
+        metadata["started_by_agent"] = True
+
+
 @auth.on.threads
 async def authorize_threads(
     ctx: Auth.types.AuthContext,
@@ -131,16 +141,20 @@ async def authorize_create_run(
     """Run creation: same ownership as threads, plus the usage quota gate.
 
     The most specific handler wins, so this one must also do what
-    ``authorize_threads`` does. With every ``QUOTA_*`` limit unset the quota
-    check returns immediately without touching the database.
+    ``authorize_threads`` does. Runs an agent starts are part of a run that was
+    counted already (see ``usage.check_and_record_run``). With every ``QUOTA_*``
+    limit unset the quota check returns immediately without touching the database.
     """
+    started_by_agent = is_in_process_call()
     _stamp_owner(cast("dict[str, Any]", value), ctx.user.identity)
+    _stamp_started_by_agent(cast("dict[str, Any]", value), started_by_agent=started_by_agent)
     run_id = value.get("run_id")
     thread_id = value.get("thread_id")
     verdict = await usage.check_and_record_run(
         ctx.user.identity,
         str(run_id) if run_id else None,
         str(thread_id) if thread_id else None,
+        started_by_agent=started_by_agent,
     )
     if not verdict.allowed:
         headers = {}

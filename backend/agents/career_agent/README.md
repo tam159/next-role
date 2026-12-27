@@ -79,7 +79,7 @@ subagents=[
 1. Agent asks user for resume, JD, prep timeline, and any extra context.
 2.1. User uploads resume and optional JD → saves to `/upload/`.
 2.2. Agent processes the uploaded documents → saves to `/processed/<slug>.md`. Persists intake answers to `/processed/<resume>-<jd>-intake.md`. Reads both processed files in full so it has substance for delegating downstream stages.
-3. Delegates to `hiring-recon` subagent → company + role intel + match analysis → saves to `/research/<resume>/<jd>.md`.
+3. Delegates to `hiring-recon` subagent → company + role intel + match analysis → saves to `/research/<resume>/<jd>.md`. With `CAREER_AGENT_BACKGROUND_RESEARCH=true` (pilot, off by default) it runs on a thread of its own while the user keeps chatting: `background.py` holds the setting, `BACKGROUND_RESEARCH.md` the extra procedures.
 4.1. Delegates to `resume-tailor` subagent → tailored resume YAML at `/tailored_resume/<resume>/<jd>.yaml` (source of truth, user-editable), then `render_resume_pdf` renders in a throwaway temp dir and publishes the `.pdf` + `.typ` siblings next to the YAML.
 4.2. In parallel with 4.1, delegates to `interview-coach` subagent → structured prep doc with self-introduction + per-round STAR stories → saves to `/interview_coach/<resume>/<jd>.md`.
 5. Agent loads `/skills/interview-battlecard/SKILL.md`, reads the tailored resume + interview-coach prep + research report, writes a one-page-per-round battlecard as JSON at `/interview_battlecard/<resume>/<jd>.json` (LLM-written, user-editable source of truth), then calls `render_battlecard_pdf` to produce a `.pdf` sibling for download.

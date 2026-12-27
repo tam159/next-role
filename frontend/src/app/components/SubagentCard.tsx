@@ -5,9 +5,10 @@ import {
   useMessages,
   useToolCalls,
   type AnyStream,
+  type AssembledToolCall,
   type SubagentDiscoverySnapshot,
 } from "@langchain/react";
-import { type AIMessageChunk, isAIMessage } from "@langchain/core/messages";
+import { type AIMessageChunk, type BaseMessage, isAIMessage } from "@langchain/core/messages";
 import {
   AlertCircle,
   Bot,
@@ -106,6 +107,10 @@ interface SubagentHeaderProps {
   durationLabel?: string | null;
   isExpanded?: boolean;
   onToggle?: () => void;
+  /** Quiet text after the status, e.g. where the subagent runs. */
+  note?: string;
+  /** A control at the end of the row, outside the collapse toggle. */
+  action?: React.ReactNode;
 }
 
 /**
@@ -122,6 +127,8 @@ function SubagentHeader({
   durationLabel,
   isExpanded,
   onToggle,
+  note,
+  action,
 }: SubagentHeaderProps) {
   // The run pauses (terminal lifecycle) while an approval is pending, which
   // would read as "Failed" — the review badge tells the real story.
@@ -155,6 +162,7 @@ function SubagentHeader({
           <StatusIcon size={12} className={statusMeta.iconClassName} />
           {statusMeta.label}
         </span>
+        {note && <span className="shrink-0 text-xs text-tertiary">{note}</span>}
         {toolCount != null && toolCount > 0 && (
           <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-surface3 px-2 text-[11px] font-semibold text-secondary">
             {toolCount} {toolCount === 1 ? "tool" : "tools"}
@@ -175,7 +183,12 @@ function SubagentHeader({
   );
 
   return (
-    <div className={cn("relative overflow-hidden", status === "active" && "tool-running-sweep")}>
+    <div
+      className={cn(
+        "relative flex items-center overflow-hidden",
+        status === "active" && "tool-running-sweep"
+      )}
+    >
       {onToggle ? (
         <Button
           variant="ghost"
@@ -183,15 +196,16 @@ function SubagentHeader({
           onPointerDown={onPointerDown}
           onClick={onClick}
           aria-expanded={isExpanded}
-          className="relative z-10 flex h-auto w-full items-center justify-between gap-3 border-none px-3 py-3 text-left shadow-none outline-hidden transition-colors duration-200 hover:bg-transparent"
+          className="relative z-10 flex h-auto min-w-0 flex-1 items-center justify-between gap-3 border-none px-3 py-3 text-left shadow-none outline-hidden transition-colors duration-200 hover:bg-transparent"
         >
           {content}
         </Button>
       ) : (
-        <div className="relative z-10 flex w-full items-center justify-between gap-3 px-3 py-3">
+        <div className="relative z-10 flex min-w-0 flex-1 items-center justify-between gap-3 px-3 py-3">
           {content}
         </div>
       )}
+      {action && <div className="relative z-10 shrink-0 pr-3">{action}</div>}
     </div>
   );
 }
@@ -205,49 +219,49 @@ const cardClassName =
  * treat an undefined target as the ROOT namespace, so they must not be called
  * before a snapshot exists.
  */
-export function QueuedSubagentCard({ name }: { name: string }) {
+export function QueuedSubagentCard({
+  name,
+  status = "pending",
+}: {
+  name: string;
+  status?: SubAgent["status"];
+}) {
   return (
     <div className={cardClassName}>
-      <SubagentHeader name={name} status="pending" />
+      <SubagentHeader name={name} status={status} />
     </div>
   );
 }
 
-interface SubagentCardProps {
-  stream: AnyStream;
-  snapshot: SubagentDiscoverySnapshot;
-  /** Timing from useSubagentRuns — the snapshot's own timestamps aren't reliable. */
-  run?: SubagentRun;
-  taskToolCall: ToolCall;
-  isLoading?: boolean;
-  /** HITL approval state from useInterruptApprovals (owned by ChatInterface). */
+interface SubagentCardViewProps {
+  subAgent: SubAgent;
+  /** The subagent's tool calls, with their results. */
+  toolCalls: AssembledToolCall[];
+  /** The subagent's messages, for calls whose arguments still stream. */
+  messages: BaseMessage[];
+  isRunning: boolean;
+  durationLabel?: string | null;
   approvals?: ApprovalsBundle;
+  note?: string;
+  action?: React.ReactNode;
 }
 
 /**
  * One subagent as a single disclosure card: an always-visible header row over
  * a collapsible INPUT / ACTIVITY / OUTPUT body. Expanded while the subagent
  * runs, auto-collapsed to the header the moment it completes.
- *
- * Mounting subscribes to the subagent's namespaced projections (ref-counted;
- * shared with any other consumer):
- *
- *  - `tools` — authoritative call lifecycle (`tool-started/finished/error`)
- *    with parsed args and outputs. No arg deltas on this channel.
- *  - `messages` — the subagent's own LLM stream; a call whose args are
- *    still streaming exists only as `tool_call_chunks` here, so this is
- *    what makes nested tool args grow token-by-token live.
  */
-export const SubagentCard = React.memo<SubagentCardProps>(
-  ({ stream, snapshot, run, taskToolCall, isLoading, approvals }) => {
-    const assembled = useToolCalls(stream, snapshot);
-    const messages = useMessages(stream, snapshot);
-
-    // snapshot.status is the authority (trailing namespaced events after
-    // `complete` can't hold the card open); the isLoading gate makes a
-    // stopped run read as terminal even if its snapshot is stuck "running".
-    const isRunning = snapshot.status === "running" && !!isLoading;
-
+export const SubagentCardView = React.memo<SubagentCardViewProps>(
+  ({
+    subAgent,
+    toolCalls: assembled,
+    messages,
+    isRunning,
+    durationLabel,
+    approvals,
+    note,
+    action,
+  }) => {
     const nestedBatches: ToolCall[][] = useMemo(() => {
       // Authoritative status/result per call from the tools channel.
       const fromTools = new Map<string, ToolCall>();
@@ -356,9 +370,9 @@ export const SubagentCard = React.memo<SubagentCardProps>(
     );
     useEffect(() => {
       if (!registerClaims) return;
-      registerClaims(snapshot.id, claimedKeysJoined ? claimedKeysJoined.split(",") : []);
-      return () => registerClaims(snapshot.id, []);
-    }, [registerClaims, snapshot.id, claimedKeysJoined]);
+      registerClaims(subAgent.id, claimedKeysJoined ? claimedKeysJoined.split(",") : []);
+      return () => registerClaims(subAgent.id, []);
+    }, [registerClaims, subAgent.id, claimedKeysJoined]);
 
     const decide = approvals?.decide;
     const queuedDecisions = approvals?.queuedDecisions;
@@ -368,12 +382,12 @@ export const SubagentCard = React.memo<SubagentCardProps>(
     // events don't reach an already-mounted projection) would keep their
     // `pending` spinner forever. Render-time coercion only; a refresh
     // rehydrates the real results from the checkpoint.
-    const snapshotTerminal = snapshot.status === "complete" || snapshot.status === "error";
+    const isDone = subAgent.status === "completed" || subAgent.status === "error";
     const renderNestedToolCall = (toolCall: ToolCall) => {
       const approval = approvalByNestedId.get(toolCall.id);
       if (!approval || !decide) {
         const shown =
-          snapshotTerminal && toolCall.status === "pending"
+          isDone && toolCall.status === "pending"
             ? { ...toolCall, status: "completed" as const }
             : toolCall;
         return <ToolCallBox key={toolCall.id} toolCall={shown} />;
@@ -395,29 +409,6 @@ export const SubagentCard = React.memo<SubagentCardProps>(
       [nestedBatches]
     );
 
-    const subAgent: SubAgent = useMemo(
-      () => ({
-        id: snapshot.id,
-        name: taskToolCall.name,
-        subAgentName: snapshot.name,
-        input: taskToolCall.args,
-        output:
-          snapshot.output != null
-            ? { result: toResultString(unwrapToolPayload(snapshot.output)) ?? "" }
-            : taskToolCall.result
-              ? { result: taskToolCall.result }
-              : undefined,
-        status: mapSnapshotStatus(snapshot.status),
-      }),
-      [snapshot, taskToolCall]
-    );
-
-    // Sub-second spans are noise — suppress rather than show "<1s".
-    const durationLabel =
-      run?.completedAt && run.completedAt.getTime() - run.startedAt.getTime() >= 1000
-        ? formatDuration(run.startedAt, run.completedAt)
-        : null;
-
     return (
       <div className={cardClassName}>
         <SubagentHeader
@@ -428,6 +419,8 @@ export const SubagentCard = React.memo<SubagentCardProps>(
           durationLabel={durationLabel}
           isExpanded={isExpanded}
           onToggle={toggle}
+          note={note}
+          action={action}
         />
         <Collapse isExpanded={isExpanded}>
           <div className="border-t border-border px-4 py-4">
@@ -463,6 +456,86 @@ export const SubagentCard = React.memo<SubagentCardProps>(
           </div>
         </Collapse>
       </div>
+    );
+  }
+);
+
+SubagentCardView.displayName = "SubagentCardView";
+
+/** The time `backend/agents/subagent_timing.py` saves with a subagent's result. */
+function savedDurationMs(artifact: unknown): number | undefined {
+  const { duration_ms: ms } = (artifact ?? {}) as { duration_ms?: unknown };
+  return typeof ms === "number" ? ms : undefined;
+}
+
+interface SubagentCardProps {
+  stream: AnyStream;
+  snapshot: SubagentDiscoverySnapshot;
+  /** Timing from useSubagentRuns — the snapshot's own timestamps aren't reliable. */
+  run?: SubagentRun;
+  taskToolCall: ToolCall;
+  isLoading?: boolean;
+  /** HITL approval state from useInterruptApprovals (owned by ChatInterface). */
+  approvals?: ApprovalsBundle;
+}
+
+/**
+ * The card of a subagent that runs inside the main agent's `task` call.
+ *
+ * Mounting subscribes to the subagent's namespaced projections (ref-counted;
+ * shared with any other consumer):
+ *
+ *  - `tools` — authoritative call lifecycle (`tool-started/finished/error`)
+ *    with parsed args and outputs. No arg deltas on this channel.
+ *  - `messages` — the subagent's own LLM stream; a call whose args are
+ *    still streaming exists only as `tool_call_chunks` here, so this is
+ *    what makes nested tool args grow token-by-token live.
+ */
+export const SubagentCard = React.memo<SubagentCardProps>(
+  ({ stream, snapshot, run, taskToolCall, isLoading, approvals }) => {
+    const toolCalls = useToolCalls(stream, snapshot);
+    const messages = useMessages(stream, snapshot);
+
+    // snapshot.status is the authority (trailing namespaced events after
+    // `complete` can't hold the card open); the isLoading gate makes a
+    // stopped run read as terminal even if its snapshot is stuck "running".
+    const isRunning = snapshot.status === "running" && !!isLoading;
+
+    const subAgent: SubAgent = useMemo(
+      () => ({
+        id: snapshot.id,
+        name: taskToolCall.name,
+        subAgentName: snapshot.name,
+        input: taskToolCall.args,
+        output:
+          snapshot.output != null
+            ? { result: toResultString(unwrapToolPayload(snapshot.output)) ?? "" }
+            : taskToolCall.result
+              ? { result: taskToolCall.result }
+              : undefined,
+        status: mapSnapshotStatus(snapshot.status),
+      }),
+      [snapshot, taskToolCall]
+    );
+
+    // The saved time is there once the subagent ends, and after a reload. Chats
+    // from before it was saved only have what this page watched.
+    const savedMs = savedDurationMs(taskToolCall.artifact);
+    const watchedMs = run?.completedAt ? run.completedAt.getTime() - run.startedAt.getTime() : 0;
+    const durationMs = savedMs ?? watchedMs;
+    // Sub-second spans are noise — suppress rather than show "<1s".
+    const durationLabel =
+      durationMs >= 1000 ? formatDuration(new Date(0), new Date(durationMs)) : null;
+
+    return (
+      <SubagentCardView
+        subAgent={subAgent}
+        toolCalls={toolCalls}
+        messages={messages}
+        isRunning={isRunning}
+        durationLabel={durationLabel}
+        approvals={approvals}
+      />
     );
   }
 );

@@ -69,6 +69,18 @@ vi.mock("@/app/components/SubagentCard", () => ({
   ),
 }));
 
+vi.mock("@/app/components/BackgroundSubagentCard", () => ({
+  BackgroundSubagentCard: ({
+    toolCall,
+    tasks,
+  }: {
+    toolCall: ToolCall;
+    tasks?: Record<string, { status: string }>;
+  }) => (
+    <div data-testid={`background-card-${toolCall.id}`} data-task={tasks?.["thread-9"]?.status} />
+  ),
+}));
+
 function makeStream(subagents = new Map<string, SubagentDiscoverySnapshot>()): AnyStream {
   return { subagents } as unknown as AnyStream;
 }
@@ -250,5 +262,41 @@ describe("ChatMessage", () => {
     });
 
     expect(screen.getByTestId("a2ui-card-ui-1")).toHaveAttribute("data-can-answer", "false");
+  });
+});
+
+describe("background subagents", () => {
+  it("draws the start tool as a card of its own, with what the main agent knows of it", () => {
+    const stream = {
+      subagents: new Map(),
+      values: { async_tasks: { "thread-9": { status: "running" } } },
+    } as unknown as AnyStream;
+    const toolCall: ToolCall = {
+      id: "start-1",
+      name: "start_async_task",
+      args: { subagent_type: "hiring-recon", description: "Research Acme" },
+      status: "completed",
+    };
+    render(<ChatMessage message={new AIMessage("")} toolCalls={[toolCall]} stream={stream} />);
+
+    expect(screen.getByTestId("background-card-start-1")).toHaveAttribute("data-task", "running");
+  });
+
+  it.each([
+    ["success", "hiring-recon finished"],
+    ["error", "hiring-recon didn't finish"],
+    ["cancelled", "hiring-recon was stopped"],
+  ])("shows a %s report as a note, never as the user's own message", (status, note) => {
+    const message = new HumanMessage({
+      content: "<task-notification>internal text</task-notification>",
+      additional_kwargs: {
+        lc_source: "async_subagent",
+        lc_data: { task_id: "thread-9", agent_name: "hiring-recon", status },
+      },
+    });
+    render(<ChatMessage message={message} toolCalls={[]} stream={makeStream()} />);
+
+    expect(screen.getByText(note)).toBeInTheDocument();
+    expect(screen.queryByText(/internal text/)).not.toBeInTheDocument();
   });
 });

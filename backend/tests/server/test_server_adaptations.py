@@ -114,6 +114,37 @@ def test_platform_failures_are_classified_as_internal(run_server_python) -> None
     assert result.returncode == 0, result.stderr
 
 
+# --- in-process SDK client ----------------------------------------------------------
+
+
+def test_sdk_client_without_a_url_reaches_this_server(run_server_python) -> None:
+    # The SDK looks for the server by its upstream module name. Steering and
+    # background subagents make such clients while a run is going.
+    result = run_server_python(
+        "import server.api\n"
+        "from server.api.sdk_loopback import LoopbackTransport\n"
+        "from langgraph_sdk import get_client\n"
+        "transport = get_client().http.client._transport\n"
+        "from server.api.server import app\n"
+        "assert transport.app is app, transport.app\n"
+        "assert type(transport) is LoopbackTransport, type(transport)\n",
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_upstream_name_loads_no_second_copy_of_the_server(run_server_python) -> None:
+    result = run_server_python(
+        "import server.api\n"
+        "try:\n"
+        "    import langgraph_api.config\n"
+        "except ModuleNotFoundError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise SystemExit('langgraph_api.config was importable')\n",
+    )
+    assert result.returncode == 0, result.stderr
+
+
 # --- optional subsystems stay off -------------------------------------------------
 
 

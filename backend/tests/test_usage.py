@@ -4,11 +4,13 @@ Database access is stubbed throughout; the SQL itself is exercised by the
 live verification in deploy/vultr/README.md (smoke test step 5).
 """
 
+import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 # `auth.py` reads AUTH_JWKS_URL at import (see test_auth_claims.py).
@@ -16,6 +18,10 @@ os.environ.setdefault("AUTH_JWKS_URL", "http://frontend:3000/api/auth/jwks")
 
 from backend.agents import auth, usage
 from backend.agents.usage import QuotaSettings, TokenUsage, UsageStats, Verdict, evaluate
+from langchain_core.runnables.config import var_child_runnable_config
+
+from server.api import asyncio as server_asyncio
+from server.api.sdk_loopback import LoopbackTransport
 
 _QUOTA_VARS = (
     "QUOTA_RUNS_PER_DAY",
@@ -216,24 +222,62 @@ def _ctx(identity: str) -> auth.Auth.types.AuthContext:
 async def test_create_run_stamps_owner_and_returns_the_owner_filter(monkeypatch):
     seen = {}
 
-    async def allow(owner, run_id, thread_id):
-        seen.update(owner=owner, run_id=run_id, thread_id=thread_id)
+    async def allow(owner, run_id, thread_id, *, started_by_agent):
+        seen.update(owner=owner, run_id=run_id, thread_id=thread_id, by_agent=started_by_agent)
         return Verdict(allowed=True)
 
     monkeypatch.setattr(usage, "check_and_record_run", allow)
-    value: Any = {"run_id": "run-1", "thread_id": "thread-1", "metadata": {}}
+    # A client can't claim that an agent made its request.
+    metadata = {"started_by_agent": True}
+    value: Any = {"run_id": "run-1", "thread_id": "thread-1", "metadata": metadata}
 
     result = await auth.authorize_create_run(ctx=_ctx("user-1"), value=value)
 
     assert result == {"owner": "user-1"}
-    assert value["metadata"]["owner"] == "user-1"
-    assert seen == {"owner": "user-1", "run_id": "run-1", "thread_id": "thread-1"}
+    assert value["metadata"] == {"owner": "user-1"}
+    assert seen == {
+        "owner": "user-1",
+        "run_id": "run-1",
+        "thread_id": "thread-1",
+        "by_agent": False,
+    }
+
+
+async def test_a_run_created_in_process_counts_as_the_agents(monkeypatch):
+    """Through the SDK's own transport, next to the same request from outside."""
+    seen = []
+
+    async def allow(owner, run_id, thread_id, *, started_by_agent):
+        seen.append(started_by_agent)
+        return Verdict(allowed=True)
+
+    monkeypatch.setattr(usage, "check_and_record_run", allow)
+    monkeypatch.setattr(server_asyncio, "_MAIN_LOOP", asyncio.get_running_loop())
+    values: list[Any] = []
+
+    async def app(scope, receive, send):
+        value: Any = {"run_id": "run-1", "thread_id": "thread-1", "metadata": None}
+        values.append(value)
+        # As the server does for every request (`EnsureStoreAccessible`), so a run
+        # context is no sign that an agent is calling.
+        var_child_runnable_config.set({"configurable": {}})
+        await auth.authorize_create_run(ctx=_ctx("user-1"), value=value)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    for transport in (httpx.ASGITransport(app), LoopbackTransport(app)):
+        async with httpx.AsyncClient(transport=transport, base_url="http://api") as client:
+            await client.post("/threads/thread-1/runs")
+
+    assert seen == [False, True]
+    assert values[0]["metadata"] == {"owner": "user-1"}
+    assert values[1]["metadata"] == {"owner": "user-1", "started_by_agent": True}
 
 
 async def test_create_run_over_quota_is_a_429_with_retry_after(monkeypatch):
     resets_at = datetime.now(UTC) + timedelta(hours=2)
 
-    async def deny(owner, run_id, thread_id):
+    async def deny(owner, run_id, thread_id, *, started_by_agent):
         return Verdict(
             allowed=False,
             reason="runs_day",
@@ -250,3 +294,13 @@ async def test_create_run_over_quota_is_a_429_with_retry_after(monkeypatch):
     assert raised.value.detail == "Limit reached."
     assert raised.value.headers is not None
     assert 7100 < int(raised.value.headers["Retry-After"]) <= 7200
+
+
+async def test_only_spend_limits_apply_to_runs_an_agent_starts(monkeypatch):
+    monkeypatch.setenv("QUOTA_RUNS_PER_DAY", "1")
+    monkeypatch.setenv("QUOTA_MAX_CONCURRENT_RUNS", "1")
+    monkeypatch.setattr(usage, "_connect", AsyncMock(side_effect=AssertionError("no DB needed")))
+
+    verdict = await usage.check_and_record_run("user-1", "run-2", started_by_agent=True)
+
+    assert verdict.allowed

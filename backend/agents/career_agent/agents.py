@@ -4,10 +4,18 @@ from typing import TYPE_CHECKING, Any
 
 from backend.agents.career_agent import prompts as _prompts
 from backend.agents.career_agent.a2ui import show_ui
+from backend.agents.career_agent.background import (
+    INSTRUCTIONS_FILE,
+    RESEARCH_GRAPH_ID,
+    RESEARCH_SUBAGENT,
+    background_research_enabled,
+    research_graph_registered,
+)
 from backend.agents.career_agent.execute_approval import execute_interrupt_on
 from backend.agents.career_agent.middleware import (
     PREFERENCES_PATH,
     EnsurePreferencesFileMiddleware,
+    HideToolsMiddleware,
     ModelOverrideMiddleware,
     UtcDatetimeMiddleware,
 )
@@ -27,8 +35,9 @@ from backend.agents.career_agent.tools import (
 )
 from backend.agents.career_agent.utils import load_subagents
 from backend.agents.steering import SteeringMiddleware
+from backend.agents.subagent_timing import SubagentTimingMiddleware
 from backend.agents.usage import with_usage_metering
-from deepagents import create_deep_agent
+from deepagents import AsyncSubAgent, create_deep_agent
 from deepagents.backends import CompositeBackend, StoreBackend
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION, FilesystemMiddleware
 from deepagents.middleware.memory import MemoryMiddleware
@@ -114,12 +123,17 @@ _fs_middleware = FilesystemMiddleware(
 # place by name. Keep both lists identical: this one is what actually loads.
 _MEMORY_SOURCES = ["CAREER_AGENT.md", PREFERENCES_PATH]
 
-_memory_middleware = MemoryMiddleware(
-    backend=_backend,
-    sources=_MEMORY_SOURCES,
-    add_cache_control=True,  # match the default instance this replaces
-    system_prompt=_prompts.MEMORY,
-)
+
+def _build_memory_middleware(sources: list[str]) -> MemoryMiddleware:
+    return MemoryMiddleware(
+        backend=_backend,
+        sources=sources,
+        add_cache_control=True,  # match the default instance this replaces
+        system_prompt=_prompts.MEMORY,
+    )
+
+
+_memory_middleware = _build_memory_middleware(_MEMORY_SOURCES)
 
 # Build each tool instance once so the closure over `_backend` is not
 # duplicated, and we can hand the same instance to both the main agent and any
@@ -162,10 +176,54 @@ _SUBAGENT_DEFAULT_MIDDLEWARE: list[AgentMiddleware[Any, Any, Any]] = [
 ]
 
 
+def _load_subagent_specs() -> list[Any]:
+    return load_subagents(
+        CAREER_AGENT_DIR / "subagents.yaml",
+        tools=_SUBAGENT_TOOLS,
+        default_tools=_SUBAGENT_DEFAULT_TOOLS,
+        default_middleware=_SUBAGENT_DEFAULT_MIDDLEWARE,
+    )
+
+
+def build_background_research_agent(
+    model: str | BaseChatModel | None = None,
+    *,
+    store: BaseStore | None = None,
+) -> CompiledStateGraph:
+    """Build `hiring-recon` as a graph of its own, for runs on its own thread.
+
+    Same prompt, tools, skill and middleware as the subagent that `task` calls.
+    It has to be a deep agent because only those tell the agent that started them
+    when they end. The rest keeps it what it was as a subagent:
+
+    - `name` makes per-run model choices treat it as a subagent.
+    - A deep agent also gets `task`, and `execute` where a shell is enabled. It
+      sees neither: nobody could approve a command it runs in the background.
+
+    Args:
+        model: Defaults to the subagent's model in subagents.yaml.
+        store: As in `build_career_agent`.
+
+    """
+    spec = next(s for s in _load_subagent_specs() if s["name"] == RESEARCH_SUBAGENT)
+    return create_deep_agent(
+        name=spec["name"],
+        model=model or spec["model"],
+        system_prompt=spec["system_prompt"],
+        tools=spec["tools"],
+        skills=spec["skills"],
+        backend=_backend,
+        middleware=[*spec["middleware"], HideToolsMiddleware({"task", "execute"})],
+        interrupt_on=execute_interrupt_on(),
+        store=store,
+    )
+
+
 def build_career_agent(
     model: str | BaseChatModel = _MODEL,
     *,
     store: BaseStore | None = None,
+    background_research: bool | None = None,
 ) -> CompiledStateGraph:
     """Build the career-agent graph.
 
@@ -175,12 +233,33 @@ def build_career_agent(
             chat model to assemble the graph offline.
         store: Explicit LangGraph store for offline construction/tests. The
             server runtime injects its own when this is None.
+        background_research: Start `hiring-recon` in the background instead of in
+            a `task` call. Defaults to the setting (see background.py).
 
     """
+    if background_research is None:
+        background_research = background_research_enabled()
+    subagents: list[Any] = _load_subagent_specs()
+    memory_sources, memory_middleware = _MEMORY_SOURCES, _memory_middleware
+    if background_research:
+        # Only this one runs on its own: the others start from its report.
+        subagents = [
+            AsyncSubAgent(
+                name=spec["name"],
+                description=spec["description"],
+                graph_id=RESEARCH_GRAPH_ID,
+            )
+            if spec["name"] == RESEARCH_SUBAGENT
+            else spec
+            for spec in subagents
+        ]
+        memory_sources = ["CAREER_AGENT.md", INSTRUCTIONS_FILE, PREFERENCES_PATH]
+        memory_middleware = _build_memory_middleware(memory_sources)
     middleware: list[AgentMiddleware[Any, Any, Any]] = [
         EnsurePreferencesFileMiddleware(_backend),
         # Main agent only: subagents finish the task they were given.
         SteeringMiddleware(),
+        SubagentTimingMiddleware(),
         _model_override_middleware,
         # deepagents 0.7 dropped TodoListMiddleware from the default stack,
         # so planning todos (the write_todos tool + `todos` state channel the
@@ -194,12 +273,12 @@ def build_career_agent(
         # Name-matched overrides — these replace the corresponding defaults
         # in place (positions in this list don't matter):
         _fs_middleware,
-        _memory_middleware,
+        memory_middleware,
     ]
     return create_deep_agent(
         system_prompt=_prompts.SYSTEM_PROMPT,
         model=model,
-        memory=_MEMORY_SOURCES,
+        memory=memory_sources,
         skills=["skills/career-agent/"],
         tools=[
             _list_files,
@@ -209,12 +288,7 @@ def build_career_agent(
             present_quiz,
             show_ui,
         ],
-        subagents=load_subagents(
-            CAREER_AGENT_DIR / "subagents.yaml",
-            tools=_SUBAGENT_TOOLS,
-            default_tools=_SUBAGENT_DEFAULT_TOOLS,
-            default_middleware=_SUBAGENT_DEFAULT_MIDDLEWARE,
-        ),
+        subagents=subagents,
         backend=_backend,
         middleware=middleware,
         # Human-in-the-loop for the shell tool (None when SANDBOX_PROVIDER=none
@@ -229,3 +303,8 @@ def build_career_agent(
 
 # Metered only when QUOTA_* limits are set; otherwise the graph is unchanged.
 career_agent = with_usage_metering(build_career_agent())
+
+# Served as its own graph only where LANGSERVE_GRAPHS lists it (background.py).
+hiring_recon = (
+    with_usage_metering(build_background_research_agent()) if research_graph_registered() else None
+)
