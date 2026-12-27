@@ -261,7 +261,11 @@ services:
         {
           "career_agent": "/deps/next-role/backend/agents/career_agent/agents.py:career_agent",
           "analytics_agent": "/deps/next-role/backend/agents/analytics_agent/agents.py:analytics_agent"
+          ${CAREER_AGENT_BACKGROUND_RESEARCH:+,"hiring_recon":"/deps/next-role/backend/agents/career_agent/agents.py:hiring_recon"}
         }
+      # Research in the background (pilot; see .env.example). Also adds the graph
+      # above when it isn't empty.
+      CAREER_AGENT_BACKGROUND_RESEARCH: ${CAREER_AGENT_BACKGROUND_RESEARCH:-}
     env_file: .env
     healthcheck:
       test:

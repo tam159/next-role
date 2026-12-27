@@ -45,6 +45,29 @@ class UtcDatetimeMiddleware(AgentMiddleware):
         return await handler(self._inject(request))
 
 
+class HideToolsMiddleware(AgentMiddleware):
+    """Keep tools that other middleware added away from the model."""
+
+    def __init__(self, names: set[str]) -> None:
+        """Remember the names of the tools to leave out."""
+        super().__init__()
+        self._names = frozenset(names)
+
+    def _filter(self, request: Any) -> Any:  # noqa: ANN401  # ModelRequest is generic
+        def name_of(tool: Any) -> str | None:  # noqa: ANN401  # BaseTool or a provider's dict
+            return tool.get("name") if isinstance(tool, dict) else tool.name
+
+        return request.override(tools=[t for t in request.tools if name_of(t) not in self._names])
+
+    def wrap_model_call(self, request: Any, handler: Any) -> Any:  # noqa: ANN401
+        """Sync entry point."""
+        return handler(self._filter(request))
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:  # noqa: ANN401
+        """Async entry point."""
+        return await handler(self._filter(request))
+
+
 # Path of the always-loaded preferences file (a StoreBackend route; the same
 # string is wired as a `memory=` source in agents.py).
 PREFERENCES_PATH = "/memory/preferences.md"
