@@ -49,7 +49,7 @@ any new extracted field. Review `transforms.py` first on any extraction change.
   units, example questions and caveats live on Cube members/cubes as `description` + `meta`
   (exposed verbatim by `/cubejs-api/v1/meta`). Don't write "input_tokens: input tokens" — say what
   the number means, what it excludes, and when it misleads.
-- `cube/model/` — Cube cubes + views (every member described: the future analytics agent's
+- `cube/model/` — Cube cubes + views (every member described: the analytics agent's
   vocabulary via `/cubejs-api/v1/meta`).
 - `superset/` — image (drivers), `superset_config.py`, and `assets/dashboard_export/` (the seeded
   "NextRole Overview" bundle imported by the `superset-init` one-shot).

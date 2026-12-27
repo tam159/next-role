@@ -33,7 +33,7 @@ cd next-role
 # 2. Configure environment (contributors don't get the maintainer's .env)
 cp .env.example .env          # fill in your own API keys — see the README's env table
 
-# 3. Launch the full stack (frontend, backend, Postgres, Redis)
+# 3. Launch the full stack (app, data, object-storage, and analytics services)
 docker compose up -d
 
 # 4. Find your host ports (they come from .env and vary per machine)
@@ -46,14 +46,16 @@ pip install pre-commit        # or: uv tool install pre-commit / brew install pr
 pre-commit install
 ```
 
-Both containers **hot-reload on source edits** — just save the file. You only need to restart or
-rebuild when you change dependencies or `.env`; see the **Dev workflow** section of the
+The frontend and backend containers **hot-reload on source edits** — just save the file. Restart
+`core-server` or the Dagster services after editing their code, and restart or rebuild when you
+change dependencies or `.env`; see the **Dev workflow** section of the
 [README](README.md) for the exact rules.
 
 Stack-specific tooling lives in the per-app guides — read these before diving in:
 
 - Backend (Python, `uv`, tests, ruff/ty): [`backend/AGENTS.md`](backend/AGENTS.md)
 - Frontend (Next.js, `pnpm`, eslint/prettier): [`frontend/AGENTS.md`](frontend/AGENTS.md)
+- Analytics (dlt, dbt, Dagster, Cube, Superset): [`analytics/AGENTS.md`](analytics/AGENTS.md)
 
 ## Pull request workflow
 
@@ -68,10 +70,13 @@ Stack-specific tooling lives in the per-app guides — read these before diving 
 4. **Run the quality gate locally** before pushing (see below) — this is exactly what CI enforces.
 5. **Push** to your fork and **open a PR** against `tam159/next-role:main`. Fill in the PR template
    so reviewers have context.
-6. **CI must pass.** Every PR runs three required checks:
-   - `code-quality` — the full pre-commit gate (ruff, ty, eslint, prettier, gitleaks, file hygiene).
+6. **CI must pass.** Every PR runs four required checks:
+   - `hygiene` — file hygiene, secret scanning (gitleaks), and the skill-mirror check.
+   - `code-quality` — the code linters and type checkers (ruff, ty, sqlfluff, eslint, prettier).
    - `backend-tests` — the default backend unit-test suite.
    - `frontend-tests` — the frontend Vitest unit + component suite.
+
+   PRs that touch `analytics/` also run `analytics-tests`.
 7. Address review feedback by pushing more commits to the same branch. Squash/cleanup happens at
    merge time, so don't worry about a messy intermediate history.
 
@@ -79,7 +84,7 @@ Stack-specific tooling lives in the per-app guides — read these before diving 
 
 ## Quality gate
 
-Run everything you touched in one shot (matches the CI `code-quality` job):
+Run everything you touched in one shot (the same hooks as the CI `hygiene` and `code-quality` jobs):
 
 ```bash
 pre-commit run --files $(git ls-files --modified --others --exclude-standard)
@@ -104,15 +109,15 @@ commit again.
 
 ## Testing
 
-Both apps have unit-test suites that run as required CI checks; the backend adds local-DB
-integration tests, and LLM evals are deferred.
+The backend and frontend have unit-test suites that run as required CI checks; the backend adds
+local-DB integration tests, and LLM evals are deferred. `analytics/` has its own pytest suite.
 
 ### Backend (pytest)
 
 Full details (layout, markers, async mode) are in [`backend/AGENTS.md`](backend/AGENTS.md#testing).
 The essentials:
 
-- Tests mirror the source tree: `app/<pkg>/<module>.py` → `tests/<pkg>/test_<module>.py`.
+- Tests mirror the source tree: `agents/<pkg>/<module>.py` → `tests/<pkg>/test_<module>.py`.
 - **Add/update unit tests by default** when you change code. Mock external dependencies; never
   assert on raw LLM output (it's non-deterministic).
 - Add **integration tests** (`@pytest.mark.integration`) when behavior depends on the live

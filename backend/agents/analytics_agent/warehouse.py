@@ -262,8 +262,8 @@ class QueryOutcome:
 def get_client() -> Client:
     """Build (once) the read-only ClickHouse client.
 
-    Lazy on purpose: agent modules are imported by the core-server just to
-    enumerate graphs, which must not require a reachable warehouse.
+    Lazy on purpose: the server and the tests import agent modules to build
+    the graphs, which must not require a reachable warehouse.
 
     `autogenerate_session_id=False` matters: a ClickHouse session serializes
     its queries, so the client's default per-connection session id makes two

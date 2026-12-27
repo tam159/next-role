@@ -14,6 +14,8 @@ The agent is configured and assembled by files:
 career_agent/
 ├── agents.py                    # Graph assembly and CompositeBackend routes
 ├── CAREER_AGENT.md              # Per-stage procedure (loaded as memory)
+├── background.py                # Background-research setting (pilot)
+├── BACKGROUND_RESEARCH.md       # Extra procedures loaded when that setting is on
 ├── prompts.py                   # Main-agent and middleware prompts
 ├── middleware.py                # Model override, UTC date, and preference loading
 ├── subagents.yaml               # Subagent definitions (hiring-recon, resume-tailor, interview-coach)
@@ -31,8 +33,9 @@ career_agent/
 │       └── interview-coach/
 │           └── SKILL.md
 ├── tools.py                     # Parsing, extraction, and document rendering tools
+├── web_providers.py             # Tavily / TinyFish behind the web tools
 ├── a2ui.py                      # show_ui: agent-composed A2UI cards, validated against the catalog
-├── a2ui_catalog/                # Vendored A2UI v0.9 basic-catalog schemas (see its README)
+├── a2ui_catalog/                # A2UI v0.9 basic-catalog schemas (see its README)
 ├── quiz.py                      # Practice-quiz card tool (fixed A2UI layout)
 ├── object_backend.py            # ObjectStoreBackend for binary artifact routes
 ├── object_storage.py            # Virtual-path ↔ object-key mapping and area registry
@@ -81,7 +84,7 @@ subagents=[
 2.2. Agent processes the uploaded documents → saves to `/processed/<slug>.md`. Persists intake answers to `/processed/<resume>-<jd>-intake.md`. Reads both processed files in full so it has substance for delegating downstream stages.
 3. Delegates to `hiring-recon` subagent → company + role intel + match analysis → saves to `/research/<resume>/<jd>.md`. With `CAREER_AGENT_BACKGROUND_RESEARCH=true` (pilot, off by default) it runs on a thread of its own while the user keeps chatting: `background.py` holds the setting, `BACKGROUND_RESEARCH.md` the extra procedures.
 4.1. Delegates to `resume-tailor` subagent → tailored resume YAML at `/tailored_resume/<resume>/<jd>.yaml` (source of truth, user-editable), then `render_resume_pdf` renders in a throwaway temp dir and publishes the `.pdf` + `.typ` siblings next to the YAML.
-4.2. In parallel with 4.1, delegates to `interview-coach` subagent → structured prep doc with self-introduction + per-round STAR stories → saves to `/interview_coach/<resume>/<jd>.md`.
+4.2. In parallel with 4.1, delegates to `interview-coach` subagent → prep doc with a self-introduction, one bank of STAR stories reused across rounds, and a short plan per round → saves to `/interview_coach/<resume>/<jd>.md`.
 5. Agent loads `/skills/interview-battlecard/SKILL.md`, reads the tailored resume + interview-coach prep + research report, writes a one-page-per-round battlecard as JSON at `/interview_battlecard/<resume>/<jd>.json` (LLM-written, user-editable source of truth), then calls `render_battlecard_pdf` to produce a `.pdf` sibling for download.
 
 

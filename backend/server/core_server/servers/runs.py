@@ -1,4 +1,4 @@
-"""Runs service (Go: runsServerImpl + runsRepoImpl).
+"""Runs service.
 
 Life of a run (each status change is also announced as a `run_status` event, see runstatus.py):
 
@@ -52,7 +52,7 @@ FINAL = ("success", "error", "timeout", "interrupted", "rollback")
 
 
 def _merge_config(assistant: dict, thread: dict, request: dict) -> dict:
-    """assistant < thread < request, with `configurable` merged key by key (Go: mergeRunKwargs)."""
+    """assistant < thread < request, with `configurable` merged key by key."""
     cfg = {**assistant, **thread, **request}
     cfg["configurable"] = {
         **(assistant.get("configurable") or {}),
@@ -68,7 +68,7 @@ def _select_fields(paths) -> set[str] | None:
 
 
 async def cancel_runs(rows: list[dict], action: str, reason: str) -> list:
-    """Cancel in-flight runs (Go: runsRepoImpl.Cancel).
+    """Cancel in-flight runs.
 
     running  -> record the intent on the row and signal the worker over the
                 control channel; the worker stops and reports the final status.
@@ -153,7 +153,7 @@ async def cancel_runs(rows: list[dict], action: str, reason: str) -> list:
 
 async def settle_cancelled(run_id, *, stale_secs: int | None = None) -> bool:
     """Finish a running run whose cancellation was requested but whose worker is gone,
-    drained or dead (Go: rollBackRunningRun and the interrupt twin next to it).
+    drained or dead.
 
     Returns False when the run is not in that state.  `stale_secs` also requires that
     it has no heartbeat younger than that.

@@ -13,9 +13,6 @@ identity in multi-user mode and `default` otherwise (see `scope.object_scope`).
 The agent segment comes from `AREA_ROOTS`, which maps each routed area to the
 agent that owns it — the analytics agent's `/charts/` and `/reports/` land under
 `users/<scope>/analytics_agent/` through these same builders.
-The agent segment comes from `AREA_ROOTS`, which maps each routed area to the
-agent that owns it — the analytics agent's `/charts/` and `/reports/` land
-under `users/<scope>/analytics_agent/` through the same builders.
 
 Everything here is shared by two consumers: `ObjectStoreBackend` (the
 deepagents filesystem backend mounted as CompositeBackend routes) and
@@ -113,8 +110,8 @@ def build_store_from_settings(settings: ObjectStoreSettings) -> ObjectStore:
 def get_store() -> ObjectStore:
     """Build (once) the S3-compatible store client from env settings.
 
-    Lazy on purpose: `agents.py` is imported by core-server purely to
-    enumerate graphs, which must not require storage configuration.
+    Lazy on purpose: importing `agents.py` builds the graph, also in tests,
+    which must not require storage configuration.
     """
     return build_store_from_settings(ObjectStoreSettings())
 

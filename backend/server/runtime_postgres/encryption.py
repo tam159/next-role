@@ -1,4 +1,4 @@
-"""Field encryption helpers used by server.api.encryption.middleware."""
+"""Field decryption helpers; `server.api.store` imports them via `server.runtime.encryption`."""
 
 from server.api.runtime.encryption import (
     decrypt_fields,

@@ -48,7 +48,7 @@ Preparing for an interview takes hours of tedious resume tailoring and company r
 
 - 📄 **Tailored resume → PDF** — your experience rewritten against the exact JD + company research, rendered with [`rendercv`](https://github.com/rendercv/rendercv) (editable & re-renderable).
 - 🔍 **Deep company & role recon** — live web research distilled into a match analysis.
-- 🎯 **Structured interview prep** — a self-introduction plus per-round STAR stories mapped to the role.
+- 🎯 **Structured interview prep** — a self-introduction, one bank of STAR stories mapped to the role, and a short plan per round.
 - ⚡ **Day-of battlecard** — a one-page-per-round PDF cheat sheet for the final high-pressure review.
 - 🗓️ **Time-boxed prep plans** — a study plan that fits 1 month, 2 weeks, or just 3 hours.
 - 🔗 **Paste a JD URL** — point it at a careers page; it extracts and processes the posting for you.
@@ -102,7 +102,7 @@ docker ps                     # read the 0.0.0.0:<host>->... mappings
 #    Backend API docs →  http://localhost:<LANGGRAPH_LOCAL_PORT>/docs
 ```
 
-> 💡 **Pick your LLM in the app.** Open the in-app **Configuration** dialog to set the main agent and subagent models — no rebuild needed. See **LLM configuration** below for recommended models and free / local options.
+> 💡 **Pick your LLM in the app.** Open the in-app **Settings** dialog to set the main agent and subagent models — no rebuild needed. See **LLM configuration** below for recommended models and free / local options.
 
 <details>
 <summary><b>Environment variables</b> — what to put in <code>.env</code></summary>
@@ -142,7 +142,7 @@ docker ps                     # read the 0.0.0.0:<host>->... mappings
 
 **Object storage.** Binary artifacts (uploads + rendered PDFs) live in S3-compatible object storage. Locally that's the compose `object-store` service (SeaweedFS) and the presets work as-is: S3 API on `OBJECT_STORE_LOCAL_PORT`, a browsable bucket UI on `OBJECT_STORE_UI_LOCAL_PORT`, and placeholder credentials that the local emulator accepts but doesn't enforce. For the cloud, point `OBJECT_STORE_ENDPOINT` / `OBJECT_STORE_BUCKET` / credentials at a managed bucket — AWS S3, GCS, Azure, or any S3-compatible store — with no code changes. Note: the `AWS_*` variables are reserved for Bedrock models; the object store reads only `OBJECT_STORE_*`.
 
-**Analytics.** A self-contained analytics stack ([`docs/ideas/analytics-platform-plan.html`](docs/ideas/analytics-platform-plan.html) Phase 0) rides the same compose file: dlt extracts the operational Postgres into a ClickHouse warehouse (structure and metrics only — chat/CV text never lands there), dbt models it into star-schema marts, Cube serves the metric definitions, and Superset ships a seeded **NextRole Overview** dashboard (users, threads & runs, reliability, tokens + estimated cost), all orchestrated by Dagster on an hourly schedule. Fill the three `generate:` secrets in the analytics block of `.env`, then after first boot trigger the initial pipeline run once — `docker compose exec dagster-daemon dagster asset materialize --select "*" -m nextrole_analytics.definitions` (or "Materialize all" in the Dagster UI on `DAGSTER_LOCAL_PORT`) — and log into Superset on `SUPERSET_LOCAL_PORT` with `SUPERSET_ADMIN_USERNAME`/`SUPERSET_ADMIN_PASSWORD`. Cube's Playground is on `CUBE_LOCAL_PORT`, the generated dbt docs site (model/column catalog + lineage) on `DBT_DOCS_LOCAL_PORT`, ClickHouse's query UI on `http://localhost:<CLICKHOUSE_HTTP_LOCAL_PORT>/play`. Budget ~2–4 GB extra RAM; overview and screenshots in [`analytics/README.md`](analytics/README.md), developer guide in [`analytics/AGENTS.md`](analytics/AGENTS.md). Product analytics (PostHog) and LLM-trace storage (Langfuse) are deliberate follow-ups per the blueprint.
+**Analytics.** A self-contained analytics stack ([`docs/ideas/analytics-platform-plan.html`](docs/ideas/analytics-platform-plan.html) Phase 0) rides the same compose file: dlt extracts the operational Postgres into a ClickHouse warehouse (structure and metrics only — chat/CV text never lands there), dbt models it into star-schema marts, Cube serves the metric definitions, and Superset ships a seeded **NextRole Overview** dashboard (users, threads & runs, reliability, tokens + estimated cost), all orchestrated by Dagster on an hourly schedule. Fill the five `generate:` secrets in the analytics block of `.env`, then after first boot trigger the initial pipeline run once — `docker compose exec dagster-daemon dagster asset materialize --select "*" -m nextrole_analytics.definitions` (or "Materialize all" in the Dagster UI on `DAGSTER_LOCAL_PORT`) — and log into Superset on `SUPERSET_LOCAL_PORT` with `SUPERSET_ADMIN_USERNAME`/`SUPERSET_ADMIN_PASSWORD`. Cube's Playground is on `CUBE_LOCAL_PORT`, the generated dbt docs site (model/column catalog + lineage) on `DBT_DOCS_LOCAL_PORT`, ClickHouse's query UI on `http://localhost:<CLICKHOUSE_HTTP_LOCAL_PORT>/play`. Budget ~2–4 GB extra RAM; overview and screenshots in [`analytics/README.md`](analytics/README.md), developer guide in [`analytics/AGENTS.md`](analytics/AGENTS.md). Product analytics (PostHog) and LLM-trace storage (Langfuse) are deliberate follow-ups per the blueprint.
 
 **Analytics agent.** A second agent, picked from the agent switcher in the top bar, answers questions about the product itself — activity, reliability, LLM cost, agent behaviour — by querying the warehouse above and drawing the answer. It reads the marts' own documentation (dbt descriptions, Cube metric definitions, ClickHouse schema) before writing SQL, and charts persist with the conversation, so reopening a thread months later still shows them. It connects as a dedicated ClickHouse user with SELECT on the marts and staging databases only, under a settings profile whose limits it cannot raise — generate `CLICKHOUSE_AGENT_PASSWORD` alongside the other analytics secrets. Because it reads every user's activity, access is an explicit allowlist: with auth on, list the user ids or emails allowed to run it in `ANALYTICS_AGENT_ALLOWED_USERS` (empty denies everyone; single-user deployments are unaffected). Details in [`backend/agents/analytics_agent/README.md`](backend/agents/analytics_agent/README.md).
 
@@ -155,7 +155,7 @@ Secrets live only in `.env` (gitignored); `gitleaks` runs on every commit.
 
 <br/>
 
-Models are swappable **at runtime** — no rebuild. Open the in-app **Configuration** dialog and set **Main agent** / **Subagents** to a `<provider>:<model>` string (e.g. `openai:gpt-6.1-terra`); leave blank to use the defaults. Settings persist in your browser's local storage.
+Models are swappable **at runtime** — no rebuild. Open the in-app **Settings** dialog and set **Main agent** / **Subagents** to a `<provider>:<model>` string (e.g. `openai:gpt-6.1-terra`); leave blank to use the defaults. Settings persist in your browser's local storage.
 
 **Recommended:** Gemini Helium / 4.x, Claude Sonnet 5.x, or GPT-6.x — e.g. `google_genai:gemini-helium`, `anthropic:claude-sonnet-5-5`, `openai:gpt-6.1-terra`.
 
@@ -174,7 +174,7 @@ Output quality tracks the model you pick — smaller local models trade some qua
 
 <br/>
 
-- **Code edits** hot-reload in both containers — just save the file.
+- **Code edits** hot-reload in the frontend and backend containers — just save the file. `core-server` and the Dagster services need a `docker compose restart`.
 - **Add a frontend dep:** `pnpm --dir frontend add <pkg>` → `docker compose restart frontend`
 - **Add a backend dep:** `uv add <pkg>` → `docker compose up -d --build backend`
 - **Change `.env`:** `docker compose up -d <service>` (recreates the container with the new values)
@@ -206,7 +206,7 @@ The return arrow illustrates a targeted tailoring or coaching update. Other edit
 1. **Intake** — the agent asks for your CV, the JD (file, URL, or pasted text), your prep timeline, and any extra context.
 2. **Process documents** — uploads are parsed to markdown via LlamaParse (`parse_document`); JD URLs are pulled via Tavily or TinyFish (`extract_jd`). Results land in `/processed/`, alongside a persisted intake note.
 3. **Research** — the `hiring-recon` subagent gathers company + role intel and a match analysis → `/research/<resume>/<jd>.md`.
-4. **Tailor & coach (parallel)** — `resume-tailor` rewrites the CV as a `rendercv` YAML and renders a PDF; `interview-coach` writes a structured prep doc (self-intro + per-round STAR stories).
+4. **Tailor & coach (parallel)** — `resume-tailor` rewrites the CV as a `rendercv` YAML and renders a PDF; `interview-coach` writes a structured prep doc (self-intro, one bank of STAR stories, and a short plan per round).
 5. **Battlecard** — the main agent assembles a one-page-per-round JSON and renders it to a day-of PDF via WeasyPrint.
 6. **Multi-turn updates** — ask for changes in chat; the owning agent reads the existing file, preserves everything you didn't name, and re-renders.
 
@@ -226,9 +226,9 @@ The agent's behavior is configured by files, not hardcoded — making it easy to
 | **Memory** | `CAREER_AGENT.md` | Per-stage procedure manual (semantic memory) | Always (system prompt) |
 | **Skills** | `skills/<consumer>/<name>/SKILL.md` | Task workflows (procedural memory) | On demand, per consumer |
 | **Subagents** | `subagents.yaml` | Specialist delegates → the `task` tool | Always |
-| **Tools** | `tools.py` + DeepAgents built-ins | `parse_document`, `extract_jd`, `render_resume_pdf`, `render_battlecard_pdf`, `list_files`, plus `read/write/edit_file`, `ls/glob/grep`, `delete`, plus `execute` when `SANDBOX_PROVIDER` enables a shell | — |
+| **Tools** | `tools.py`, `a2ui.py`, `quiz.py` + DeepAgents built-ins | `parse_document`, `extract_jd`, `render_resume_pdf`, `render_battlecard_pdf`, `list_files`, `show_ui` and `present_quiz` (interactive [A2UI](https://a2ui.org) cards in the chat), plus `read/write/edit_file`, `ls/glob/grep`, `delete`, plus `execute` when `SANDBOX_PROVIDER` enables a shell | — |
 | **Filesystem** | `CompositeBackend` | Routes virtual paths to the right store (see below) | — |
-| **Middleware** | `middleware.py` | `ModelOverrideMiddleware` (runtime LLM swap; opts Claude tool calls — direct API and Bedrock — into fine-grained arg streaming) + `UtcDatetimeMiddleware` | — |
+| **Middleware** | `middleware.py`, `../steering.py` | `ModelOverrideMiddleware` (runtime LLM swap; opts Claude tool calls — direct API and Bedrock — into fine-grained arg streaming) + `UtcDatetimeMiddleware` + `SteeringMiddleware` (a queued message sent with **Send now** joins the active run) | — |
 
 Subagents only receive the tools they opt into in YAML — tool whitelisting keeps `interview-coach`, for example, from inheriting the main agent's full toolset.
 
@@ -270,7 +270,7 @@ Mapped to memory types:
 - **Working memory** — the live LangGraph conversation thread.
 - **Semantic memory** — `CAREER_AGENT.md`, always in the system prompt.
 - **Procedural memory** — `skills/*/SKILL.md`, loaded on demand.
-- **Episodic memory** — persisted artifacts in Postgres + disk, including *auto-memory*: standing preferences saved to the `/memory/` route and auto-applied across sessions.
+- **Episodic memory** — persisted artifacts in Postgres + object storage, including *auto-memory*: standing preferences saved to the `/memory/` route and auto-applied across sessions.
 
 </details>
 
@@ -410,7 +410,7 @@ With authentication enabled, access requires `ANALYTICS_AGENT_ALLOWED_USERS`; an
 - 📊 **Agent evaluation** — LangSmith evals over the workflow (the `@pytest.mark.eval` marker is already reserved).
 - 🎨 **Enhanced UI** — richer artifact editing, diff views, and inline regeneration.
 - 🔌 **MCP / A2A examples** — sample integrations driving `career_agent` from external agents and IDEs.
-- ☁️ **Cloud deployment** — a single-VPS production stack ships in [`deploy/vultr/`](deploy/vultr/README.md) (Caddy, Cloudflare R2, Google-only login, model lock, usage quotas). Remaining: managed Postgres, presigned-URL delivery, and a multi-node layout.
+- ☁️ **Cloud deployment** — a single-VPS production stack ships in [`deploy/vultr/`](deploy/vultr/README.md) (Caddy, Cloudflare R2, Google-only login, model lock, usage quotas); the hosted app runs it on Oracle Cloud ([`deploy/oracle/`](deploy/oracle/README.md)). Remaining: managed Postgres, presigned-URL delivery, and a multi-node layout.
 - 🌐 **More sources & ATS-aware tailoring** — pluggable retrievers + keyword/ATS optimization passes.
 
 ## Limitations
@@ -452,7 +452,7 @@ The same treatment exists for the product's *design history*: every feature ship
 
 ## Contributing
 
-PRs and issues are welcome! Start with **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — it walks through the fork → PR workflow, local setup, the CI quality gate (code quality + backend tests + frontend tests), testing, and conventions. Stack-specific details live in [`backend/AGENTS.md`](backend/AGENTS.md), [`frontend/AGENTS.md`](frontend/AGENTS.md), and [`analytics/AGENTS.md`](analytics/AGENTS.md); commits follow [Conventional Commits](https://www.conventionalcommits.org/).
+PRs and issues are welcome! Start with **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — it walks through the fork → PR workflow, local setup, the CI quality gate (hygiene + code quality + backend tests + frontend tests), testing, and conventions. Stack-specific details live in [`backend/AGENTS.md`](backend/AGENTS.md), [`frontend/AGENTS.md`](frontend/AGENTS.md), and [`analytics/AGENTS.md`](analytics/AGENTS.md); commits follow [Conventional Commits](https://www.conventionalcommits.org/).
 
 New here? Issues labelled [`good first issue`](https://github.com/tam159/next-role/labels/good%20first%20issue) are a gentle place to start, and questions are welcome in [Discussions](https://github.com/tam159/next-role/discussions).
 

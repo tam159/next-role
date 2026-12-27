@@ -19,6 +19,9 @@ backend/
 │   ├── career_agent/        #   career workflow: graph, tools, prompts, skills
 │   ├── analytics_agent/     #   warehouse analysis and persistent charts
 │   ├── auth.py              #   optional multi-user authentication/authorization
+│   ├── steering.py          #   queued messages join the run in progress
+│   ├── subagent_timing.py   #   subagent durations, kept with the thread
+│   ├── usage.py             #   usage ledger and quotas
 │   └── files_api.py         #   allowlisted /files/* API over object storage
 ├── server/                  # The agent server platform
 │   ├── api/                 #   ASGI app — routes, auth, streaming, graph

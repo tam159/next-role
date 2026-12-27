@@ -1,5 +1,4 @@
-"""Row <-> proto conversion and small SQL helpers shared by the servers
-(Go: `assistantToProto`, `threadToProto`, `RunToProto`, `cronToProto`, `ExprAuthFilters`)."""
+"""Row <-> proto conversion and small SQL helpers shared by the servers."""
 
 from __future__ import annotations
 

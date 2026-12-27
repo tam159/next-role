@@ -1,7 +1,7 @@
-"""Postgres access (Go: internal/persistence/db/postgres on pgx).
+"""Postgres access.
 
 One autocommit pool; `tx()` opens an explicit transaction when several
-statements must commit together (the Go repos wrap each RPC in begin/commit).
+statements must commit together.
 """
 
 from __future__ import annotations

@@ -1,9 +1,9 @@
 """Connection and access settings for the analytics agent.
 
 One `BaseSettings` class per concern, mirroring `career_agent/object_storage.py`:
-every field has a default so importing this module never requires env (the
-core-server imports agent packages purely to enumerate graphs), and the clients
-built from them validate at first use instead.
+every field has a default so importing this module never requires env (graphs
+are built at import, in the server and in tests), and the clients built from
+them validate at first use instead.
 
 The warehouse fields are deliberately named `agent_user` / `agent_password`
 rather than `user` / `password`: the whole `.env` reaches this container, and a

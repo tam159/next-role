@@ -1,4 +1,4 @@
-"""`run_status` events (Go: internal/runstatus, new in 0.20).
+"""`run_status` events.
 
 Every change of a run's status is announced on its thread's stream as a
 thread-wide event `run_status {"run_id", "status"}`, so a client following the

@@ -5,7 +5,7 @@ Python 3.14 backend. Built on LangChain / LangGraph / DeepAgents for the career-
 ## Tooling
 
 - **Package manager**: `uv` only. Use `uv add <pkg>` / `uv add --dev <pkg>`; never `pip install`.
-- **Run a script**: `uv run <cmd>` (e.g., `uv run python -m app`, `uv run pytest`).
+- **Run a script**: `uv run <cmd>` (e.g., `uv run pytest`).
 - **Lint**: `uv run ruff check --fix` (or let pre-commit do it).
 - **Format**: `uv run ruff format`.
 - **Type check**: `uv run ty check` — this is `astral-sh/ty`, not `mypy` or `pyright`. Pre-commit gates on it.
@@ -84,7 +84,7 @@ Everything under `server/` (`api`, `runtime`, `runtime_postgres`, `grpc_common`,
 
 ## Authentication & per-user scoping (multi-user, opt-in)
 
-Off by default (`LANGGRAPH_AUTH` unset → the vendored server's noop auth, single-user). When set, the server activates its custom-auth framework and enforces per-user isolation. See `.env.example` for the enable steps and the full three-PR history in `git log` (phases 1–4).
+Off by default (`LANGGRAPH_AUTH` unset → the server's noop auth, single-user). When set, the server activates its custom-auth framework and enforces per-user isolation. The enable steps are in the root README, "Authentication & multi-user".
 
 - **AuthN + authZ handlers**: `backend/agents/auth.py` (`auth = Auth()`). `@auth.authenticate` verifies the frontend's Better Auth bearer JWT against its JWKS — **EdDSA pinned** (never trust the token `alg`), `iss`/`aud` checked; uses the `authorization` param (not `request`, which breaks WebSocket scopes). `@auth.on.*` stamp `metadata.owner` + return `{"owner": id}` (threads/runs/crons), deny assistant writes, rewrite store namespaces to the identity, and a global default-deny fails closed.
 - **Enforcement lives in core-server**: the ops layer ships auth filters on request protos and the core turns them into SQL. `auth_filter_sql` (`server/core_server/convert.py`) translates `AuthFilter` protos → **parameterized** JSONB predicates (keys and values always bound, never interpolated; values arrive as JSON text and are decoded first — binding the raw text matches nothing). It's wired into threads/runs/crons/assistants Get/Search/Count/Patch/Delete/Copy. When you touch a handler's query, keep the filter clause — unowned rows must stay `NOT_FOUND`. **Highest-risk sites** (the API relies on the core for these, with no check of its own on some routes): `Threads.Stream` and `Runs.Stream` (ownership check before anything is subscribed or delivered), `Threads.Storage`, `Threads.Create` (`if_exists=do_nothing` on someone else's id is a conflict, never adoption), and `Runs.Create` (`thread_filters`/`assistant_filters`).
@@ -105,4 +105,4 @@ For tasks involving the **LangChain ecosystem** (LangChain, LangGraph, LangSmith
 ## Gotchas
 
 - LLM provider keys (OpenAI / Anthropic / Google / AWS / Tavily / TinyFish) come from `.env` via `pydantic-settings` and `python-dotenv`. Don't hardcode.
-- `langchain` is on the v1 line (`>=1.2`); APIs differ from older v0.x snippets you may see online.
+- `langchain` is on the v1 line (`>=1.7`); APIs differ from older v0.x snippets you may see online.

@@ -64,8 +64,8 @@ ENV PATH="/opt/venv/bin:$PATH" \
 
 EXPOSE 8000
 
-# Mirrors the official image's uvicorn invocation (graceful shutdown +
-# keep-alive). The compose dev override appends --reload.
+# Long graceful shutdown and keep-alive, for streaming runs. The compose dev
+# override appends --reload.
 CMD ["uvicorn", "server.api.server:app", \
      "--log-config", "server/logging.json", \
      "--host", "0.0.0.0", "--port", "8000", \

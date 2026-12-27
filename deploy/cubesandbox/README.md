@@ -114,5 +114,6 @@ backend creates them with an empty environment.
 - The HiL approval gate (PRD 29) stays on regardless — isolation contains
   blast radius, not exfiltration or credential misuse.
 
-**Tested with:** CubeSandbox v0.6.x, `e2b` Python SDK 2.45.x
-(`backend/pyproject.toml` pin).
+**Tested with:** CubeSandbox v0.6.x, `e2b` Python SDK 2.45.x. The backend now
+installs a newer SDK (floor in `backend/pyproject.toml`), so run the smoke test in
+step 3 first.

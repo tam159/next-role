@@ -1,4 +1,4 @@
-# core_server — Python reconstruction of `core-api-grpc`
+# core_server — the gRPC data plane
 
 The Python gRPC data plane for NextRole's agent server, built with `grpc.aio`, psycopg 3, and
 redis-py. It is the **sole owner of persistence**: it applies the schema migrations at boot and
@@ -42,8 +42,11 @@ Design notes — why the queue, streams, and checkpoints work the way they do �
 | Health | ✓ | standard gRPC health |
 
 Not implemented, and rejected with `UNIMPLEMENTED` rather than silently degraded: store vector
-search and indexing, at-rest encryption (AES keys, custom encryption callbacks), and the
-`Orchestrator.Dispatch` multi-process mode.
+search and indexing, and the `Orchestrator.Dispatch` multi-process mode.
+
+**At-rest encryption is not implemented and not rejected.** The core ignores the encryption
+context on requests, so with `LANGGRAPH_AES_KEY` or `LANGGRAPH_ENCRYPTION` set on the backend,
+data is still stored in plaintext. Don't rely on either setting.
 
 ## How a run flows
 

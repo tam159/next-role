@@ -232,7 +232,7 @@ services:
       CUBE_API_URL: http://cube:4000
       DBT_DOCS_URL: http://dbt-docs:8080
       # Mounts the artifact files API (backend/agents/files_api.py) into the
-      # agent server — the vendored server's designed custom-app hook.
+      # agent server through its custom-app hook.
       # enable_custom_route_auth puts the mounted routes behind the server's
       # auth middleware: a no-op under noop auth, required in multi-user mode.
       LANGGRAPH_HTTP: >-
@@ -278,8 +278,7 @@ services:
       interval: 60s
       timeout: 5s
       retries: 5
-      # First boot budget: graph imports + up to 60s waiting on core-server
-      # gRPC readiness.
+      # First boot budget: graph imports + waiting on core-server gRPC readiness.
       start_period: 60s
       start_interval: 2s
 

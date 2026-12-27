@@ -16,7 +16,7 @@ Tokens live in `src/app/globals.css` (CSS variables: app `--color-*`/`--brand-ac
 - **Lint**: `pnpm lint:fix`.
 - **Format**: `pnpm format` (Prettier).
 - **Type check**: `pnpm type-check` (`tsc --noEmit`).
-- **All-in-one**: `pnpm quality` runs lint + format + type-check.
+- **All-in-one**: `pnpm quality` runs lint + format + type-check + the SDK-sync check.
 - **Adding a dependency**: `pnpm --dir frontend add <pkg>` on the host, then `docker compose restart frontend`. The container's startup runs `pnpm install --frozen-lockfile` (see `docker-compose.yml`), so the lockfile change syncs into the container's `node_modules` volume on next boot — no image rebuild, no volume nuking.
 
 ## Testing
@@ -70,7 +70,7 @@ Off by default (`NEXT_PUBLIC_AUTH_ENABLED` unset → today's zero-login single-u
 
 - **Gate on `isAuthEnabled()`** (`src/lib/auth/enabled.ts`) everywhere auth-specific code runs — every auth component/module must render/behave as a no-op when it returns false, so the zero-login path is byte-for-byte unchanged. Same for `isGoogleAuthEnabled()` (the Google button).
 - **Files**: `src/lib/auth/server.ts` (server config, server-only — lazily imported by the route so zero-login never needs a DB pool/secret), `client.ts` (`authClient`), `token.ts` (bearer plumbing), `src/app/api/auth/[...all]/route.ts` (handler, 404s when disabled), `src/app/login/page.tsx`, `src/app/components/auth/{SessionGate,UserMenu}.tsx`.
-- **Backend calls carry the JWT** via `authOnRequest` (SDK `onRequest` hook on both `Client` sites) and `authedFetch` (the 5 raw `/files/*` calls). Both are **no-ops without a token** — `authedFetch` passes the request through untouched, so tests that assert exact `fetch(...)` arity still pass. The token is cached and refreshed on expiry/401 (`getBearerToken`/`clearBearerToken`).
+- **Backend calls carry the JWT** via `authOnRequest` (SDK `onRequest` hook on both `Client` sites) and `authedFetch` (every raw `fetch` to the backend: `/files/*`, `/usage`, `/agents/available`). Both are **no-ops without a token** — `authedFetch` passes the request through untouched, so tests that assert exact `fetch(...)` arity still pass. The token is cached and refreshed on expiry/401 (`getBearerToken`/`clearBearerToken`).
 - **Contract for the backend**: `GET /api/auth/token` mints an EdDSA JWT (`sub` = user id, 15-min TTL); `/api/auth/jwks` publishes keys. The backend (`backend/agents/auth.py`) verifies against JWKS.
 - **Config override is pinned in auth mode**: `getConfig()` (`src/lib/config.ts`) ignores a stored `deploymentUrl`/`assistantId` when auth is on (XSS bearer-exfil guard) — model/UI prefs stay local. With `NEXT_PUBLIC_CONNECTION_SETTINGS_ENABLED=false` (production build) it also ignores a stored LangSmith key, and Settings hides the Connection fields.
 - **Store namespaces need no per-user handling here**: the FE keeps sending logical `["career_agent", …]`; the backend's `@auth.on.store` rewrite prepends identity. Don't add the user segment on the FE.

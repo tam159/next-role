@@ -8,6 +8,8 @@ The chat + live-workspace UI for NextRole's multi-agent backend: **Next.js 16 (A
 
 - 💬 **Streaming chat** with the career and analytics agents — token streaming, tool-call boxes with live arg previews, and nested **subagent activity cards** (`ChatInterface`, `ToolCallBox`, `SubagentCard`).
 - 🗂️ **Live workspace** beside the chat — the agent's plan (todos), produced artifacts, and research sources update as the run progresses (`Workspace`, `workspace/*`, `TasksFilesSidebar`).
+- 📥 **Message queue & steering** — messages sent during a run wait above the composer; **Send now** has the agent read one after its current step, **Interrupt** cuts that step off (`QueuedMessages`).
+- 🧩 **Interactive cards** — forms, checklists, and quizzes the agent composes with A2UI, answered in the chat (`a2ui/*`).
 - ✋ **Human-in-the-loop approvals** — when the agent pauses on a protected tool call, approve / edit / reject inline (`ToolApprovalInterrupt`).
 - 📄 **File preview & editing** — markdown, code, images, and `.docx` (via `mammoth`) in a dialog with edit-and-save, plus a dedicated **print-to-PDF** route (`FileViewDialog`, `/print/file`).
 - 🔗 **File-linkified markdown** — agent replies mentioning `/processed/cv.md` become clickable links straight into the preview (`MarkdownContent` + the `remarkFilePaths` plugin).
@@ -67,7 +69,7 @@ pnpm install
 pnpm dev             # Turbopack dev server
 ```
 
-Configuration comes from `NEXT_PUBLIC_*` env vars (see [`.env.example`](../.env.example)) or the in-app Configuration dialog (which wins, via `localStorage`):
+Configuration comes from `NEXT_PUBLIC_*` env vars (see [`.env.example`](../.env.example)) or the in-app Settings dialog (which wins, via `localStorage`):
 
 | Variable                               | Purpose                                       |
 | -------------------------------------- | --------------------------------------------- |

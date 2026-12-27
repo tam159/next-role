@@ -1,8 +1,8 @@
-"""Checkpoint persistence (Go: internal/persistence/checkpoint, `postgresCheckpointer`).
+"""Checkpoint persistence.
 
-The big change from 0.10.0: the Python server no longer writes checkpoints to
-Postgres itself.  `GrpcCheckpointer` sends Put/PutWrites/GetTuple/List here and
-this process owns the three tables:
+The API server never writes checkpoints to Postgres itself: its
+`GrpcCheckpointer` sends Put/PutWrites/GetTuple/List here, and this process
+owns the three tables:
 
     checkpoints        one row per checkpoint; `checkpoint` JSONB holds versions and
                        *inline* primitive channel values (None/bool/int/float/str)
@@ -604,7 +604,7 @@ async def _delete_for_runs(ids: list[str], *, c=None) -> None:
 
 
 async def delete_for_runs(run_ids: list, *, c=None) -> None:
-    """Drop the checkpoints of deleted runs, except runs with DeltaChannel state (Go: keptDeltaRuns)."""
+    """Drop the checkpoints of deleted runs, except runs with DeltaChannel state."""
     ids = [str(r) for r in run_ids]
     kept = {
         str(r["run_id"])
@@ -619,7 +619,7 @@ async def delete_for_runs(run_ids: list, *, c=None) -> None:
 
 async def delete_for_rolled_back_runs(run_ids: list, *, c=None) -> None:
     """Undo runs.  They are normally the newest on their thread, so even DeltaChannel
-    checkpoints can go, unless another run already continued from them (Go: rolledBackDeltaRuns)."""
+    checkpoints can go, unless another run already continued from them."""
     ids = [str(r) for r in run_ids]
     kept = {
         str(r["run_id"])
@@ -668,7 +668,7 @@ async def delete_checkpoints(keys: list[tuple], *, c=None) -> None:
 
 
 async def _delta_ancestors(thread_id, ns: str, head) -> tuple[set, list[tuple]]:
-    """Ancestors of `head` its DeltaChannels are rebuilt from (Go: ComputeDeltaKeepSet).
+    """Ancestors of `head` its DeltaChannels are rebuilt from.
 
     Walk up the parents until every delta channel reached its last full snapshot, keeping
     the checkpoints that hold writes to one of them.  Returns the ids to keep and, where

@@ -1,7 +1,7 @@
-"""Entry point: `python -m server.core_server` (Go: cmd/core-server/main.go).
+"""Entry point: `python -m server.core_server`.
 
-Start order mirrors the Go binary: connect Postgres, connect Redis, apply the
-schema, start background jobs, register the gRPC services, serve.
+Start order: connect Postgres, connect Redis, apply the schema, register the
+gRPC services, start background jobs, serve.
 """
 
 from __future__ import annotations
