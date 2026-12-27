@@ -27,6 +27,7 @@ from backend.agents.career_agent.tools import (
 )
 from backend.agents.career_agent.utils import load_subagents
 from backend.agents.steering import SteeringMiddleware
+from backend.agents.subagent_timing import SubagentTimingMiddleware
 from backend.agents.usage import with_usage_metering
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, StoreBackend
@@ -181,6 +182,7 @@ def build_career_agent(
         EnsurePreferencesFileMiddleware(_backend),
         # Main agent only: subagents finish the task they were given.
         SteeringMiddleware(),
+        SubagentTimingMiddleware(),
         _model_override_middleware,
         # deepagents 0.7 dropped TodoListMiddleware from the default stack,
         # so planning todos (the write_todos tool + `todos` state channel the

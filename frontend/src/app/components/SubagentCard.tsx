@@ -213,6 +213,12 @@ export function QueuedSubagentCard({ name }: { name: string }) {
   );
 }
 
+/** The time `backend/agents/subagent_timing.py` saves with a subagent's result. */
+function savedDurationMs(artifact: unknown): number | undefined {
+  const { duration_ms: ms } = (artifact ?? {}) as { duration_ms?: unknown };
+  return typeof ms === "number" ? ms : undefined;
+}
+
 interface SubagentCardProps {
   stream: AnyStream;
   snapshot: SubagentDiscoverySnapshot;
@@ -412,11 +418,14 @@ export const SubagentCard = React.memo<SubagentCardProps>(
       [snapshot, taskToolCall]
     );
 
+    // The saved time is there once the subagent ends, and after a reload. Chats
+    // from before it was saved only have what this page watched.
+    const savedMs = savedDurationMs(taskToolCall.artifact);
+    const watchedMs = run?.completedAt ? run.completedAt.getTime() - run.startedAt.getTime() : 0;
+    const durationMs = savedMs ?? watchedMs;
     // Sub-second spans are noise — suppress rather than show "<1s".
     const durationLabel =
-      run?.completedAt && run.completedAt.getTime() - run.startedAt.getTime() >= 1000
-        ? formatDuration(run.startedAt, run.completedAt)
-        : null;
+      durationMs >= 1000 ? formatDuration(new Date(0), new Date(durationMs)) : null;
 
     return (
       <div className={cardClassName}>

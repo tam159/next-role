@@ -174,6 +174,15 @@ describe("SubagentCard", () => {
     expect(screen.getByText("5m 07s")).toBeInTheDocument();
   });
 
+  it("shows the time saved with the result when this page didn't watch the run", () => {
+    const artifact = { checkpoint_ns: "tools:1", duration_ms: 68_400 };
+    renderCard(makeSnapshot({ status: "complete" }), {
+      taskToolCall: { ...taskToolCall, status: "completed", artifact },
+    });
+
+    expect(screen.getByText("1m 08s")).toBeInTheDocument();
+  });
+
   it("never derives a duration from the snapshot's own timestamps", () => {
     renderCard(
       makeSnapshot({ status: "complete", completedAt: new Date("2026-07-01T10:05:07Z") }),

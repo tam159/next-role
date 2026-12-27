@@ -28,6 +28,7 @@ from backend.agents.career_agent.object_backend import ObjectStoreBackend
 from backend.agents.career_agent.sandbox_backend import execute_enabled, make_default_backend
 from backend.agents.career_agent.scope import kv_namespace
 from backend.agents.steering import SteeringMiddleware
+from backend.agents.subagent_timing import SubagentTimingMiddleware
 from backend.agents.usage import with_usage_metering
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, StoreBackend
@@ -125,6 +126,7 @@ def build_analytics_agent(
         # tool that reads other users' activity.
         AnalyticsAccessMiddleware(),
         SteeringMiddleware(),
+        SubagentTimingMiddleware(),
         ModelOverrideMiddleware(),
         # Opt-in in 0.7. Multi-step analyses benefit from a visible plan, and
         # the frontend's Plan panel reads the same `todos` channel.
