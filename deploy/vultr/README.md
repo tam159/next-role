@@ -1,6 +1,6 @@
 # Deploy the core app to Vultr (Singapore) + Cloudflare R2
 
-The manual for running NextRole's **core app** (frontend, backend agent server, core-server, Postgres, Redis) on one Vultr VPS, with binary artifacts in Cloudflare R2, Google-only sign-in, a fixed Claude Sonnet 5.5 model, and per-user usage quotas sized for a $100 Anthropic API credit. The analytics stack (ClickHouse, Dagster, dbt, Cube, Superset) and the analytics agent are out of scope.
+The manual for running NextRole's **core app** (frontend, backend agent server, core-server, Postgres, Redis) on one Vultr VPS, with binary artifacts in Cloudflare R2, Google-only sign-in, the model locked to the code default (`google_genai:gemini-helium`), and per-user usage quotas sized for a $100 LLM budget. The analytics stack (ClickHouse, Dagster, dbt, Cube, Superset) and the analytics agent are out of scope.
 
 Production now runs this stack on Oracle Cloud. To deploy updates and operate it, see [`deploy/oracle/README.md`](../oracle/README.md).
 
@@ -11,7 +11,7 @@ Browser ──https──▶ Cloudflare (DNS + proxy, TLS) ──https──▶ 
                                                                └─ api.next-role.dev → backend:8000 (agent server, SSE)
                                                              core-server (gRPC) · Postgres 18 · Redis 8
 backend ──S3 API──▶ Cloudflare R2 (uploads + rendered PDFs)
-backend ──▶ Anthropic API (claude-sonnet-5-5) · LlamaParse · Tavily/TinyFish
+backend ──▶ Gemini API (gemini-helium) · LlamaParse · Tavily/TinyFish
 ```
 
 Placeholders used below: `next-role.dev` (the zone already on Cloudflare), `app.` for the UI and `api.` for the agent server. Swap in your own names if they differ.
@@ -35,34 +35,34 @@ The shared-deployment limits are env flags in the app itself, **off by default**
 
 The production compose file also sets `REQUIRE_AUTH=true`, `LANGGRAPH_AUTH`, `disable_mcp` / `disable_a2a`, `CORS_ALLOW_ORIGINS`, and the frontend build arg `NEXT_PUBLIC_CONNECTION_SETTINGS_ENABLED=false` (Settings hides the Deployment URL / Assistant ID / LangSmith key fields and the app ignores stored values) itself, so they are not in `.env`. R2 needs no code: `OBJECT_STORE_*` takes its endpoint, region `auto` and path-style addressing as-is.
 
-## Part 2 — Sizing the quota for a $100 credit
+## Part 2 — Sizing the quota for a $100 budget
 
-Claude Sonnet 5.5 list prices: $2 / 1M input tokens, $10 / 1M output, $0.20 / 1M cache reads. The career agent caches well (86% of input tokens were cache reads in local history), so cost is driven by how many subagents a run fans out to, not by message count.
+Gemini Helium [list prices](https://aistudio.google.com/docs/pricing): $1.50 / 1M input tokens, $7.50 / 1M output (thinking included), $0.075 / 1M cache reads. The career agent caches well (86% of input tokens were cache reads in local history), so cost is driven by how many subagents a run fans out to, not by message count.
 
 | Run type | Example | Estimated cost |
 | --- | --- | --- |
-| Light | follow-up question, small edit to a file | $0.02 – $0.05 |
-| Medium | parse a CV + JD, one research pass | $0.15 – $0.40 |
-| Heavy | full prep: research + tailored resume + interview prep + battlecard (4 subagents) | $1.00 – $2.50 |
+| Light | follow-up question, small edit to a file | $0.02 – $0.04 |
+| Medium | parse a CV + JD, one research pass | $0.10 – $0.30 |
+| Heavy | full prep: research + tailored resume + interview prep + battlecard (4 subagents) | $0.75 – $1.90 |
 
-These are estimates: local history ran on OpenAI models and its token counts exclude subagent calls, so treat them as a floor and re-check against the Anthropic Console usage page after the first week.
+These are estimates, not measured on Gemini: local history ran on OpenAI models and its token counts exclude subagent calls, so treat them as a floor and re-check against the AI Studio [Spend page](https://aistudio.google.com/spend) after the first week.
 
-A run-count cap alone does not protect the credit, because one heavy run costs as much as 50 light ones. The recommended design caps both, and adds a global ceiling:
+A run-count cap alone does not protect the budget, because one heavy run costs as much as 50 light ones. The recommended design caps both, and adds a global ceiling:
 
 | Limit | Default | Env var | What it buys |
 | --- | --- | --- | --- |
 | Runs per user, rolling 24 h | 10 | `QUOTA_RUNS_PER_DAY` | Simple rule users understand (≈ 2 roles prepped per day) |
 | Runs per user, rolling 7 days | 30 | `QUOTA_RUNS_PER_WEEK` | Stops daily maximums every day |
 | Est. spend per user, rolling 24 h | $1.50 | `QUOTA_USD_PER_DAY` | About one full prep per day |
-| Est. spend per user, rolling 7 days | $4.00 | `QUOTA_USD_PER_WEEK` | Caps a single user at ~4% of the credit per week |
-| Est. spend, all users, rolling 24 h | $3.00 | `QUOTA_GLOBAL_USD_PER_DAY` | **The real guarantee: the $100 credit lasts at least ~33 days whatever users do** |
-| Concurrent runs per user | 1 | — | No parallel fan-out from several tabs |
+| Est. spend per user, rolling 7 days | $4.00 | `QUOTA_USD_PER_WEEK` | Caps a single user at ~4% of the budget per week |
+| Est. spend, all users, rolling 24 h | $3.00 | `QUOTA_GLOBAL_USD_PER_DAY` | **The real guarantee: the $100 budget lasts at least ~33 days whatever users do** |
+| Concurrent runs per user | 1 | `QUOTA_MAX_CONCURRENT_RUNS` | No parallel fan-out from several tabs |
 
-Quotas are checked when a run starts, so an in-flight run always finishes; the worst overshoot is one heavy run (~$2.50). Your proposed 50 runs/week is too generous on its own: 50 heavy runs is ~$100 from a single user.
+Quotas are checked when a run starts, so an in-flight run always finishes; the worst overshoot is one heavy run (~$1.90). A cap of 50 runs a week would be too generous on its own: 50 heavy runs can reach ~$95 from a single user.
 
 Two more limits outside the app:
 
-- **Anthropic Console spend limit** on a dedicated workspace (Part 3, step 5). The hard backstop if the app's meter is ever wrong.
+- **AI Studio spend cap** on a dedicated project (Part 3, step 5). The hard backstop if the app's meter is ever wrong.
 - **Who can sign up.** With open Google sign-in, anyone with a Google account (or ten of them) shares your $3/day. Start as a closed beta: keep the Google OAuth app in **Testing** status, where only the test users you list (up to 100) can sign in. This needs no code. Publish the app to production later, once you want open sign-up (Part 3, step 4, "Open sign-up").
 
 ## Part 3 — Console setup, step by step
@@ -139,15 +139,14 @@ Better Auth creates the account on a user's first Google sign-in, so open sign-u
 
 The scopes from step 4 are non-sensitive, so data access needs no verification; only the branding (name, links, and logo if you upload one) is reviewed. The user support email can only be the signed-in Google account or a Google Group it manages, so a forwarding-only address like `hello@next-role.dev` needs its own Google account ("Use your existing email" at sign-up) with Owner or Editor on the project before it can be picked.
 
-With open sign-up one person can make several Google accounts, each with its own per-user quota. `QUOTA_GLOBAL_USD_PER_DAY` and the Console spend limit still protect the credit, but a drained global cap blocks everyone until the 24 h window rolls; if that happens, tighten the per-user `QUOTA_*` values rather than raising the global one. Don't open email/password sign-up (`AUTH_EMAIL_PASSWORD_ENABLED=true`) for this: there is no email verification, so anyone can register any address and script throwaway accounts.
+With open sign-up one person can make several Google accounts, each with its own per-user quota. `QUOTA_GLOBAL_USD_PER_DAY` and the AI Studio spend cap still protect the budget, but a drained global cap blocks everyone until the 24 h window rolls; if that happens, tighten the per-user `QUOTA_*` values rather than raising the global one. Don't open email/password sign-up (`AUTH_EMAIL_PASSWORD_ENABLED=true`) for this: there is no email verification, so anyone can register any address and script throwaway accounts.
 
-### 5. Anthropic Console (the credit)
+### 5. Google AI Studio (the Gemini API key)
 
-1. Confirm the credit is **API credit** on [console.anthropic.com](https://console.anthropic.com) → **Billing** (balance and expiry date). A Claude Max *subscription* is a separate product: its usage cannot back an API key, and signing a public app in with subscription credentials is against Anthropic's terms. If the $100 is not visible under Console Billing, sort that out before going further.
-2. Note the credit's **expiry date**. Promotional credits often expire; if it lapses before it is spent, the quota is too strict and can be loosened.
-3. **Settings → Workspaces → Create workspace** `next-role-prod`. Open it → **Limits**: set the monthly **spend limit** to `$100` (or lower). Calls beyond it fail instead of billing a card.
-4. **API Keys → Create Key** in workspace `next-role-prod`, name `vultr-prod` → **save** it. Use this key only on the server, never your local dev key.
-5. Optional: **Settings → Notifications**: usage alerts at 50% and 80%.
+1. [AI Studio → Projects](https://aistudio.google.com/projects): create or import a separate project `next-role-prod` and click **Set up billing**. New accounts prepay, with a first purchase of usually $5. **Don't run production on the Free Tier:** Google may use free-tier content to improve its products and have people review it, and its [terms](https://aistudio.google.com/docs/terms) require paid services for users in the EEA, Switzerland, and the UK. CVs are personal data.
+2. [Spend](https://aistudio.google.com/spend) → **Monthly spend cap → Edit spend cap**: `$100` (or lower) for this project. Billing data lags by about 10 minutes, so spend can pass the cap slightly.
+3. [API keys](https://aistudio.google.com/api-keys) → **Create API key** in project `next-role-prod` → **save** it. Use this key only on the server, never your local dev key.
+4. On a prepaid account, watch the balance: at $0 every key on that billing account stops working (HTTP 402) until you add credits, and credits expire after 12 months.
 
 Also create production keys for **LlamaCloud** (document parsing) and **Tavily** or **TinyFish** (web research). Both have free monthly tiers; check their quotas against the run caps above (one heavy run uses several searches; every uploaded CV/JD is one parse).
 
@@ -215,7 +214,7 @@ Fill `deploy/vultr/.env` (`nano deploy/vultr/.env`). Everything not listed keeps
 | Variable | Value |
 | --- | --- |
 | `APP_DOMAIN` / `API_DOMAIN` | `app.next-role.dev` / `api.next-role.dev` (the API URL is baked into the frontend at build time) |
-| `ANTHROPIC_API_KEY` | key from step 5 |
+| `GOOGLE_API_KEY` | Gemini API key from step 5 (not the OAuth client from step 4) |
 | `LLAMA_CLOUD_API_KEY`, `TAVILY_API_KEY` or `TINYFISH_API_KEY` | production keys (`WEB_SEARCH_PROVIDER` picks one) |
 | `POSTGRES_PASSWORD` | `openssl rand -hex 24` |
 | `BETTER_AUTH_SECRET` | `openssl rand -base64 32` |
@@ -240,7 +239,7 @@ All services should report `healthy` within about two minutes of the build finis
 
 1. `https://app.next-role.dev` → the login page shows **only** "Continue with Google". Sign in with a test-user account; a Google account that is not on the test-user list must be refused by Google.
 2. Upload a CV, ask for a short task. The file appears in Cloudflare → R2 → `next-role-artifacts` under `users/<id>/career_agent/…`, and a rendered PDF downloads.
-3. The Configuration dialog shows no model fields. Optional direct check: a run created with `"configurable": {"main_agent_model": "anthropic:claude-opus-5-5"}` still answers with Sonnet 5.5 (Console usage shows only `claude-sonnet-5-5`).
+3. The Settings dialog shows no model fields. Optional direct check: a run created with `"configurable": {"main_agent_model": "anthropic:claude-opus-5-5"}` still answers with Gemini Helium (check the `model` column of the ledger, step 5).
 4. `https://api.next-role.dev/docs` and `/metrics` return `404`; `/ok` returns `200`.
 5. Quota: the composer footer shows "10 runs left today". Temporarily set `QUOTA_RUNS_PER_DAY=2` and run `docker compose -f deploy/vultr/docker-compose.yml up -d backend`, send messages until the composer locks with the reset time, then restore the value. To inspect the ledger: `docker compose -f deploy/vultr/docker-compose.yml exec postgres psql -U next-role -c "select owner, kind, model, cost_usd, created_at from usage_ledger order by id desc limit 20"`.
 6. Sign in with a second test user and confirm it sees none of the first user's threads or files.
@@ -323,7 +322,7 @@ Then open an existing thread in the app and send a message.
 
   Then sign up a new test user and sign in with an existing one.
 - **Logs:** `docker compose -f deploy/vultr/docker-compose.yml logs -f backend` (or `frontend`, `core-server`).
-- **Spend:** check the Anthropic Console usage page daily for the first week and compare with the ledger (`select sum(cost_usd) from usage_ledger where created_at > now() - interval '1 day'`); adjust `QUOTA_*` from real numbers. Apply quota changes with `docker compose -f deploy/vultr/docker-compose.yml up -d backend`.
+- **Spend:** check the AI Studio Spend page daily for the first week and compare with the ledger (`select sum(cost_usd) from usage_ledger where created_at > now() - interval '1 day'`); adjust `QUOTA_*` from real numbers. Apply quota changes with `docker compose -f deploy/vultr/docker-compose.yml up -d backend`.
 - **Backups:** Vultr Auto Backups cover the disk (Postgres included). Before risky upgrades take a manual snapshot (instance → **Snapshots → Take Snapshot**). R2 objects are not in the Vultr backup; they are durable on their own, but deletions are permanent.
 - **Uptime:** a free external monitor (for example UptimeRobot or Better Stack) on `https://api.next-role.dev/ok` and `https://app.next-role.dev/`.
 - **Adding beta users:** Google Auth Platform → **Audience → Test users → Add users**. Nothing to change on the server. To let anyone sign up instead, publish the app (Part 3, step 4, "Open sign-up").
@@ -331,9 +330,9 @@ Then open an existing thread in the app and send a message.
 
 ## Part 5 — Other points worth deciding before launch
 
-- **Personal data.** Users upload CVs: names, contacts, work history. They reach your Postgres and R2, Anthropic, LlamaCloud (parsing), the web-research provider (queries only), and LangSmith if tracing is on. The privacy notice covering this (what is stored, which processors see it, how to get it deleted) is `deploy/landing/privacy.html`, served at `https://next-role.dev/privacy`; Google requires it to publish the app beyond Testing. Keep it in sync when you add a processor (for example turning on LangSmith tracing) or change what is stored.
+- **Personal data.** Users upload CVs: names, contacts, work history. They reach your Postgres and R2, Google (Gemini API), LlamaCloud (parsing), the web-research provider (queries only), and LangSmith if tracing is on. The privacy notice covering this (what is stored, which processors see it, how to get it deleted) is `deploy/landing/privacy.html`, served at `https://next-role.dev/privacy`; Google requires it to publish the app beyond Testing. Keep it in sync when you add a processor (for example turning on LangSmith tracing) or change what is stored.
 - **Account deletion.** There is no self-serve delete. The privacy policy promises deletion within 30 days of an email to `hello@next-role.dev`; handle requests by hand: delete the user's threads, the `users/<id>/` prefix in R2, the store rows, and the Better Auth `user` row.
-- **Credit run-out behaviour.** When the credit or the Console spend limit is reached, every run fails with an Anthropic billing error. The global quota should stop runs first, but check what the UI shows in that case.
-- **Cost lever if the credit drains too fast.** Lower the reasoning effort for subagents before changing the model; caching is already high, and effort is the next biggest factor in Sonnet 5.5 spend.
+- **Budget run-out behaviour.** When the prepaid balance is empty or the spend cap is reached, every run fails with a Gemini API error. The global quota should stop runs first, but check what the UI shows in that case.
+- **Cost lever if the budget drains too fast.** Lower the reasoning effort for subagents before changing the model; caching is already high, and effort is the next biggest factor, because thinking is billed as output.
 - **Single box, single point of failure.** Acceptable for a beta. The upgrade path is managed Postgres plus a second app VPS, not Kubernetes.
 - **Analytics later.** When the analytics stack comes back, run it on a separate box that reads Postgres through the `analytics_ro` role, so it cannot starve the app of RAM.
